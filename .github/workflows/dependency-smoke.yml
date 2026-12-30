@@ -1,0 +1,37 @@
+name: Dependency smoke tests
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'upload-to-github/package*.json'
+      - '.github/workflows/dependency-smoke.yml'
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      CI: '1'
+    defaults:
+      run:
+        working-directory: upload-to-github
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check widget and local API
+        env:
+          PORT: '3847'
+        run: |
+          node --check widget/embeddable-chatbot.js
+          node backend/server.js > /dev/null &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          curl --fail --silent --show-error --retry 5 --retry-connrefused --max-time 10 http://127.0.0.1:3847/api/health | node -e "let s='';process.stdin.on('data',x=>s+=x).on('end',()=>require('node:assert/strict').equal(JSON.parse(s).status,'healthy'))"
