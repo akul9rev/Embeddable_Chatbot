@@ -573,7 +573,8 @@
         }
 
         generateSessionId() {
-            return 'session_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+            const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
+            return 'session_' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
         }
 
 
