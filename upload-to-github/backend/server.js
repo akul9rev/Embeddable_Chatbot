@@ -9,26 +9,19 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 let genAI, model;
-console.log('🔍 Environment check:');
-console.log('   GEMINI_API_KEY exists:', !!process.env.GEMINI_API_KEY);
-console.log('   GEMINI_API_KEY value:', process.env.GEMINI_API_KEY ? process.env.GEMINI_API_KEY.substring(0, 10) + '...' : 'NOT SET');
-
 if (process.env.GEMINI_API_KEY) {
   try {
     genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
     model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
     console.log('✅ Google Gemini AI initialized successfully');
-    console.log('   Model variable set:', !!model);
     global.geminiModel = model;
   } catch (error) {
-    console.error('❌ Failed to initialize Gemini AI:', error.message);
+    console.error('Gemini initialization failed');
     model = null;
     global.geminiModel = null;
   }
 } else {
   console.warn('⚠️  GEMINI_API_KEY not found in environment variables');
-  console.log('   Current working directory:', process.cwd());
-  console.log('   Looking for .env file at:', path.join(__dirname, '..', '.env'));
   model = null;
   global.geminiModel = null;
 }
@@ -37,10 +30,16 @@ if (process.env.GEMINI_API_KEY) {
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 
-app.use(cors({
-  origin: true,
-  credentials: true
-}));
+// Only anonymous widget calls are public. History stays same-origin by default.
+const widgetOrigins = (process.env.WIDGET_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
+const widgetCors = cors({
+  origin: widgetOrigins.length ? widgetOrigins : '*',
+  credentials: false,
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type']
+});
+app.use('/api/widget/config', widgetCors);
+app.options('/api/chat', widgetCors);
 
 app.use('/widget', express.static('widget'));
 app.use('/demo', express.static('demo'));
@@ -48,7 +47,7 @@ app.use('/demo', express.static('demo'));
 const chatSessions = new Map();
 
 const rateLimitMap = new Map();
-const RATE_LIMIT_WINDOW = process.env.RATE_LIMIT_WINDOW_MS || 900000;
+const RATE_LIMIT_WINDOW = Number(process.env.RATE_LIMIT_WINDOW_MS) || 900000;
 const RATE_LIMIT_MAX = process.env.RATE_LIMIT_MAX_REQUESTS || 100;
 
 function rateLimit(req, res, next) {
@@ -118,7 +117,7 @@ app.get('/api/widget/config/:configId?', (req, res) => {
 });
 
 
-app.post('/api/chat', rateLimit, async (req, res) => {
+app.post('/api/chat', widgetCors, rateLimit, async (req, res) => {
   try {
     const { message, sessionId, context } = req.body;
     
@@ -137,9 +136,6 @@ app.post('/api/chat', rateLimit, async (req, res) => {
     };
     
     console.log('🔍 Chat endpoint debug:');
-    console.log('   GEMINI_API_KEY exists:', !!process.env.GEMINI_API_KEY);
-    console.log('   Global model exists:', !!global.geminiModel);
-    console.log('   Model type:', typeof global.geminiModel);
     
     if (!process.env.GEMINI_API_KEY || !global.geminiModel) {
 
@@ -230,7 +226,7 @@ app.post('/api/chat', rateLimit, async (req, res) => {
     });
     
   } catch (error) {
-    console.error('Chat error:', error);
+    console.error('Chat request failed');
     
 
     if (error.message.includes('API_KEY')) {
@@ -283,8 +279,8 @@ app.get('/embed.js', (req, res) => {
 (function() {
   'use strict';
   
-  const CONFIG_ID = '${configId}';
-  const SERVER_URL = '${serverUrl}';
+  const CONFIG_ID = ${JSON.stringify(String(configId))};
+  const SERVER_URL = ${JSON.stringify(serverUrl)};
   
 
   fetch(SERVER_URL + '/api/widget/config/' + CONFIG_ID)
@@ -347,10 +343,10 @@ function getFallbackResponse(message) {
 
 
 app.use((error, req, res, next) => {
-  console.error('Server error:', error);
+  console.error('Server request failed');
   res.status(500).json({
     error: 'Internal server error',
-    message: process.env.NODE_ENV === 'development' ? error.message : 'Something went wrong'
+    message: 'Something went wrong'
   });
 });
 
