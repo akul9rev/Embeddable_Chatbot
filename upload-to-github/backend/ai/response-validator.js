@@ -10,13 +10,17 @@ const CURRENCY_MAP = {
 };
 
 /**
- * Extracts `{ amount, currency, raw, index }` tuples from text, supporting
- * BOTH prefix symbols (`$799`, `USD 799`, `₹799`) AND spoken suffix words (`100 dollars`, `500 rupees`).
- * Includes zero prices (`$0`, `₹0`).
+ * Extracts `{ amount, currency, hasExplicitCurrency, raw }` tuples from text:
+ *  - Prefix currency (`$799`, `USD 799`, `₹799`)
+ *  - Suffix currency words (`100 dollars`, `500 rupees`)
+ *  - Bare numbers after pricing verbs/prepositions (`priced at 499`, `costs 499`, `price is 499`)
  */
 function extractCurrencyMentions(text) {
   const s = String(text || '');
   const out = [];
+  const usedRanges = [];
+  const markUsed = (start, end) => usedRanges.push([start, end]);
+  const isUsed = (start, end) => usedRanges.some(([a, b]) => start < b && end > a);
 
   const prefixRe = /(₹|rs\.?|inr|\$|usd|€|eur|£|gbp)\s*(\d[\d,]*(?:\.\d+)?)/gi;
   let m;
@@ -24,16 +28,34 @@ function extractCurrencyMentions(text) {
     const amount = Number(m[2].replace(/,/g, ''));
     const currency = CURRENCY_MAP[m[1].toLowerCase()] || 'INR';
     if (Number.isFinite(amount) && amount >= 0) {
-      out.push({ amount, currency, raw: m[0], index: m.index });
+      markUsed(m.index, m.index + m[0].length);
+      out.push({ amount, currency, hasExplicitCurrency: true, raw: m[0], index: m.index });
     }
   }
 
   const suffixRe = /\b(\d[\d,]*(?:\.\d+)?)\s*(dollars?|rupees?|euros?|pounds?|usd|inr|eur|gbp)\b/gi;
   while ((m = suffixRe.exec(s)) !== null) {
+    const start = m.index;
+    const end = start + m[0].length;
+    if (isUsed(start, end)) continue;
     const amount = Number(m[1].replace(/,/g, ''));
     const currency = CURRENCY_MAP[m[2].toLowerCase()] || 'INR';
     if (Number.isFinite(amount) && amount >= 0) {
-      out.push({ amount, currency, raw: m[0], index: m.index });
+      markUsed(start, end);
+      out.push({ amount, currency, hasExplicitCurrency: true, raw: m[0], index: start });
+    }
+  }
+
+  // Bare prices after explicit pricing phrases ("Nova is priced at 499", "costs 499")
+  const barePriceRe = /\b(?:priced\s+at|price\s+(?:is|of)|costs?|retails?\s+(?:at|for)|selling\s+(?:at|for))\s+(\d[\d,]*(?:\.\d+)?)\b/gi;
+  while ((m = barePriceRe.exec(s)) !== null) {
+    const numStr = m[1];
+    const start = m.index + m[0].indexOf(numStr);
+    const end = start + numStr.length;
+    if (isUsed(start, end)) continue;
+    const amount = Number(numStr.replace(/,/g, ''));
+    if (Number.isFinite(amount) && amount >= 0) {
+      out.push({ amount, currency: null, hasExplicitCurrency: false, raw: m[0], index: start });
     }
   }
 
@@ -53,14 +75,18 @@ function buildEntityEvidence(records = []) {
     const original = r.originalPrice != null ? Number(r.originalPrice) : null;
     const discounted = (r.discountedPrice != null && (r.saleActive === true || r.discountActive === true)) ? Number(r.discountedPrice) : null;
     const currency = String(r.currency || 'INR').toUpperCase();
-    if (!name && selling === null && original === null && discounted === null) continue;
+    const inStock = typeof r.stock === 'number'
+      ? r.stock > 0
+      : (typeof r.available === 'boolean' ? r.available : (typeof r.inStock === 'boolean' ? r.inStock : null));
+    if (!name && selling === null && original === null && discounted === null && inStock === null) continue;
     entities.push({
       name,
       nameLow: name.toLowerCase(),
       sellingPrice: Number.isFinite(selling) ? selling : null,
       originalPrice: Number.isFinite(original) ? original : null,
       discountedPrice: Number.isFinite(discounted) ? discounted : null,
-      currency
+      currency,
+      inStock
     });
   }
   return entities.sort((a, b) => b.name.length - a.name.length);
@@ -70,28 +96,57 @@ function escapeRe(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function hasEntityBoundaryMatch(clauseLow, nameLow) {
-  const re = new RegExp(`(?:^|[^a-z0-9])${escapeRe(nameLow)}(?:$|[^a-z0-9])`, 'i');
-  return re.test(clauseLow);
+function findMatchingEntitiesInClause(clauseLow, entities) {
+  const matched = [];
+  const occupied = [];
+  const isOcc = (s, e) => occupied.some(([a, b]) => s < b && e > a);
+  for (const ent of entities) {
+    if (!ent.nameLow) continue;
+    const re = new RegExp(`(?:^|[^a-z0-9])(${escapeRe(ent.nameLow)})(?:$|[^a-z0-9])`, 'gi');
+    let m;
+    while ((m = re.exec(clauseLow)) !== null) {
+      const s = m.index + m[0].indexOf(m[1]);
+      const e = s + m[1].length;
+      if (isOcc(s, e)) continue;
+      occupied.push([s, e]);
+      matched.push(ent);
+      break;
+    }
+  }
+  return matched;
 }
 
 function isOriginalPriceContext(clauseLow) {
   return /\b(original|mrp|was|regular|list\s+price|originally|compare\s+at)\b/i.test(clauseLow);
 }
 
-/**
- * Splits text into entity-local clauses so multi-product sentences such as:
- *   "Nova costs $799 and Orbit costs $499." -> ACCEPT
- *   "Nova costs $499 and Orbit costs $499." -> REJECT!
- * validate each product strictly against its own price and currency.
- */
-function splitIntoEntityClauses(text) {
+function splitIntoSentences(text) {
   return String(text || '')
-    .split(/(?<=[.!?])\s+|\n+|\s+(?:and|while|whereas|vs\.?|versus)\s+|;\s*|,\s+(?=[A-Z])/i)
+    .split(/(?<=[.!?])\s+|\n+/)
     .map(c => c.trim())
     .filter(Boolean);
 }
 
+/**
+ * Splits a sentence into entity-local clauses while KEEPING collective phrasing
+ * ("Nova and Orbit both cost $499") together so BOTH entities are validated against $499!
+ */
+function splitSentenceIntoClauses(sentence) {
+  if (/\bboth\b/i.test(sentence)) return [sentence];
+  return String(sentence || '')
+    .split(/\s+(?:and|while|whereas|vs\.?|versus)\s+|;\s*|,\s+(?=[A-Z])/i)
+    .map(c => c.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Validates outgoing AI replies BEFORE any chunk is emitted to visitors.
+ * Checks:
+ *   1. Non-empty output
+ *   2. Zero secret / env var / internal filename leaks
+ *   3. Per-entity price & currency consistency (incl. collective "both", bare numbers "priced at 499", zero $0)
+ *   4. Stock / availability contradiction checks (incl. pronoun "It is in stock.")
+ */
 function validateModelResponse(text, context = {}) {
   const raw = String(text || '').trim();
   if (!raw) return { ok: false, reason: 'empty', text: '' };
@@ -101,38 +156,67 @@ function validateModelResponse(text, context = {}) {
   const entities = buildEntityEvidence(records);
 
   if (entities.length > 0) {
-    const clauses = splitIntoEntityClauses(raw);
-    for (const clause of clauses) {
-      const mentions = extractCurrencyMentions(clause);
-      if (!mentions.length) continue;
-      const cLow = clause.toLowerCase();
+    const sentences = splitIntoSentences(raw);
+    let lastEntity = null;
 
-      const matchedEntity = entities.find(e => e.nameLow && hasEntityBoundaryMatch(cLow, e.nameLow));
-      if (matchedEntity) {
-        const allowOriginal = isOriginalPriceContext(cLow);
-        for (const m of mentions) {
-          if (matchedEntity.currency && m.currency !== matchedEntity.currency) {
-            return { ok: false, reason: 'currency_mismatch', offendingPrice: m.raw, text: '' };
-          }
-          const validAmounts = new Set();
-          if (matchedEntity.sellingPrice !== null) validAmounts.add(matchedEntity.sellingPrice);
-          if (matchedEntity.discountedPrice !== null) validAmounts.add(matchedEntity.discountedPrice);
-          if (allowOriginal && matchedEntity.originalPrice !== null) validAmounts.add(matchedEntity.originalPrice);
+    for (const sentence of sentences) {
+      const clauses = splitSentenceIntoClauses(sentence);
+      for (const clause of clauses) {
+        const cLow = clause.toLowerCase();
+        const explicitEntities = findMatchingEntitiesInClause(cLow, entities);
+        const pronounRef = explicitEntities.length === 0 && lastEntity && /\b(it|this|that|the\s+item|the\s+product)\b/i.test(cLow);
+        const activeEntities = explicitEntities.length > 0 ? explicitEntities : (pronounRef ? [lastEntity] : []);
+        if (explicitEntities.length === 1) lastEntity = explicitEntities[0];
 
-          if (validAmounts.size > 0 && !validAmounts.has(m.amount)) {
-            return { ok: false, reason: 'entity_price_mismatch', entity: matchedEntity.name, offendingPrice: m.raw, text: '' };
+        // 1. Price & currency validation across ALL active entities in this clause
+        const mentions = extractCurrencyMentions(clause);
+        if (mentions.length > 0) {
+          const allowOriginal = isOriginalPriceContext(cLow);
+          if (activeEntities.length > 0) {
+            for (const ent of activeEntities) {
+              for (const m of mentions) {
+                if (m.hasExplicitCurrency && ent.currency && m.currency !== ent.currency) {
+                  return { ok: false, reason: 'currency_mismatch', entity: ent.name, offendingPrice: m.raw, text: '' };
+                }
+                const validAmounts = new Set();
+                if (ent.sellingPrice !== null) validAmounts.add(ent.sellingPrice);
+                if (ent.discountedPrice !== null) validAmounts.add(ent.discountedPrice);
+                if (allowOriginal && ent.originalPrice !== null) validAmounts.add(ent.originalPrice);
+
+                if (validAmounts.size > 0 && !validAmounts.has(m.amount)) {
+                  return { ok: false, reason: 'entity_price_mismatch', entity: ent.name, offendingPrice: m.raw, text: '' };
+                }
+              }
+            }
+          } else {
+            const allowed = new Set();
+            const allowedNoCur = new Set();
+            for (const e of entities) {
+              if (e.sellingPrice !== null) { allowed.add(`${e.currency}:${e.sellingPrice}`); allowedNoCur.add(e.sellingPrice); }
+              if (e.discountedPrice !== null) { allowed.add(`${e.currency}:${e.discountedPrice}`); allowedNoCur.add(e.discountedPrice); }
+              if (allowOriginal && e.originalPrice !== null) { allowed.add(`${e.currency}:${e.originalPrice}`); allowedNoCur.add(e.originalPrice); }
+            }
+            for (const m of mentions) {
+              const ok = m.hasExplicitCurrency ? allowed.has(`${m.currency}:${m.amount}`) : allowedNoCur.has(m.amount);
+              if (allowed.size > 0 && !ok) {
+                return { ok: false, reason: 'unverified_price', offendingPrice: m.raw, text: '' };
+              }
+            }
           }
         }
-      } else {
-        const allowed = new Set();
-        for (const e of entities) {
-          if (e.sellingPrice !== null) allowed.add(`${e.currency}:${e.sellingPrice}`);
-          if (e.discountedPrice !== null) allowed.add(`${e.currency}:${e.discountedPrice}`);
-          if (isOriginalPriceContext(cLow) && e.originalPrice !== null) allowed.add(`${e.currency}:${e.originalPrice}`);
-        }
-        for (const m of mentions) {
-          if (allowed.size > 0 && !allowed.has(`${m.currency}:${m.amount}`)) {
-            return { ok: false, reason: 'unverified_price', offendingPrice: m.raw, text: '' };
+
+        // 2. Availability / stock contradiction validation (incl. "It is in stock.")
+        if (activeEntities.length > 0) {
+          const claimsOutOfStock = /\b(out\s+of\s+stock|sold\s+out|unavailable|currently\s+unavailable|not\s+in\s+stock|not\s+available)\b/i.test(cLow);
+          const claimsInStock = !claimsOutOfStock && /\b(in\s+stock|currently\s+available|is\s+available|available\s+now|ready\s+to\s+ship)\b/i.test(cLow);
+
+          for (const ent of activeEntities) {
+            if (ent.inStock === false && claimsInStock) {
+              return { ok: false, reason: 'availability_mismatch', entity: ent.name, text: '' };
+            }
+            if (ent.inStock === true && claimsOutOfStock) {
+              return { ok: false, reason: 'availability_mismatch', entity: ent.name, text: '' };
+            }
           }
         }
       }
@@ -140,12 +224,15 @@ function validateModelResponse(text, context = {}) {
     return { ok: true, text: raw };
   }
 
+  // KB-only fallback (no structured connector records)
   const kbText = String(context.knowledgeText || '');
-  const kbMentions = extractCurrencyMentions(kbText);
+  const kbMentions = extractCurrencyMentions(kbText).filter(m => m.hasExplicitCurrency);
   if (kbMentions.length > 0) {
     const allowedKb = new Set(kbMentions.map(m => `${m.currency}:${m.amount}`));
+    const allowedKbNoCur = new Set(kbMentions.map(m => m.amount));
     for (const m of extractCurrencyMentions(raw)) {
-      if (!allowedKb.has(`${m.currency}:${m.amount}`)) {
+      const ok = m.hasExplicitCurrency ? allowedKb.has(`${m.currency}:${m.amount}`) : allowedKbNoCur.has(m.amount);
+      if (!ok) {
         return { ok: false, reason: 'unverified_price', offendingPrice: m.raw, text: '' };
       }
     }
@@ -159,5 +246,5 @@ module.exports = {
   SECRET_LEAK_RE,
   extractCurrencyMentions,
   extractCurrencyNumbers,
-  splitIntoEntityClauses
+  splitSentenceIntoClauses
 };

@@ -271,6 +271,7 @@
                 <button type="button" class="btn" id="wiz-parse-rule-btn">Preview rule</button>
               </div>
               <div id="wiz-nl-rule-out" style="font-size:12.5px;margin-top:6px;"></div>
+              <div id="wiz-rules-list" style="margin-top:8px;font-size:12.5px;"></div>
             </div>
           </div>
           <div class="grid-2">
@@ -1198,7 +1199,39 @@
     let wizSheetMappings = [];
     let wizSheetRules = [];
 
+    function renderWizRules() {
+      const wrap = document.getElementById('wiz-rules-list');
+      if (!wrap) return;
+      if (!wizSheetRules.length) {
+        wrap.innerHTML = '';
+        return;
+      }
+      wrap.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;"><strong>Active draft rules (${wizSheetRules.length})</strong><button type="button" class="btn" id="wiz-clear-rules-btn" style="padding:2px 8px;font-size:11px;">Clear all</button></div>` +
+        wizSheetRules.map((r, i) => `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 8px;border:1px solid var(--border);border-radius:6px;margin-bottom:4px;"><span>${esc(r.interpretation || r.instruction || r.type || 'Rule')}</span><button type="button" class="btn btn-danger" data-rm-rule="${i}" style="padding:2px 8px;font-size:11px;">Remove</button></div>`).join('');
+      wrap.querySelector('#wiz-clear-rules-btn')?.addEventListener('click', () => {
+        wizSheetRules = [];
+        document.getElementById('wiz-nl-rule-out').textContent = '';
+        renderWizRules();
+      });
+      wrap.querySelectorAll('[data-rm-rule]').forEach(btn => btn.addEventListener('click', () => {
+        wizSheetRules.splice(Number(btn.dataset.rmRule), 1);
+        renderWizRules();
+      }));
+    }
+
+    function resetWizDraftState() {
+      wizSheetCsv = '';
+      wizSheetMappings = [];
+      wizSheetRules = [];
+      const out = document.getElementById('wiz-nl-rule-out');
+      if (out) out.textContent = '';
+      const inp = document.getElementById('wiz-nl-rule');
+      if (inp) inp.value = '';
+      renderWizRules();
+    }
+
     function selectWizSource(src) {
+      resetWizDraftState();
       ['website', 'spreadsheet', 'store', 'documents', 'database', 'manual'].forEach(k => {
         document.getElementById('wiz-src-' + k)?.classList.toggle('hidden', k !== src);
       });
@@ -1206,6 +1239,7 @@
         btn.style.borderColor = btn.dataset.src === src ? '#18181b' : 'var(--border)';
       });
     }
+    document.getElementById('wiz-slug')?.addEventListener('change', resetWizDraftState);
     document.querySelectorAll('#wiz-source-grid [data-src]').forEach(btn => btn.addEventListener('click', () => selectWizSource(btn.dataset.src)));
     document.querySelectorAll('[data-jump-src]').forEach(btn => btn.addEventListener('click', () => selectWizSource(btn.dataset.jumpSrc)));
     document.getElementById('wiz-open-adv-db')?.addEventListener('click', () => switchTab('connections'));
@@ -1244,6 +1278,8 @@
       const csvText = document.getElementById('wiz-csv-paste').value.trim();
       if (!csvText) return showToast('Upload a CSV file or paste CSV rows first.', 'warn');
       wizSheetCsv = csvText;
+      wizSheetRules = [];
+      renderWizRules();
       setWizStep(2);
       try {
         const res = await api('/api/understanding/spreadsheet', {
@@ -1298,6 +1334,8 @@
         wizSheetRules.push(res.rule);
         out.style.color = '#059669';
         out.textContent = `Understood: ${res.rule.interpretation} (added to draft rules)`;
+        document.getElementById('wiz-nl-rule').value = '';
+        renderWizRules();
       } catch (err) {
         out.style.color = '#b45309';
         out.textContent = err.message;
@@ -1375,6 +1413,8 @@
     document.getElementById('wiz-publish-btn').addEventListener('click', async () => {
       try {
         const cfg = finalizeWizConfig();
+        // Publish & validate config FIRST so a rejected config never leaves an orphaned spreadsheet connector!
+        await api(`/api/admin/configs/${encodeURIComponent(cfg.id)}/publish`, { method: 'POST', body: JSON.stringify({ config: cfg, note: 'Published via Simple Onboarding Wizard' }) });
         if (wizSheetCsv) {
           await api('/api/understanding/spreadsheet', {
             method: 'POST',
@@ -1388,7 +1428,7 @@
             })
           });
         }
-        await api(`/api/admin/configs/${encodeURIComponent(cfg.id)}/publish`, { method: 'POST', body: JSON.stringify({ config: cfg, note: 'Published via Simple Onboarding Wizard' }) });
+        resetWizDraftState();
         const sumRes = await api('/api/understanding/summary', { method: 'POST', body: JSON.stringify({ configId: cfg.id }) });
         const cl = (sumRes.summary?.checklist || []).map(c => `<span class="badge ${c.status === 'connected' ? 'ok' : (c.status === 'missing' ? 'warn' : '')}" style="margin:2px;">${esc(c.label)}: ${esc(c.status)}</span>`).join('');
         const qs = (sumRes.summary?.suggestedQuestions || []).map(q => `<li>${esc(q)}</li>`).join('');

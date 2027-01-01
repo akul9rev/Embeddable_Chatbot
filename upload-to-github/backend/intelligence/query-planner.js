@@ -76,11 +76,12 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     : (isFollowUp ? (prevState.excludeKeywords || []) : []);
 
   // Distinct semantics for inStockOnly:
-  // - "Show available jackets" / "in stock only" -> true (filters out stock=0)
-  // - "Is Double-Breasted Wool Coat in stock?" -> false (must return out-of-stock item so bot answers honestly!)
-  const inStockOnly = entities.asksInStockOnly
+  // - "Show available jackets" / "in stock only" / "How many lamps are in stock?" / "How many lamps are available?" -> true!
+  // - "Is Double-Breasted Wool Coat in stock?" -> false (must return out-of-stock record honestly!)
+  const countAsksAvailability = Boolean(entities.asksCount && /\b(in\s+stock|available|availability|ready\s+to\s+ship)\b/i.test(entities.normalized));
+  const inStockOnly = (entities.asksInStockOnly || countAsksAvailability)
     ? true
-    : (entities.intent === 'inventory' ? false : (capability === 'appointments' || capability === 'menu' ? !/\bout\s+of\s+stock|sold\s+out|unavailable\b/i.test(entities.normalized) : (isFollowUp ? Boolean(prevState.inStockOnly) : /\b(available\s+(?:jackets?|coats?|tees?|trousers?|items?|products?|options?)|only\s+available|in\s+stock\s+(?:jackets?|coats?|tees?|trousers?|items?|products?))\b/i.test(entities.normalized))));
+    : (classified.intent === 'inventory' ? false : (capability === 'appointments' || capability === 'menu' ? !/\bout\s+of\s+stock|sold\s+out|unavailable\b/i.test(entities.normalized) : (isFollowUp ? Boolean(prevState.inStockOnly) : /\b(available\s+(?:jackets?|coats?|tees?|trousers?|items?|products?|options?|lamps?|chairs?|dishes?)|only\s+available|in\s+stock\s+(?:jackets?|coats?|tees?|trousers?|items?|products?|lamps?|chairs?|dishes?))\b/i.test(entities.normalized))));
 
   const sortBy = VALID_SORT_MODES.has(entities.sortBy)
     ? (entities.sortBy || (isFollowUp && !entities.category ? prevState.sortBy : null))
@@ -149,7 +150,6 @@ function toConnectorParams(plan) {
     minPrice: plan.minPrice,
     maxPrice: plan.maxPrice,
     minPriceInclusive: plan.minPriceInclusive,
-    maxPriceInclusive: plan.maxPriceInclusive,
     maxPriceInclusive: plan.maxPriceInclusive,
     inStockOnly: Boolean(plan.inStockOnly),
     sortBy: plan.sortBy || undefined,

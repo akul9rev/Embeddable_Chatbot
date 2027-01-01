@@ -46,40 +46,76 @@ function hasStrictEntityBoundary(textLow, entityNameLow) {
   return re.test(textLow);
 }
 
-// Lightweight entity index cache keyed by connector (id + version + updatedAt)
-const _entityIndexCache = new Map();
+function getRecordIdentityKeys(rec) {
+  if (!rec || typeof rec !== 'object') return [];
+  const keys = [];
+  const sku = String(rec.sku || '').trim().toLowerCase();
+  if (sku) keys.push(`sku:${sku}`);
+  const orderId = String(rec.orderId || '').trim().toLowerCase();
+  if (orderId) keys.push(`order:${orderId}`);
+  const name = String(rec.name || rec.dish || '').trim().toLowerCase();
+  if (name) keys.push(`name:${name}`);
+  if (!keys.length && rec.id !== undefined && rec.id !== null && String(rec.id).trim() !== '') {
+    keys.push(`id:${String(rec.id).trim().toLowerCase()}`);
+  }
+  return keys;
+}
 
-function getIndexedRecords(conn, records = []) {
-  const cacheKey = `${conn.id}::${conn.version || 1}::${conn.updatedAt || ''}`;
-  const cached = _entityIndexCache.get(cacheKey);
-  if (cached && cached.count === records.length) return cached;
+function hasAnyIdentityKey(rec, seenKeys) {
+  return getRecordIdentityKeys(rec).some(k => seenKeys.has(k));
+}
 
+function markIdentityKeys(rec, seenKeys) {
+  for (const k of getRecordIdentityKeys(rec)) seenKeys.add(k);
+}
+
+function hasStrictSkuBoundary(textLow, skuLow) {
+  const re = new RegExp(`(?:^|[^a-z0-9_])(${escapeRegex(skuLow)})(?:$|[^a-z0-9_])`, 'gi');
+  let m;
+  while ((m = re.exec(textLow)) !== null) {
+    const start = m.index + m[0].indexOf(m[1]);
+    // Avoid confusing bare numeric prices ("under 1234", "₹1234") with numeric SKUs
+    if (/^\d+$/.test(skuLow)) {
+      if (skuLow.length < 4) continue;
+      const before = textLow.slice(Math.max(0, start - 12), start);
+      if (/(?:₹|\$|€|£|rs\.?|inr|usd|eur|gbp|under|below|above|over|max|min|budget)\s*$/i.test(before)) {
+        continue;
+      }
+    }
+    return { start, end: start + m[1].length };
+  }
+  return null;
+}
+
+/**
+ * Always builds fresh lookup views directly from live records — never caches
+ * dynamic record values (prices/stock) across requests by connector metadata.
+ */
+function buildFreshRecordIndex(records = []) {
   const bySku = new Map();
   const byName = [];
   for (const rec of records) {
-    const sku = String(rec.sku || '').trim().toUpperCase();
-    if (sku) bySku.set(sku, rec);
+    const sku = String(rec.sku || '').trim();
+    if (sku.length >= 2) bySku.set(sku.toUpperCase(), { rec, sku, skuLow: sku.toLowerCase() });
     const name = String(rec.name || rec.dish || '').trim();
     if (name.length >= 3) {
       byName.push({ rec, name, nameLow: name.toLowerCase(), len: name.length });
     }
   }
   byName.sort((a, b) => b.len - a.len);
-  const entry = { count: records.length, bySku, byName };
-  if (_entityIndexCache.size > 64) _entityIndexCache.clear();
-  _entityIndexCache.set(cacheKey, entry);
-  return entry;
+  return { bySku, byName };
 }
 
 /**
- * Authoritative multi-source pipeline (matches P0-3 architecture):
- *   1. Fetch UNFILTERED records from enabled complementary local sources (priority DESC, updatedAt DESC).
- *   2. Deduplicate by `(sku || normalized name)` FIRST — authoritative record WINS unconditionally!
- *      (So an updated L-001 at ₹899/stock:0 completely replaces an older L-001 at ₹499/stock:3!)
- *   3. THEN apply customer filters (`filterRecords`) on the single authoritative catalog.
- *   4. THEN sort & limit!
- *
- * Remote connectors (postgres/rest-api) run parameterized queries directly with `params`.
+ * Unified authoritative multi-source pipeline (strict priority DESC, updatedAt DESC):
+ *   1. Iterate ALL enabled connectors in priority order (NO local-before-remote split!).
+ *   2. Higher-priority remote OR local sources claim product identities FIRST by
+ *      stable SKU / orderId / name keys — lower-priority duplicates are dropped.
+ *   3. When a higher-priority remote source runs before lower-priority local sources
+ *      under price/stock filters, probe its unfiltered keys so stale lower-priority
+ *      rows cannot reappear after the authoritative record fails a filter.
+ *   4. Apply customer filters to local candidates, merge globally, deduplicate counts,
+ *      sort, and slice. Unavailable remote connectors are surfaced explicitly.
  */
 async function queryMergedConnectors(conns = [], params = {}, context = {}) {
   const ordered = conns.slice().sort((a, b) =>
@@ -87,75 +123,121 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
     String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
   );
 
-  const localConns = ordered.filter(c => c.type === 'json' || c.type === 'csv');
-  const remoteConns = ordered.filter(c => c.type !== 'json' && c.type !== 'csv');
+  const hasRestrictiveFilter = Boolean(
+    params.maxPrice != null || params.minPrice != null || params.inStockOnly ||
+    params.dietary || params.color || params.size || params.brand
+  );
 
-  const authoritative = [];
   const seenKeys = new Set();
+  const shadowedLocalKeys = new Set();
+  const localCandidates = [];
+  const remoteMatched = [];
   const sources = [];
   const usedIds = [];
+  const unavailableSources = [];
+  let remoteOverflow = 0;
   let anyOk = false;
 
-  // Step 1 & 2: Resolve authoritative local records BEFORE filtering!
-  for (const conn of localConns) {
-    let rawRows;
-    try {
-      rawRows = typeof conn.loadRecords === 'function' ? conn.loadRecords() : [];
-    } catch {
+  for (let i = 0; i < ordered.length; i++) {
+    const conn = ordered[i];
+    const isLocal = conn.type === 'json' || conn.type === 'csv';
+    const hasLowerLocalAfter = ordered.slice(i + 1).some(c => c.type === 'json' || c.type === 'csv');
+
+    if (isLocal) {
+      let rawRows;
+      try {
+        rawRows = typeof conn.loadRecords === 'function' ? conn.loadRecords() : [];
+      } catch (err) {
+        unavailableSources.push({ label: conn.name, type: conn.type, error: err?.message || 'load_failed' });
+        continue;
+      }
+      anyOk = true;
+      usedIds.push(conn.id);
+      sources.push({ label: conn.name, type: conn.type });
+      for (const rec of rawRows) {
+        if (hasAnyIdentityKey(rec, seenKeys) || hasAnyIdentityKey(rec, shadowedLocalKeys)) continue;
+        markIdentityKeys(rec, seenKeys);
+        localCandidates.push({ ...rec, _ecConn: conn });
+      }
       continue;
     }
+
+    // Remote connector (REST API / PostgreSQL / custom live connector)
+    const remoteLimit = Math.min(200, Math.max(20, Number(params.limit) || 20));
+    let res;
+    try {
+      res = await conn.query({ ...params, limit: remoteLimit }, context);
+    } catch (err) {
+      unavailableSources.push({ label: conn.name, type: conn.type, error: err?.message || 'query_failed' });
+      continue;
+    }
+    if (!res || !res.ok) {
+      unavailableSources.push({ label: conn.name, type: conn.type, error: res?.error || 'unavailable' });
+      continue;
+    }
+
     anyOk = true;
     usedIds.push(conn.id);
-    sources.push({ label: conn.name, type: conn.type });
-    for (const rec of rawRows) {
-      const key = String(rec.sku || rec.orderId || rec.name || rec.dish || rec.id || '').trim().toLowerCase();
-      if (key && seenKeys.has(key)) continue; // Higher-priority/newer authoritative source WINS!
-      if (key) seenKeys.add(key);
-      authoritative.push({ ...rec, _ecConn: conn });
+    if (Array.isArray(res.sources) && res.sources.length) sources.push(...res.sources);
+    else sources.push({ label: conn.name, type: conn.type });
+
+    const rows = Array.isArray(res.records) ? res.records : [];
+    for (const rec of rows) {
+      if (hasAnyIdentityKey(rec, seenKeys)) continue;
+      markIdentityKeys(rec, seenKeys);
+      remoteMatched.push(rec);
+    }
+    const reportedTotal = Number(res.totalMatched);
+    if (Number.isFinite(reportedTotal) && reportedTotal > rows.length) {
+      remoteOverflow += (reportedTotal - rows.length);
+    }
+
+    // If a lower-priority local connector exists and this query had price/stock filters,
+    // claim unfiltered identities from this authoritative remote connector so stale local
+    // records (e.g. old ₹499 CSV vs live ₹899 REST API) cannot sneak back in.
+    if (hasLowerLocalAfter && hasRestrictiveFilter) {
+      try {
+        const probe = typeof conn.loadRecords === 'function'
+          ? { ok: true, records: conn.loadRecords() }
+          : await conn.query({ query: params.query || '', category: params.category || undefined, limit: 200 }, context);
+        if (probe && probe.ok && Array.isArray(probe.records)) {
+          for (const rec of probe.records) {
+            markIdentityKeys(rec, shadowedLocalKeys);
+          }
+        }
+      } catch {
+        // Probe is best-effort; main query result is already recorded.
+      }
     }
   }
 
-  // Step 3: Apply ALL customer filters on the resolved authoritative catalog!
-  let merged = [];
-  let totalMatched = 0;
-  if (authoritative.length > 0) {
-    const pseudoConnector = {
-      requiresCustomerAuth: false,
-      allowedFields: []
-    };
+  let merged = [...remoteMatched];
+  if (localCandidates.length > 0) {
+    const pseudoConnector = { requiresCustomerAuth: false, allowedFields: [] };
     const filtered = filterRecords(
-      authoritative,
+      localCandidates,
       { ...params, unbounded: true },
       pseudoConnector,
       context
     );
-    merged = filtered.records.map(r => {
+    for (const r of filtered.records) {
       const { _ecConn, ...clean } = r;
-      return clean;
-    });
-    totalMatched = filtered.totalMatched;
-  }
-
-  // Merge remote connectors (parameterized SQL / REST) respecting same authoritative key precedence
-  let remoteTotal = 0;
-  for (const conn of remoteConns) {
-    const res = await conn.query(params, context);
-    if (!res.ok) continue;
-    anyOk = true;
-    usedIds.push(conn.id);
-    if (Array.isArray(res.sources)) sources.push(...res.sources);
-    for (const rec of res.records || []) {
-      const key = String(rec.sku || rec.orderId || rec.name || rec.dish || rec.id || '').trim().toLowerCase();
-      if (key && seenKeys.has(key)) continue;
-      if (key) seenKeys.add(key);
-      merged.push(rec);
+      merged.push(clean);
     }
-    remoteTotal += Number(res.totalMatched) || (res.records || []).length;
   }
 
-  if (!anyOk) return { ok: false, records: [], totalMatched: 0, sources: [], usedIds: [] };
+  if (!anyOk) {
+    return {
+      ok: false,
+      records: [],
+      totalMatched: 0,
+      sources: [],
+      usedIds: [],
+      unavailableSources
+    };
+  }
 
-  // Step 4: Global sort & limit AFTER merging!
+  // Global sort & limit AFTER authoritative merge!
   if (params.sortBy === 'price_asc') {
     merged.sort((a, b) => (Number(a.price ?? Infinity)) - (Number(b.price ?? Infinity)));
   } else if (params.sortBy === 'price_desc') {
@@ -166,7 +248,7 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
     merged.sort((a, b) => (Number(b.batteryHours) || 0) - (Number(a.batteryHours) || 0));
   }
 
-  const finalTotal = remoteConns.length > 0 ? Math.max(merged.length, totalMatched + remoteTotal) : merged.length;
+  const finalTotal = merged.length + remoteOverflow;
   const finalLimit = Math.min(200, Math.max(1, Number(params.limit) || 6));
   const uniqueSources = [];
   const seenSrc = new Set();
@@ -181,18 +263,20 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
     totalMatched: finalTotal,
     sources: uniqueSources,
     usedIds,
-    primaryId: usedIds[0] || ordered[0]?.id
+    primaryId: usedIds[0] || ordered[0]?.id,
+    unavailableSources
   };
 }
 
 /**
- * Finds exact product/dish names (or SKU) using non-overlapping character spans!
+ * Finds exact product/dish names OR catalog-defined SKUs using non-overlapping spans!
  *   - "How much is Lamp Model 34?" -> ONLY Lamp Model 34 (never Lamp Model 3!)
  *   - "Compare Pocket Torch and Pocket Torch Pro" -> BOTH distinct spans!
- *   - "How much is Pocket Torch Max?" -> REJECTED as nonexistent variant!
- * Uses cached SKU/name index per connector to avoid rescanning unindexed regexes.
+ *   - "How much is Orbit Lamp Deluxe?" -> REJECTED as nonexistent variant!
+ *   - "Compare Orbit Lamp and Orbit Lamp Max" -> ONLY Orbit Lamp (Max rejected!)
+ *   - Catalog SKU lookup supports arbitrary formats: A-101, 123456, lamp_black_01, PROD12345.
  */
-const VARIANT_MODIFIER_RE = /^\s+(?:pro|plus|max|ultra|mini|lite|air|se|neo|prime|turbo|xl|202\d|\d+)\b/i;
+const VARIANT_MODIFIER_RE = /^\s+(?:pro|plus|max|ultra|mini|lite|air|se|neo|prime|turbo|xl|deluxe|premium|classic|edition|standard|basic|elite|super|signature|series|v\d+|202\d|\d+)\b/i;
 
 function findNonOverlappingSpans(textLow, nameLow) {
   const spans = [];
@@ -205,6 +289,19 @@ function findNonOverlappingSpans(textLow, nameLow) {
   return spans;
 }
 
+function extractMissingComparisonTarget(rawMessage, matchedNames = []) {
+  const m = String(rawMessage || '').match(/compare\s+(.+?)\s+(?:and|vs\.?|versus|with|to)\s+([^?.!]+)/i);
+  if (!m) return null;
+  const parts = [m[1].trim().replace(/^the\s+/i, ''), m[2].trim().replace(/^the\s+/i, '')];
+  const matchedLow = matchedNames.map(n => String(n || '').toLowerCase());
+  for (const part of parts) {
+    const pLow = part.toLowerCase();
+    if (/^(?:those|these|them|both|all)$/i.test(pLow)) continue;
+    if (!matchedLow.some(mn => mn === pLow)) return part;
+  }
+  return null;
+}
+
 async function findMentionedProducts(plan, connectors, context) {
   const candidates = connectors
     .filter(c => c.enabled && (c.capability === 'products' || c.capability === 'menu'))
@@ -215,35 +312,52 @@ async function findMentionedProducts(plan, connectors, context) {
   const found = [];
   const seenKeys = new Set();
 
-  // Gather authoritative records indexed by connector (longest names first globally!)
+  // Gather fresh records ordered by connector priority (NO stale price/stock cache!)
   const allIndexed = [];
+  const skuMatches = [];
   for (const conn of candidates) {
     let rawRows = [];
     if (conn.type === 'json' || conn.type === 'csv') {
       try { rawRows = typeof conn.loadRecords === 'function' ? conn.loadRecords() : []; } catch { continue; }
     } else {
-      const res = await conn.query({ query: plan.sku || plan.query || plan.raw, limit: 20 }, context);
-      if (res.ok) rawRows = res.records || [];
+      try {
+        const res = await conn.query({ query: plan.sku || plan.query || plan.raw, limit: 20 }, context);
+        if (res && res.ok) rawRows = res.records || [];
+      } catch {
+        continue;
+      }
     }
-    const idx = getIndexedRecords(conn, rawRows);
+    const idx = buildFreshRecordIndex(rawRows);
 
-    // O(1) SKU lookup first!
+    // 1. O(1) extracted SKU lookup first
     if (plan.sku && idx.bySku.has(plan.sku)) {
-      const rec = idx.bySku.get(plan.sku);
-      const k = String(rec.sku || rec.name || '').toLowerCase();
-      if (!seenKeys.has(k)) {
-        seenKeys.add(k);
-        found.push({ rec, conn, matchLen: 1000, start: 0 });
+      const entry = idx.bySku.get(plan.sku);
+      if (!hasAnyIdentityKey(entry.rec, seenKeys)) {
+        markIdentityKeys(entry.rec, seenKeys);
+        skuMatches.push({ rec: entry.rec, conn, matchLen: 1000 + entry.skuLow.length, start: 0 });
       }
       continue;
     }
 
+    // 2. Catalog-driven SKU scan — matches A-101, 123456, lamp_black_01, PROD12345, etc.
+    for (const entry of idx.bySku.values()) {
+      const hit = hasStrictSkuBoundary(lowerText, entry.skuLow);
+      if (!hit) continue;
+      if (hasAnyIdentityKey(entry.rec, seenKeys)) continue;
+      markIdentityKeys(entry.rec, seenKeys);
+      skuMatches.push({ rec: entry.rec, conn, matchLen: 1000 + entry.skuLow.length, start: hit.start });
+    }
+
     for (const item of idx.byName) {
-      const key = String(item.rec.sku || item.nameLow).toLowerCase();
-      if (seenKeys.has(key)) continue;
-      seenKeys.add(key);
+      if (hasAnyIdentityKey(item.rec, seenKeys)) continue;
+      markIdentityKeys(item.rec, seenKeys);
       allIndexed.push({ ...item, conn });
     }
+  }
+
+  // Return SKU matches directly when present (exact catalog identifier match)
+  if (skuMatches.length > 0) {
+    return skuMatches.sort((a, b) => a.start - b.start);
   }
 
   // Match longest names first, claiming non-overlapping character spans!
@@ -252,9 +366,10 @@ async function findMentionedProducts(plan, connectors, context) {
     const spans = findNonOverlappingSpans(lowerText, item.nameLow);
     for (const [s, e] of spans) {
       if (isOccupied(s, e)) continue;
-      // Reject regular base product when user explicitly asked for a nonexistent variant modifier (e.g. "Pocket Torch Max")!
+      // Reject regular base product when user explicitly asked for a nonexistent variant modifier
+      // (both for single lookups like "Orbit Lamp Deluxe" AND comparisons like "Compare Orbit Lamp and Orbit Lamp Max")!
       const trailing = plan.normalized.slice(e);
-      if (!plan.asksCompare && VARIANT_MODIFIER_RE.test(trailing)) {
+      if (VARIANT_MODIFIER_RE.test(trailing)) {
         continue;
       }
       occupied.push([s, e]);
@@ -389,13 +504,22 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     const mentioned = await findMentionedProducts(plan, connectors, context);
     if (mentioned.length >= 2) {
       const recs = mentioned.map(m => m.rec);
+      const uniqueSources = [];
+      const seenSrc = new Set();
+      for (const m of mentioned) {
+        const k = `${m.conn.name}:${m.conn.type}`;
+        if (!seenSrc.has(k)) {
+          seenSrc.add(k);
+          uniqueSources.push({ label: m.conn.name, type: m.conn.type });
+        }
+      }
       return {
         handled: true,
         answer: composeComparisonReply(recs),
         cards: [],
         toolUsed: mentioned[0].conn.id,
         records: recs,
-        sources: [{ label: mentioned[0].conn.name, type: mentioned[0].conn.type }],
+        sources: uniqueSources,
         matched: true,
         intent: 'compare',
         nextQueryState: {
@@ -405,6 +529,20 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           lastRecords: recs,
           selectedProduct: null
         }
+      };
+    }
+    const missingTarget = extractMissingComparisonTarget(plan.raw, mentioned.map(m => m.rec.name || m.rec.dish));
+    if (missingTarget) {
+      const foundLabel = mentioned.length === 1 ? ` to compare with **${mentioned[0].rec.name || mentioned[0].rec.dish}**` : '';
+      return {
+        handled: true,
+        answer: `I couldn't find **${missingTarget}** in the catalog${foundLabel}. Please double-check the product name or model number.`,
+        cards: [],
+        toolUsed: 'compare_missing',
+        records: [],
+        sources: mentioned.length === 1 ? [{ label: mentioned[0].conn.name, type: mentioned[0].conn.type }] : [],
+        matched: true,
+        intent: 'product_not_found'
       };
     }
     if (prevState && Array.isArray(prevState.lastRecords) && prevState.lastRecords.length >= 2) {
@@ -471,7 +609,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
   if (!plan.isFollowUp) {
     const mentioned = await findMentionedProducts(plan, connectors, context);
     if (mentioned.length === 0) {
-      const explicitNamedAsk = plan.raw.match(/(?:how\s+much\s+is|price\s+of|cost\s+of|is)\s+(?:the\s+)?([a-z][a-z0-9\s-]{2,40}?\s+(?:model\s+)?(?:\d+[a-z]?|pro|plus|max|ultra|mini|lite|air|se))\s*(?:\?|$|in\s+stock)/i);
+      const explicitNamedAsk = plan.raw.match(/(?:how\s+much\s+is|price\s+of|cost\s+of|is)\s+(?:the\s+)?([a-z][a-z0-9\s-]{2,40}?\s+(?:model\s+)?(?:\d+[a-z]?|pro|plus|max|ultra|mini|lite|air|se|deluxe|premium|classic|edition|standard|basic|elite|super|signature|series|v\d+))\s*(?:\?|$|in\s+stock)/i);
       if (explicitNamedAsk && (plan.asksPrice || plan.asksStock)) {
         const missingName = explicitNamedAsk[1].trim();
         return {
