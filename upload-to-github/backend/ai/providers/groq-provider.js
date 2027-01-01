@@ -159,11 +159,12 @@ class GroqProvider extends BaseProvider {
         const calls = msg.tool_calls || [];
         if (!calls.length) {
           const text = String(msg.content || '').trim();
-          if (text && typeof onChunk === 'function') onChunk(text);
+          if (!text) throw new ProviderError('bad_response', 'Groq returned an empty reply.', { provider: 'groq', status: 502 });
+          if (typeof onChunk === 'function') onChunk(text);
           return { text, toolsCalled, sources: collectedSources, usage, model: this.model, provider: 'groq' };
         }
 
-        chatMessages.push({ role: 'assistant', content: msg.content || '', tool_calls: calls });
+        chatMessages.push({ role: 'assistant', content: msg.content ?? null, tool_calls: calls });
         for (const call of calls.slice(0, 4)) {
           const fnName = call.function?.name;
           let fnArgs = call.function?.arguments || {};
@@ -189,7 +190,8 @@ class GroqProvider extends BaseProvider {
         messages: chatMessages,
         max_tokens: maxTokens,
         temperature: 0.4,
-        stream: true
+        stream: true,
+        stream_options: { include_usage: true }
       }, signal);
       if (res.body && typeof res.body.getReader === 'function') {
         usage.providerRequests += 1;

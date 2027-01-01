@@ -1045,6 +1045,8 @@ function buildGeminiToolDeclarations(connectors = []) {
         type: 'OBJECT',
         properties: {
           query: { type: 'STRING', description: 'Short search phrase or product/dish/topic name.' },
+          sku: { type: 'STRING', description: 'Exact SKU or product identifier if provided.' },
+          brand: { type: 'STRING', description: 'Optional brand filter.' },
           maxPrice: { type: 'NUMBER', description: 'Maximum price budget if requested.' },
           minPrice: { type: 'NUMBER', description: 'Minimum price budget if requested.' },
           category: { type: 'STRING', description: 'Optional category to include.' },
@@ -1055,6 +1057,7 @@ function buildGeminiToolDeclarations(connectors = []) {
           sortBy: { type: 'STRING', description: 'Optional sort: price_asc, price_desc, or rating_desc.' },
           date: { type: 'STRING', description: 'Optional date or day filter (e.g. tomorrow, 2027-01-05).' },
           orderId: { type: 'STRING', description: 'Optional order ID (authenticated order connectors only).' },
+          availabilityStatus: { type: 'STRING', description: 'Optional status: in_stock, out_of_stock, preorder, or any.' },
           inStockOnly: { type: 'BOOLEAN', description: 'If true, only return available/in-stock items.' },
           limit: { type: 'NUMBER', description: 'Max records to return (1-10).' }
         }

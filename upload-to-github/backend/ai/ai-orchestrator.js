@@ -33,6 +33,7 @@ const EXACT_DETERMINISTIC_INTENTS = new Set([
   'orders_auth_required',
   'product',
   'product_price',
+  'product_not_found',
   'inventory',
   'count',
   'attribute_check',
@@ -43,6 +44,7 @@ const EXACT_DETERMINISTIC_INTENTS = new Set([
   'products',
   'products_followup',
   'menu_followup',
+  'courses',
   'docs_rag'
 ]);
 
@@ -308,7 +310,31 @@ class AiOrchestrator {
     }
 
     // ------------------------------------------------------------------
-    // 5. Offline Hybrid Semantic / BM25 FAQ Match
+    // 5. Fallback to verified tool result if cloud AI failed/rejected
+    // ------------------------------------------------------------------
+    if (toolHit && toolHit.handled && toolHit.answer) {
+      if (toolHit.nextQueryState) {
+        applyStateUpdate(session, toolHit.nextQueryState, configId, verifiedCustomerId);
+      }
+      emitTextIfStreaming(toolHit.answer);
+      return finish({
+        response: toolHit.answer,
+        cards: toolHit.cards || [],
+        isAI: false,
+        source: 'local-structured-fallback',
+        engine: retrieval.mode,
+        toolsCalled: toolHit.toolUsed ? [toolHit.toolUsed] : [],
+        matched: Boolean(toolHit.matched),
+        intent: toolHit.intent,
+        sources: toolHit.sources || [],
+        evidence: toolHit.isSensitive ? [] : buildEvidenceRecords(toolHit.records || [], { sourceId: toolHit.toolUsed || 'connector' }),
+        offerLead: false,
+        cached: false
+      });
+    }
+
+    // ------------------------------------------------------------------
+    // 6. Offline Hybrid Semantic / BM25 FAQ Match
     // ------------------------------------------------------------------
     if (topHit && topHit.confidence.level === 'high' && topHit.doc.kind === 'faq' && topHit.doc.answer) {
       if (this.registry.primaryName !== 'local') this.usageTracker.recordLocalAvoided(configId);

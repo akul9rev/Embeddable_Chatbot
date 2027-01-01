@@ -285,3 +285,123 @@ describe('Local Offline Intelligence primitives', () => {
     assert.equal(r2.cached, true);
   });
 });
+
+describe('Hidden AI layer bug regressions', () => {
+  it('classifies 429 quota/neurons exhaustion as non-retryable quota error', () => {
+    const { normalizeProviderError } = require('../backend/ai/provider-errors');
+    const err = Object.assign(new Error('Daily free neurons quota exceeded'), { status: 429 });
+    const norm = normalizeProviderError(err, 'cloudflare');
+    assert.equal(norm.code, 'quota');
+    assert.equal(norm.retryable, false);
+  });
+
+  it('CloudflareProvider falls back to choices[0].message.content when response is empty string', async () => {
+    const cf = new CloudflareProvider({
+      accountId: 'acc',
+      apiToken: 'tok',
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({
+          success: true,
+          result: { response: '', choices: [{ message: { content: 'From choices message.' } }] }
+        })
+      })
+    });
+    const out = await cf.generate({ messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(out.text, 'From choices message.');
+  });
+
+  it('GeminiProvider counts cumulative streaming usageMetadata ONCE instead of multiplying by chunks', async () => {
+    const mockClient = {
+      models: {
+        async generateContentStream() {
+          async function* gen() {
+            yield { text: 'Hello ', usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10 } };
+            yield { text: 'world!', usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 25 } };
+          }
+          return gen();
+        }
+      }
+    };
+    const gem = new GeminiProvider({ client: mockClient });
+    const chunks = [];
+    const out = await gem.generate({
+      messages: [{ role: 'user', content: 'hi' }],
+      onChunk: c => chunks.push(c)
+    });
+    assert.equal(out.text, 'Hello world!');
+    assert.equal(out.usage.inputTokens, 100);
+    assert.equal(out.usage.outputTokens, 25);
+  });
+
+  it('GroqProvider rejects empty toolless reply and requests stream usage', async () => {
+    let seenStreamOpts = null;
+    const groq = new GroqProvider({
+      apiKey: 'gsk_test',
+      fetchFn: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        if (body.stream) {
+          seenStreamOpts = body.stream_options;
+          return {
+            ok: true,
+            json: async () => ({ choices: [{ message: { content: 'Stream fallback ok' } }], usage: { prompt_tokens: 12, completion_tokens: 4 } })
+          };
+        }
+        return {
+          ok: true,
+          json: async () => ({ choices: [{ message: { content: '' } }] })
+        };
+      }
+    });
+    await assert.rejects(
+      () => groq.generate({
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ name: 't1', description: 'd', parameters: { properties: {} } }],
+        executeTool: async () => ({ ok: true })
+      }),
+      err => err.code === 'bad_response'
+    );
+    const streamed = await groq.generate({ messages: [{ role: 'user', content: 'hi' }], onChunk: () => {} });
+    assert.deepEqual(seenStreamOpts, { include_usage: true });
+    assert.equal(streamed.text, 'Stream fallback ok');
+  });
+
+  it('AiOrchestrator keeps product_not_found deterministic and preserves toolHit when cloud fails', async () => {
+    let cloudCalls = 0;
+    const reg = new ProviderRegistry({
+      primaryProvider: 'cloudflare',
+      cloudflare: {
+        accountId: 'a',
+        apiToken: 'b',
+        fetchFn: async () => {
+          cloudCalls += 1;
+          return { ok: false, status: 500, text: async () => 'fail' };
+        }
+      },
+      gemini: { apiKey: '' },
+      groq: { apiKey: '' }
+    });
+    const orch = new AiOrchestrator({ registry: reg, usageTracker: new UsageTracker({ persistPath: null }), embeddingService: null, hybridRetriever: new HybridRetriever(null) });
+    const conn = new JsonConnector({
+      id: 'p1', name: 'Lamps', capability: 'products',
+      settings: { records: [{ sku: 'O-1', name: 'Orbit Lamp', category: 'lamps', price: 999, stock: 3, currency: 'INR' }] }
+    });
+    const cfg = { id: 'lamps-biz', businessName: 'Lamps Co', knowledgeBase: {} };
+
+    const missing = await orch.handleMessage({ message: 'How much is Orbit Lamp Deluxe?', config: cfg, session: { id: 'm1' }, connectors: [conn] });
+    assert.equal(cloudCalls, 0);
+    assert.match(missing.response, /couldn't find/i);
+
+    const openEnded = await orch.handleMessage({ message: 'Which lamp is best for a gift?', config: cfg, session: { id: 'm2' }, connectors: [conn] });
+    assert.equal(cloudCalls, 1);
+    assert.match(openEnded.response, /Orbit Lamp/);
+    assert.match(openEnded.response, /999/);
+  });
+
+  it('exposes sku, brand, size, and availabilityStatus in cloud connector tool definitions', () => {
+    const { buildConnectorToolDefinitions } = require('../backend/ai/context-builder');
+    const { defs } = buildConnectorToolDefinitions([{ id: 'c1', name: 'Store', capability: 'products', enabled: true }]);
+    const props = defs[0].parameters.properties;
+    assert.ok(props.sku && props.brand && props.size && props.availabilityStatus);
+  });
+});

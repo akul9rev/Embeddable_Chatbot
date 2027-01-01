@@ -128,7 +128,7 @@ class CloudflareProvider extends BaseProvider {
       if (hasTools && Array.isArray(toolCalls) && toolCalls.length > 0) {
         chatMessages.push({
           role: 'assistant',
-          content: result.response || '',
+          content: typeof result.response === 'string' ? result.response : '',
           tool_calls: toolCalls
         });
 
@@ -152,7 +152,10 @@ class CloudflareProvider extends BaseProvider {
         continue;
       }
 
-      const text = String(result?.response ?? result?.choices?.[0]?.message?.content ?? '').trim();
+      const rawResp = typeof result?.response === 'string' && result.response.trim()
+        ? result.response
+        : (result?.choices?.[0]?.message?.content ?? '');
+      const text = (typeof rawResp === 'string' ? rawResp : JSON.stringify(rawResp)).trim();
       if (!text) throw new ProviderError('bad_response', 'Cloudflare returned an empty reply.', { provider: 'cloudflare', status: 502 });
       if (typeof onChunk === 'function') onChunk(text);
       return { text, toolsCalled, sources: collectedSources, usage, model: this.model, provider: 'cloudflare' };
@@ -160,7 +163,10 @@ class CloudflareProvider extends BaseProvider {
 
     const finalResult = await this.callApi({ messages: chatMessages, max_tokens: maxTokens, temperature: 0.4 }, signal);
     addUsage(finalResult);
-    const finalText = String(finalResult?.response ?? finalResult?.choices?.[0]?.message?.content ?? '').trim();
+    const rawFinal = typeof finalResult?.response === 'string' && finalResult.response.trim()
+      ? finalResult.response
+      : (finalResult?.choices?.[0]?.message?.content ?? '');
+    const finalText = (typeof rawFinal === 'string' ? rawFinal : JSON.stringify(rawFinal)).trim();
     if (!finalText) throw new ProviderError('bad_response', 'Cloudflare returned an empty final reply.', { provider: 'cloudflare', status: 502 });
     if (typeof onChunk === 'function') onChunk(finalText);
     return { text: finalText, toolsCalled, sources: collectedSources, usage, model: this.model, provider: 'cloudflare' };

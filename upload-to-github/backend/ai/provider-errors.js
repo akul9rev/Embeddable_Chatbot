@@ -22,11 +22,11 @@ function normalizeProviderError(err, provider = 'unknown') {
   if (status === 401 || status === 403 || msg.includes('api key') || msg.includes('api_key') || msg.includes('unauthorized') || msg.includes('authentication')) {
     return new ProviderError('auth', `${provider} authentication failed. Verify your API credentials.`, { provider, status: 401, retryable: false });
   }
+  if (msg.includes('quota') || msg.includes('neurons') || msg.includes('resource_exhausted') || msg.includes('credit')) {
+    return new ProviderError('quota', `${provider} usage quota exhausted.`, { provider, status: status || 429, retryable: false });
+  }
   if (status === 429 || msg.includes('rate limit') || msg.includes('too many requests')) {
     return new ProviderError('rate_limit', `${provider} rate limit reached.`, { provider, status: 429, retryable: true });
-  }
-  if (msg.includes('quota') || msg.includes('neurons') || msg.includes('resource_exhausted') || msg.includes('credit')) {
-    return new ProviderError('quota', `${provider} usage quota exhausted.`, { provider, status: 429, retryable: false });
   }
   return new ProviderError('unavailable', `${provider} is temporarily unavailable.`, { provider, status: status || 502, retryable: true });
 }

@@ -143,14 +143,17 @@ class GeminiProvider extends BaseProvider {
           'Gemini stream timed out.'
         );
         let text = '';
+        let lastStreamMeta = null;
         for await (const chunk of stream) {
           if (signal?.aborted) break;
-          addUsage(chunk?.usageMetadata);
+          // Gemini stream usageMetadata is cumulative — only add once after the stream ends!
+          if (chunk?.usageMetadata) lastStreamMeta = chunk.usageMetadata;
           if (chunk?.text) {
             text += chunk.text;
             onChunk(chunk.text);
           }
         }
+        addUsage(lastStreamMeta);
         return { text: text.trim(), toolsCalled, sources: collectedSources, usage, model: this.model, provider: 'gemini' };
       }
 
