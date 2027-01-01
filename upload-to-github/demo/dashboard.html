@@ -1,0 +1,957 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Owner Dashboard — Embeddable Chatbot</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%2318181b'/%3E%3Cpath d='M20 26a6 6 0 0 1 6-6h12a6 6 0 0 1 6 6v9a6 6 0 0 1-6 6h-7l-7 5v-5a6 6 0 0 1-4-5.6V26z' fill='white'/%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --bg: #fafaf9; --surface: #ffffff; --soft: #f4f4f2;
+      --ink: #18181b; --ink-soft: #52525b; --muted: #71717a;
+      --line: #e7e5e4; --ok: #059669; --warn: #b45309; --err: #dc2626;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif; background: var(--bg); color: var(--ink); line-height: 1.5; }
+    .hidden { display: none !important; }
+
+    /* Auth Gate */
+    .auth-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
+    .auth-card { width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 32px; box-shadow: 0 12px 32px rgba(0,0,0,0.05); }
+    .auth-card h1 { margin: 0 0 8px; font-size: 1.4rem; letter-spacing: -0.02em; }
+    .auth-card p { margin: 0 0 20px; font-size: 13.5px; color: var(--ink-soft); }
+
+    /* App Shell */
+    .app { display: grid; grid-template-columns: 232px 1fr; min-height: 100vh; }
+    aside { background: var(--surface); border-right: 1px solid var(--line); padding: 20px 14px; display: flex; flex-direction: column; gap: 6px; position: sticky; top: 0; height: 100vh; }
+    .logo { font-weight: 650; font-size: 14.5px; padding: 0 10px 14px; border-bottom: 1px solid var(--line); margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
+    .logo a { font-size: 12px; color: var(--muted); text-decoration: none; font-weight: 500; }
+    .nav-btn {
+      border: none; background: transparent; color: var(--ink-soft); font-family: inherit;
+      font-size: 13.5px; font-weight: 520; padding: 9px 12px; border-radius: 10px;
+      text-align: left; cursor: pointer; display: flex; justify-content: space-between; align-items: center;
+    }
+    .nav-btn:hover { background: var(--soft); color: var(--ink); }
+    .nav-btn.active { background: var(--ink); color: #fff; }
+    .nav-count { font-size: 11px; padding: 1px 6px; border-radius: 99px; background: rgba(0,0,0,0.08); }
+    .nav-btn.active .nav-count { background: rgba(255,255,255,0.22); }
+    .biz-picker { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
+    .biz-picker label { font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+
+    main { padding: 28px 32px 80px; max-width: 1040px; width: 100%; }
+    .page-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 24px; flex-wrap: wrap; }
+    .page-head h1 { margin: 0 0 4px; font-size: 1.65rem; letter-spacing: -0.03em; }
+    .page-head p { margin: 0; font-size: 13.5px; color: var(--ink-soft); }
+
+    .card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 20px; margin-bottom: 16px; }
+    .card h2 { margin: 0 0 6px; font-size: 15px; font-weight: 620; }
+    .card-sub { margin: 0 0 14px; font-size: 13px; color: var(--muted); }
+
+    .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 18px; }
+    .metric { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+    .metric-label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .metric-val { font-size: 1.7rem; font-weight: 650; letter-spacing: -0.03em; }
+
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
+    .field label { font-size: 12px; font-weight: 550; color: var(--ink-soft); }
+    input, select, textarea {
+      font-family: inherit; font-size: 13.5px; color: var(--ink);
+      background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+      padding: 9px 11px; outline: none; width: 100%;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--ink); }
+    textarea { resize: vertical; }
+    .btn {
+      border: 1px solid var(--line); background: var(--surface); color: var(--ink);
+      font-family: inherit; font-size: 13px; font-weight: 560; padding: 8px 15px;
+      border-radius: 999px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--ink); }
+    .btn:disabled { opacity: 0.55; cursor: wait; }
+    .btn-dark { background: var(--ink); border-color: var(--ink); color: #fff; }
+    .btn-danger { color: var(--err); border-color: rgba(220,38,38,0.3); }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+    .toast { font-size: 13px; margin: 10px 0; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--soft); }
+    .toast.ok { background: #ecfdf5; border-color: #a7f3d0; color: #065f46; }
+    .toast.warn { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+    .toast.err { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { font-size: 11.5px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+
+    .badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 99px; background: var(--soft); color: var(--ink-soft); }
+    .badge.ok { background: #ecfdf5; color: #065f46; }
+    .badge.warn { background: #fffbeb; color: #92400e; }
+
+    .wizard-steps { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 18px; }
+    .w-step { font-size: 12px; padding: 5px 11px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); background: var(--surface); }
+    .w-step.active { background: var(--ink); border-color: var(--ink); color: #fff; }
+    .w-step.done { border-color: #a7f3d0; background: #ecfdf5; color: #065f46; }
+
+    .faq-item { border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-bottom: 10px; background: var(--bg); }
+    .code-box { background: #18181b; color: #f4f4f5; border-radius: 12px; padding: 14px; font-family: ui-monospace, monospace; font-size: 12px; overflow-x: auto; }
+    .code-box pre { margin: 0; }
+    .empty { padding: 28px 16px; text-align: center; color: var(--muted); font-size: 13.5px; }
+
+    @media (max-width: 820px) {
+      .app { grid-template-columns: 1fr; }
+      aside { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--line); flex-direction: row; flex-wrap: wrap; }
+      .logo, .biz-picker { width: 100%; border: none; margin: 0; padding: 6px 4px; }
+      .metrics, .grid-2 { grid-template-columns: 1fr 1fr; }
+      main { padding: 20px 16px 60px; }
+    }
+    @media (max-width: 520px) { .metrics, .grid-2 { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div id="auth-view" class="auth-wrap">
+    <form class="auth-card" id="login-form">
+      <h1>Owner Dashboard</h1>
+      <p>Sign in with your server's <code>ADMIN_API_KEY</code> or business-scoped API key. Keys stay in session memory only and are never embedded in public pages.</p>
+      <div class="field">
+        <label for="admin-key-input">Admin or Business API Key</label>
+        <input id="admin-key-input" type="password" placeholder="Enter your API key" required autocomplete="off" />
+      </div>
+      <div id="auth-error" class="toast err hidden" role="alert"></div>
+      <div class="btn-row" style="justify-content:space-between;margin-top:14px;">
+        <a href="/" style="font-size:13px;color:var(--muted);text-decoration:none;">← Back to demo</a>
+        <button type="submit" class="btn btn-dark" id="login-btn">Sign in</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="app-view" class="app hidden">
+    <aside>
+      <div class="logo">
+        <span>Chatbot Console</span>
+        <a href="/">Site ↗</a>
+      </div>
+      <button type="button" class="nav-btn active" data-tab="overview">Overview</button>
+      <button type="button" class="nav-btn" data-tab="onboarding">New Chatbot</button>
+      <button type="button" class="nav-btn" data-tab="knowledge">Knowledge</button>
+      <button type="button" class="nav-btn" data-tab="appearance">Appearance</button>
+      <button type="button" class="nav-btn" data-tab="unanswered">Unanswered <span class="nav-count" id="nav-uq-count">0</span></button>
+      <button type="button" class="nav-btn" data-tab="leads">Leads <span class="nav-count" id="nav-lead-count">0</span></button>
+      <button type="button" class="nav-btn" data-tab="conversations">Conversations</button>
+      <button type="button" class="nav-btn" data-tab="install">Installation</button>
+      <button type="button" class="nav-btn" data-tab="settings">Settings</button>
+
+      <div class="biz-picker">
+        <label for="biz-select">Active business</label>
+        <select id="biz-select"></select>
+        <button type="button" class="btn" id="signout-btn" style="width:100%;justify-content:center;padding:6px 10px;font-size:12px;">Sign out</button>
+      </div>
+    </aside>
+
+    <main>
+      <div id="global-toast" class="toast hidden" role="status"></div>
+
+      <!-- OVERVIEW -->
+      <section data-pane="overview">
+        <div class="page-head">
+          <div>
+            <h1>Overview</h1>
+            <p>Real metrics recorded for <strong id="ov-biz-name">—</strong>.</p>
+          </div>
+          <select id="ov-days" style="width:auto;">
+            <option value="7">Last 7 days</option>
+            <option value="30" selected>Last 30 days</option>
+            <option value="90">Last 90 days</option>
+          </select>
+        </div>
+        <div class="metrics" id="ov-metrics"></div>
+        <div class="grid-2">
+          <div class="card">
+            <h2>Top unanswered questions</h2>
+            <p class="card-sub">Approve answers to improve future visitor replies.</p>
+            <div id="ov-unanswered"></div>
+          </div>
+          <div class="card">
+            <h2>Recent enquiries</h2>
+            <p class="card-sub">Latest leads captured via your widget.</p>
+            <div id="ov-leads"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- GUIDED ONBOARDING WIZARD -->
+      <section data-pane="onboarding" class="hidden">
+        <div class="page-head">
+          <div>
+            <h1>Create your chatbot</h1>
+            <p>Turn a website URL (or manual details) into an approved, ready-to-embed assistant.</p>
+          </div>
+        </div>
+        <div class="wizard-steps" id="wiz-steps">
+          <span class="w-step active" data-w="1">1. Website</span>
+          <span class="w-step" data-w="2">2. Extract</span>
+          <span class="w-step" data-w="3">3. Review</span>
+          <span class="w-step" data-w="4">4. Customize</span>
+          <span class="w-step" data-w="5">5. Publish</span>
+        </div>
+
+        <div class="card" id="wiz-1">
+          <h2>Enter your website URL</h2>
+          <p class="card-sub">We check <code>robots.txt</code> and read up to 6 public pages (About, Pricing, FAQ, Contact, Policies). Everything starts as an unverified draft for your review.</p>
+          <div class="grid-2">
+            <div class="field"><label for="wiz-slug">Chatbot ID (slug)</label><input id="wiz-slug" placeholder="e.g. acme-bakery" /></div>
+            <div class="field"><label for="wiz-url">Website URL (optional)</label><input id="wiz-url" type="url" placeholder="https://example-business.com" /></div>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-dark" id="wiz-extract-btn">Extract from website</button>
+            <button type="button" class="btn" id="wiz-manual-btn">Set up manually</button>
+          </div>
+        </div>
+
+        <div class="card hidden" id="wiz-2">
+          <h2>Reading public pages…</h2>
+          <p class="card-sub" id="wiz-extract-status">Checking robots.txt and extracting business facts.</p>
+        </div>
+
+        <div class="card hidden" id="wiz-3">
+          <h2>Review &amp; approve extracted facts</h2>
+          <p class="card-sub" id="wiz-source-note">Only approved facts are published to your chatbot. Missing fields stay blank — nothing is invented.</p>
+          <div class="grid-2">
+            <div class="field"><label>Business name</label><input id="wiz-name" /></div>
+            <div class="field"><label>Contact email</label><input id="wiz-email" type="email" /></div>
+            <div class="field"><label>Phone (optional)</label><input id="wiz-phone" /></div>
+            <div class="field"><label>Opening hours</label><input id="wiz-hours" /></div>
+            <div class="field" style="grid-column:1/-1;"><label>Description</label><textarea id="wiz-desc" rows="2"></textarea></div>
+            <div class="field" style="grid-column:1/-1;"><label>Pricing summary</label><textarea id="wiz-pricing" rows="2"></textarea></div>
+            <div class="field"><label>Shipping / delivery</label><textarea id="wiz-shipping" rows="2"></textarea></div>
+            <div class="field"><label>Returns / refunds</label><textarea id="wiz-returns" rows="2"></textarea></div>
+          </div>
+          <div id="wiz-pages-list" class="card-sub" style="margin-top:8px;"></div>
+          <div class="btn-row">
+            <button type="button" class="btn" id="wiz-back-1">Back</button>
+            <button type="button" class="btn btn-dark" id="wiz-to-4">Continue to appearance</button>
+          </div>
+        </div>
+
+        <div class="card hidden" id="wiz-4">
+          <h2>Customize appearance</h2>
+          <div class="grid-2">
+            <div class="field"><label>Header title</label><input id="wiz-title" /></div>
+            <div class="field"><label>Primary color</label><input id="wiz-color" type="color" value="#18181b" style="height:40px;padding:3px;" /></div>
+            <div class="field"><label>Theme</label><select id="wiz-theme"><option value="light">Light</option><option value="dark">Dark</option><option value="system">System</option></select></div>
+            <div class="field"><label>Position</label><select id="wiz-pos"><option value="bottom-right">Bottom right</option><option value="bottom-left">Bottom left</option></select></div>
+          </div>
+          <div id="wiz-warnings"></div>
+          <div class="btn-row">
+            <button type="button" class="btn" id="wiz-back-3">Back</button>
+            <button type="button" class="btn" id="wiz-save-draft">Save draft</button>
+            <button type="button" class="btn btn-dark" id="wiz-publish-btn">Publish chatbot</button>
+          </div>
+        </div>
+
+        <div class="card hidden" id="wiz-5">
+          <h2>Your chatbot is published</h2>
+          <p class="card-sub">Paste this single line before <code>&lt;/body&gt;</code> on your website.</p>
+          <div class="code-box"><pre><code id="wiz-snippet"></code></pre></div>
+          <div class="btn-row" style="margin-top:14px;">
+            <button type="button" class="btn btn-dark" id="wiz-copy-btn">Copy embed code</button>
+            <button type="button" class="btn" id="wiz-open-kb">Edit knowledge base</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- KNOWLEDGE -->
+      <section data-pane="knowledge" class="hidden">
+        <div class="page-head">
+          <div>
+            <h1>Knowledge base</h1>
+            <p>Draft status: <span class="badge" id="kb-status-badge">—</span> · Published version: <strong id="kb-version">v1</strong></p>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn" id="kb-export-btn">Export JSON</button>
+            <button type="button" class="btn" id="kb-save-draft-btn">Save draft</button>
+            <button type="button" class="btn btn-dark" id="kb-publish-btn">Publish changes</button>
+          </div>
+        </div>
+        <div id="kb-warnings"></div>
+
+        <div class="card">
+          <h2>Business details &amp; policies</h2>
+          <div class="grid-2">
+            <div class="field"><label>Business name</label><input id="kb-name" /></div>
+            <div class="field"><label>Contact email</label><input id="kb-email" type="email" /></div>
+            <div class="field"><label>Phone</label><input id="kb-phone" /></div>
+            <div class="field"><label>WhatsApp number</label><input id="kb-whatsapp" placeholder="+91..." /></div>
+            <div class="field"><label>Booking URL</label><input id="kb-booking-url" type="url" placeholder="https://cal.com/..." /></div>
+            <div class="field"><label>Location</label><input id="kb-location" /></div>
+            <div class="field"><label>Hours</label><input id="kb-hours" /></div>
+            <div class="field"><label>Timezone</label><input id="kb-timezone" placeholder="IST / UTC / EST" /></div>
+            <div class="field" style="grid-column:1/-1;"><label>About / description</label><textarea id="kb-desc" rows="2"></textarea></div>
+            <div class="field" style="grid-column:1/-1;"><label>Services (one per line)</label><textarea id="kb-services" rows="3"></textarea></div>
+            <div class="field"><label>Pricing summary</label><textarea id="kb-pricing" rows="2"></textarea></div>
+            <div class="field"><label>Shipping / delivery policy</label><textarea id="kb-shipping" rows="2"></textarea></div>
+            <div class="field"><label>Return policy</label><textarea id="kb-return" rows="2"></textarea></div>
+            <div class="field"><label>Refund policy</label><textarea id="kb-refund" rows="2"></textarea></div>
+            <div class="field" style="grid-column:1/-1;"><label>Booking instructions</label><textarea id="kb-booking-info" rows="2"></textarea></div>
+            <div class="field" style="grid-column:1/-1;"><label>Discount policy</label><textarea id="kb-discount" rows="2"></textarea></div>
+            <div class="field" style="grid-column:1/-1;"><label>Additional custom instructions</label><textarea id="kb-system-prompt" rows="2"></textarea></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <h2 style="margin:0;">Approved FAQs</h2>
+            <button type="button" class="btn" id="add-faq-btn">+ Add FAQ</button>
+          </div>
+          <div id="kb-faqs"></div>
+        </div>
+
+        <div class="card">
+          <h2>Import FAQs or notes</h2>
+          <p class="card-sub">Supports CSV (<code>question,answer</code>), Markdown/Text (<code>Q: ... / A: ...</code>), or JSON.</p>
+          <div class="grid-2">
+            <div class="field"><label>Format</label><select id="imp-format"><option value="csv">CSV</option><option value="markdown">Markdown / Text</option><option value="json">JSON</option></select></div>
+          </div>
+          <div class="field"><textarea id="imp-content" rows="4" placeholder="Paste CSV, Markdown, or JSON content here…"></textarea></div>
+          <button type="button" class="btn" id="imp-run-btn">Import into draft</button>
+        </div>
+
+        <div class="card">
+          <h2>Version history &amp; rollback</h2>
+          <div id="kb-versions"></div>
+        </div>
+      </section>
+
+      <!-- APPEARANCE -->
+      <section data-pane="appearance" class="hidden">
+        <div class="page-head">
+          <div><h1>Appearance</h1><p>Match your website's look and feel.</p></div>
+          <button type="button" class="btn btn-dark" id="ap-save-btn">Save &amp; publish</button>
+        </div>
+        <div class="card">
+          <div class="grid-2">
+            <div class="field"><label>Chat title</label><input id="ap-title" /></div>
+            <div class="field"><label>Subtitle</label><input id="ap-subtitle" /></div>
+            <div class="field"><label>Primary color</label><input id="ap-primary" type="color" style="height:40px;padding:3px;" /></div>
+            <div class="field"><label>Secondary color</label><input id="ap-secondary" type="color" style="height:40px;padding:3px;" /></div>
+            <div class="field"><label>Theme</label><select id="ap-theme"><option value="light">Light</option><option value="dark">Dark</option><option value="system">System</option></select></div>
+            <div class="field"><label>Position</label><select id="ap-pos"><option value="bottom-right">Bottom right</option><option value="bottom-left">Bottom left</option><option value="top-right">Top right</option><option value="top-left">Top left</option></select></div>
+            <div class="field" style="grid-column:1/-1;"><label>Welcome message</label><textarea id="ap-welcome" rows="2"></textarea></div>
+            <div class="field" style="grid-column:1/-1;"><label>Quick replies (comma-separated)</label><input id="ap-quick" /></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- UNANSWERED QUESTIONS -->
+      <section data-pane="unanswered" class="hidden">
+        <div class="page-head">
+          <div><h1>Unanswered questions</h1><p>Grouped visitor topics your knowledge base did not cover yet. Personal emails &amp; phone numbers are automatically redacted.</p></div>
+        </div>
+        <div class="card" id="uq-list"></div>
+      </section>
+
+      <!-- LEADS -->
+      <section data-pane="leads" class="hidden">
+        <div class="page-head">
+          <div><h1>Leads</h1><p>Manage enquiries captured through your chat widget.</p></div>
+          <div class="btn-row">
+            <input id="lead-search" placeholder="Search name, email…" style="width:200px;" />
+            <select id="lead-status-filter" style="width:auto;">
+              <option value="">All statuses</option>
+              <option value="new">New</option>
+              <option value="contacted">Contacted</option>
+              <option value="qualified">Qualified</option>
+              <option value="resolved">Resolved</option>
+              <option value="closed">Closed</option>
+            </select>
+            <button type="button" class="btn" id="lead-export-btn">Export CSV</button>
+          </div>
+        </div>
+        <div class="card" style="overflow-x:auto;" id="leads-table-wrap"></div>
+      </section>
+
+      <!-- CONVERSATIONS -->
+      <section data-pane="conversations" class="hidden">
+        <div class="page-head">
+          <div><h1>Conversations</h1><p>Stored chat transcripts (controlled by <code>STORE_CONVERSATIONS</code>).</p></div>
+        </div>
+        <div class="card" id="conv-list"></div>
+      </section>
+
+      <!-- INSTALLATION -->
+      <section data-pane="install" class="hidden">
+        <div class="page-head">
+          <div><h1>Installation</h1><p>One line of code works on almost every website.</p></div>
+          <button type="button" class="btn" id="install-check-btn">Verify configuration</button>
+        </div>
+        <div id="install-check-result"></div>
+        <div class="card">
+          <div class="field" style="max-width:260px;">
+            <label for="inst-platform">Platform</label>
+            <select id="inst-platform">
+              <option value="html">Plain HTML / JS</option>
+              <option value="url">1-Line URL (Shopify / Webflow / Wix / Squarespace)</option>
+              <option value="iframe">iframe (restricted builders)</option>
+              <option value="nextjs">Next.js</option>
+              <option value="react">React / Vue</option>
+              <option value="gtm">Google Tag Manager</option>
+            </select>
+          </div>
+          <div class="code-box"><pre><code id="inst-code"></code></pre></div>
+          <div class="btn-row" style="margin-top:12px;">
+            <button type="button" class="btn btn-dark" id="inst-copy-btn">Copy snippet</button>
+          </div>
+          <p class="card-sub" style="margin-top:12px;margin-bottom:0;" id="inst-guide"></p>
+        </div>
+      </section>
+
+      <!-- SETTINGS -->
+      <section data-pane="settings" class="hidden">
+        <div class="page-head"><div><h1>Settings</h1><p>Live server diagnostics (read-only; secrets are never shown).</p></div></div>
+        <div class="card" id="settings-info"></div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    let apiKey = sessionStorage.getItem('ec_admin_key') || '';
+    let activeBiz = 'noir-vogue';
+    let currentRecord = null;
+    let wizDraft = null;
+
+    function esc(s) {
+      return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    }
+
+    function showToast(msg, kind = '') {
+      const el = document.getElementById('global-toast');
+      el.textContent = msg;
+      el.className = 'toast' + (kind ? ' ' + kind : '');
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.add('hidden'), 4500);
+    }
+
+    async function api(path, options = {}) {
+      const headers = { 'Content-Type': 'application/json', 'X-Admin-Key': apiKey, ...(options.headers || {}) };
+      const res = await fetch(path, { ...options, headers });
+      if (options.raw) return res;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    async function bootstrap() {
+      try {
+        const res = await api('/api/admin/configs');
+        document.getElementById('auth-view').classList.add('hidden');
+        document.getElementById('app-view').classList.remove('hidden');
+        const sel = document.getElementById('biz-select');
+        sel.innerHTML = res.configs.map(c => `<option value="${esc(c.id)}">${esc(c.title)} (${esc(c.id)})</option>`).join('');
+        if (!res.configs.some(c => c.id === activeBiz) && res.configs[0]) activeBiz = res.configs[0].id;
+        sel.value = activeBiz;
+        await refreshAll();
+        if (location.hash === '#onboarding') switchTab('onboarding');
+      } catch (err) {
+        sessionStorage.removeItem('ec_admin_key');
+        apiKey = '';
+        document.getElementById('auth-view').classList.remove('hidden');
+        document.getElementById('app-view').classList.add('hidden');
+        const box = document.getElementById('auth-error');
+        box.textContent = err.message;
+        box.classList.remove('hidden');
+      }
+    }
+
+    document.getElementById('login-form').addEventListener('submit', async e => {
+      e.preventDefault();
+      apiKey = document.getElementById('admin-key-input').value.trim();
+      sessionStorage.setItem('ec_admin_key', apiKey);
+      document.getElementById('auth-error').classList.add('hidden');
+      await bootstrap();
+    });
+
+    document.getElementById('signout-btn').addEventListener('click', () => {
+      sessionStorage.removeItem('ec_admin_key');
+      location.reload();
+    });
+
+    document.getElementById('biz-select').addEventListener('change', async e => {
+      activeBiz = e.target.value;
+      await refreshAll();
+    });
+
+    function switchTab(name) {
+      document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+      document.querySelectorAll('[data-pane]').forEach(p => p.classList.toggle('hidden', p.dataset.pane !== name));
+      if (name === 'install') renderInstallCode();
+    }
+    document.querySelectorAll('.nav-btn').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+
+    async function refreshAll() {
+      await Promise.all([loadOverview(), loadConfigEditor(), loadUnanswered(), loadLeads(), loadConversations(), loadSettings()]);
+      renderInstallCode();
+    }
+
+    async function loadOverview() {
+      const days = document.getElementById('ov-days').value;
+      const { metrics } = await api(`/api/admin/overview?configId=${encodeURIComponent(activeBiz)}&days=${days}`);
+      document.getElementById('ov-biz-name').textContent = activeBiz;
+      document.getElementById('nav-uq-count').textContent = metrics.unansweredTopics;
+      document.getElementById('nav-lead-count').textContent = metrics.leadsCaptured;
+      document.getElementById('ov-metrics').innerHTML = [
+        ['Conversations', metrics.totalConversations],
+        ['Messages', metrics.messagesReceived],
+        ['Leads captured', metrics.leadsCaptured],
+        ['Unanswered', metrics.unansweredCount],
+        ['AI replies', metrics.aiReplies],
+        ['Fallback replies', metrics.fallbackReplies],
+        ['Helpful 👍', metrics.feedbackUp],
+        ['Needs work 👎', metrics.feedbackDown]
+      ].map(([l, v]) => `<div class="metric"><div class="metric-label">${l}</div><div class="metric-val">${v}</div></div>`).join('');
+
+      document.getElementById('ov-unanswered').innerHTML = metrics.topUnanswered.length
+        ? metrics.topUnanswered.map(u => `<div style="padding:8px 0;border-bottom:1px solid var(--line);font-size:13px;"><strong>${esc(u.sampleQuestion)}</strong> <span class="badge warn">${u.count}×</span></div>`).join('')
+        : '<div class="empty">No unanswered questions yet.</div>';
+
+      document.getElementById('ov-leads').innerHTML = metrics.recentLeads.length
+        ? metrics.recentLeads.map(l => `<div style="padding:8px 0;border-bottom:1px solid var(--line);font-size:13px;"><strong>${esc(l.name)}</strong> · ${esc(l.email)} <span class="badge">${esc(l.status)}</span></div>`).join('')
+        : '<div class="empty">No enquiries captured yet.</div>';
+    }
+    document.getElementById('ov-days').addEventListener('change', loadOverview);
+
+    async function loadConfigEditor() {
+      currentRecord = await api(`/api/admin/configs/${encodeURIComponent(activeBiz)}`);
+      const c = currentRecord.draft || currentRecord.published;
+      const kb = c.knowledgeBase || {};
+      document.getElementById('kb-status-badge').textContent = currentRecord.status;
+      document.getElementById('kb-status-badge').className = 'badge ' + (currentRecord.status === 'published' ? 'ok' : 'warn');
+      document.getElementById('kb-version').textContent = 'v' + currentRecord.version;
+
+      document.getElementById('kb-warnings').innerHTML = (currentRecord.warnings || []).length
+        ? `<div class="toast warn">${currentRecord.warnings.map(esc).join(' · ')}</div>` : '';
+
+      document.getElementById('kb-name').value = c.businessName || '';
+      document.getElementById('kb-email').value = c.contactEmail || '';
+      document.getElementById('kb-phone').value = c.contactPhone || '';
+      document.getElementById('kb-whatsapp').value = c.whatsappNumber || '';
+      document.getElementById('kb-booking-url').value = c.bookingUrl || '';
+      document.getElementById('kb-location').value = c.location || kb.location || '';
+      document.getElementById('kb-hours').value = kb.hours || '';
+      document.getElementById('kb-timezone').value = kb.timezone || '';
+      document.getElementById('kb-desc').value = kb.description || '';
+      document.getElementById('kb-services').value = (kb.services || []).join('\n');
+      document.getElementById('kb-pricing').value = kb.pricing || '';
+      document.getElementById('kb-shipping').value = kb.shippingPolicy || '';
+      document.getElementById('kb-return').value = kb.returnPolicy || '';
+      document.getElementById('kb-refund').value = kb.refundPolicy || '';
+      document.getElementById('kb-booking-info').value = kb.bookingInfo || '';
+      document.getElementById('kb-discount').value = kb.discountPolicy || '';
+      document.getElementById('kb-system-prompt').value = c.systemPrompt || '';
+
+      document.getElementById('ap-title').value = c.title || '';
+      document.getElementById('ap-subtitle').value = c.subtitle || '';
+      document.getElementById('ap-primary').value = c.primaryColor || '#18181b';
+      document.getElementById('ap-secondary').value = c.secondaryColor || '#3f3f46';
+      document.getElementById('ap-theme').value = c.theme || 'light';
+      document.getElementById('ap-pos').value = c.position || 'bottom-right';
+      document.getElementById('ap-welcome').value = c.welcomeMessage || '';
+      document.getElementById('ap-quick').value = (c.quickReplies || []).join(', ');
+
+      renderFaqs(kb.faqs || []);
+      renderVersions(currentRecord.versions || []);
+    }
+
+    function renderFaqs(faqs) {
+      const wrap = document.getElementById('kb-faqs');
+      if (!faqs.length) { wrap.innerHTML = '<div class="empty">No FAQs added yet.</div>'; return; }
+      wrap.innerHTML = faqs.map((f, i) => `
+        <div class="faq-item" data-faq-idx="${i}">
+          <div class="field"><label>Question</label><input class="faq-q" value="${esc(f.question)}" /></div>
+          <div class="field"><label>Answer</label><textarea class="faq-a" rows="2">${esc(f.answer)}</textarea></div>
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+            <label style="display:flex;gap:6px;align-items:center;cursor:pointer;"><input type="checkbox" class="faq-approved" style="width:auto;" ${f.approved !== false ? 'checked' : ''} /> Approved for visitors</label>
+            <button type="button" class="btn btn-danger" style="padding:4px 10px;font-size:12px;" onclick="this.closest('.faq-item').remove()">Remove</button>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    document.getElementById('add-faq-btn').addEventListener('click', () => {
+      const wrap = document.getElementById('kb-faqs');
+      const empty = wrap.querySelector('.empty');
+      if (empty) empty.remove();
+      const div = document.createElement('div');
+      div.className = 'faq-item';
+      div.innerHTML = `<div class="field"><label>Question</label><input class="faq-q" placeholder="Common visitor question" /></div><div class="field"><label>Answer</label><textarea class="faq-a" rows="2" placeholder="Verified answer"></textarea></div><div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;"><label style="display:flex;gap:6px;align-items:center;"><input type="checkbox" class="faq-approved" style="width:auto;" checked /> Approved for visitors</label><button type="button" class="btn btn-danger" style="padding:4px 10px;font-size:12px;" onclick="this.closest('.faq-item').remove()">Remove</button></div>`;
+      wrap.prepend(div);
+    });
+
+    function collectConfigFromForm() {
+      const base = currentRecord.draft || currentRecord.published;
+      const faqs = [...document.querySelectorAll('#kb-faqs .faq-item')].map((el, i) => ({
+        id: `faq_${i + 1}`,
+        question: el.querySelector('.faq-q').value.trim(),
+        answer: el.querySelector('.faq-a').value.trim(),
+        approved: el.querySelector('.faq-approved').checked
+      })).filter(f => f.question && f.answer);
+
+      return {
+        ...base,
+        businessName: document.getElementById('kb-name').value.trim(),
+        contactEmail: document.getElementById('kb-email').value.trim(),
+        contactPhone: document.getElementById('kb-phone').value.trim(),
+        whatsappNumber: document.getElementById('kb-whatsapp').value.trim(),
+        bookingUrl: document.getElementById('kb-booking-url').value.trim(),
+        location: document.getElementById('kb-location').value.trim(),
+        systemPrompt: document.getElementById('kb-system-prompt').value.trim(),
+        title: document.getElementById('ap-title').value.trim() || document.getElementById('kb-name').value.trim(),
+        subtitle: document.getElementById('ap-subtitle').value.trim(),
+        primaryColor: document.getElementById('ap-primary').value,
+        secondaryColor: document.getElementById('ap-secondary').value,
+        theme: document.getElementById('ap-theme').value,
+        position: document.getElementById('ap-pos').value,
+        welcomeMessage: document.getElementById('ap-welcome').value.trim(),
+        quickReplies: document.getElementById('ap-quick').value.split(',').map(s => s.trim()).filter(Boolean),
+        knowledgeBase: {
+          ...(base.knowledgeBase || {}),
+          description: document.getElementById('kb-desc').value.trim(),
+          services: document.getElementById('kb-services').value.split('\n').map(s => s.trim()).filter(Boolean),
+          pricing: document.getElementById('kb-pricing').value.trim(),
+          hours: document.getElementById('kb-hours').value.trim(),
+          timezone: document.getElementById('kb-timezone').value.trim(),
+          location: document.getElementById('kb-location').value.trim(),
+          shippingPolicy: document.getElementById('kb-shipping').value.trim(),
+          returnPolicy: document.getElementById('kb-return').value.trim(),
+          refundPolicy: document.getElementById('kb-refund').value.trim(),
+          bookingInfo: document.getElementById('kb-booking-info').value.trim(),
+          discountPolicy: document.getElementById('kb-discount').value.trim(),
+          faqs
+        }
+      };
+    }
+
+    document.getElementById('kb-save-draft-btn').addEventListener('click', async () => {
+      try {
+        await api(`/api/admin/configs/${encodeURIComponent(activeBiz)}`, { method: 'PUT', body: JSON.stringify(collectConfigFromForm()) });
+        showToast('Draft saved.', 'ok');
+        await loadConfigEditor();
+      } catch (err) { showToast(err.message, 'err'); }
+    });
+
+    async function publishCurrent() {
+      try {
+        const res = await api(`/api/admin/configs/${encodeURIComponent(activeBiz)}/publish`, { method: 'POST', body: JSON.stringify({ config: collectConfigFromForm() }) });
+        showToast(`Published version v${res.version}.`, 'ok');
+        await loadConfigEditor();
+        renderInstallCode();
+      } catch (err) { showToast(err.message, 'err'); }
+    }
+    document.getElementById('kb-publish-btn').addEventListener('click', publishCurrent);
+    document.getElementById('ap-save-btn').addEventListener('click', publishCurrent);
+
+    document.getElementById('kb-export-btn').addEventListener('click', async () => {
+      const res = await api(`/api/admin/configs/${encodeURIComponent(activeBiz)}/export`, { raw: true });
+      const blob = await res.blob();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${activeBiz}.json`;
+      a.click();
+    });
+
+    document.getElementById('imp-run-btn').addEventListener('click', async () => {
+      try {
+        const format = document.getElementById('imp-format').value;
+        const content = document.getElementById('imp-content').value;
+        const res = await api('/api/onboarding/import', { method: 'POST', body: JSON.stringify({ format, content }) });
+        const cur = collectConfigFromForm();
+        const merged = [...(cur.knowledgeBase.faqs || []), ...(res.faqs || [])];
+        renderFaqs(merged);
+        if (res.notes) {
+          document.getElementById('kb-desc').value = [document.getElementById('kb-desc').value, res.notes].filter(Boolean).join('\n\n');
+        }
+        showToast(`Imported ${(res.faqs || []).length} FAQ(s) into editor — click Save draft or Publish.`, 'ok');
+      } catch (err) { showToast(err.message, 'err'); }
+    });
+
+    function renderVersions(versions) {
+      const wrap = document.getElementById('kb-versions');
+      if (!versions.length) { wrap.innerHTML = '<div class="empty">No published versions yet.</div>'; return; }
+      wrap.innerHTML = versions.map(v => `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--line);font-size:13px;">
+          <div><strong>v${v.version}</strong> · ${esc(v.note || 'Published')} <span style="color:var(--muted);">(${new Date(v.publishedAt).toLocaleString()})</span></div>
+          <button type="button" class="btn" style="padding:4px 10px;font-size:12px;" data-rollback="${v.version}">Restore</button>
+        </div>
+      `).join('');
+      wrap.querySelectorAll('[data-rollback]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          try {
+            await api(`/api/admin/configs/${encodeURIComponent(activeBiz)}/rollback`, { method: 'POST', body: JSON.stringify({ version: Number(btn.dataset.rollback) }) });
+            showToast(`Restored v${btn.dataset.rollback} as latest published version.`, 'ok');
+            await loadConfigEditor();
+          } catch (err) { showToast(err.message, 'err'); }
+        });
+      });
+    }
+
+    async function loadUnanswered() {
+      const { items } = await api(`/api/admin/unanswered?configId=${encodeURIComponent(activeBiz)}`);
+      const wrap = document.getElementById('uq-list');
+      if (!items.length) { wrap.innerHTML = '<div class="empty">No unanswered questions yet — nice work!</div>'; return; }
+      wrap.innerHTML = items.map(u => `
+        <div class="faq-item">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+            <div><strong>${esc(u.sampleQuestion)}</strong> <span class="badge warn">${u.count}× asked</span> <span class="badge">${esc(u.status)}</span></div>
+            <button type="button" class="btn btn-danger" style="padding:3px 9px;font-size:11px;" data-del-uq="${esc(u.id)}">Delete</button>
+          </div>
+          ${u.status === 'open' ? `<div style="display:flex;gap:8px;"><input placeholder="Write approved answer for visitors…" data-ans-uq="${esc(u.id)}" /><button type="button" class="btn btn-dark" data-app-uq="${esc(u.id)}" data-q-uq="${esc(u.sampleQuestion)}">Add answer</button></div>` : ''}
+        </div>
+      `).join('');
+      wrap.querySelectorAll('[data-app-uq]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const id = btn.dataset.appUq;
+          const ans = wrap.querySelector(`[data-ans-uq="${id}"]`).value.trim();
+          if (!ans) return showToast('Enter an answer first.', 'warn');
+          try {
+            await api(`/api/admin/unanswered/${encodeURIComponent(id)}/approve`, { method: 'POST', body: JSON.stringify({ question: btn.dataset.qUq, answer: ans }) });
+            showToast('Approved FAQ added and published!', 'ok');
+            await refreshAll();
+          } catch (err) { showToast(err.message, 'err'); }
+        });
+      });
+      wrap.querySelectorAll('[data-del-uq]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          await api(`/api/admin/unanswered/${encodeURIComponent(btn.dataset.delUq)}`, { method: 'DELETE' });
+          await loadUnanswered();
+          await loadOverview();
+        });
+      });
+    }
+
+    async function loadLeads() {
+      const q = document.getElementById('lead-search').value.trim();
+      const status = document.getElementById('lead-status-filter').value;
+      const params = new URLSearchParams({ configId: activeBiz });
+      if (q) params.set('q', q);
+      if (status) params.set('status', status);
+      const { leads } = await api('/api/admin/leads?' + params.toString());
+      const wrap = document.getElementById('leads-table-wrap');
+      if (!leads.length) { wrap.innerHTML = '<div class="empty">No leads match this filter.</div>'; return; }
+      wrap.innerHTML = `<table><thead><tr><th>Visitor</th><th>Message</th><th>Status</th><th>Notes</th><th>Actions</th></tr></thead><tbody>${leads.map(l => `
+        <tr>
+          <td><strong>${esc(l.name)}</strong><br/>${esc(l.email)}${l.phone ? `<br/><span style="color:var(--muted)">${esc(l.phone)}</span>` : ''}<br/><span style="font-size:11px;color:var(--muted)">${new Date(l.createdAt).toLocaleString()}</span></td>
+          <td>${esc(l.message || '—')}</td>
+          <td><select data-lead-st="${esc(l.id)}" style="width:120px;">${['new','contacted','qualified','resolved','closed'].map(s => `<option value="${s}" ${l.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></td>
+          <td><input data-lead-notes="${esc(l.id)}" value="${esc(l.notes || '')}" placeholder="Notes…" style="min-width:140px;" /></td>
+          <td><button type="button" class="btn btn-danger" style="padding:4px 10px;font-size:12px;" data-lead-del="${esc(l.id)}">Delete</button></td>
+        </tr>`).join('')}</tbody></table>`;
+
+      wrap.querySelectorAll('[data-lead-st]').forEach(sel => sel.addEventListener('change', async () => {
+        await api(`/api/admin/leads/${encodeURIComponent(sel.dataset.leadSt)}`, { method: 'PATCH', body: JSON.stringify({ status: sel.value }) });
+        showToast('Lead status updated.', 'ok');
+      }));
+      wrap.querySelectorAll('[data-lead-notes]').forEach(inp => inp.addEventListener('change', async () => {
+        await api(`/api/admin/leads/${encodeURIComponent(inp.dataset.leadNotes)}`, { method: 'PATCH', body: JSON.stringify({ notes: inp.value }) });
+        showToast('Lead note saved.', 'ok');
+      }));
+      wrap.querySelectorAll('[data-lead-del]').forEach(btn => btn.addEventListener('click', async () => {
+        await api(`/api/admin/leads/${encodeURIComponent(btn.dataset.leadDel)}`, { method: 'DELETE' });
+        await loadLeads();
+        await loadOverview();
+      }));
+    }
+    document.getElementById('lead-search').addEventListener('input', loadLeads);
+    document.getElementById('lead-status-filter').addEventListener('change', loadLeads);
+    document.getElementById('lead-export-btn').addEventListener('click', async () => {
+      const res = await api(`/api/admin/leads/export.csv?configId=${encodeURIComponent(activeBiz)}`, { raw: true });
+      const blob = await res.blob();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${activeBiz}-leads.csv`;
+      a.click();
+    });
+
+    async function loadConversations() {
+      const { conversations } = await api(`/api/admin/conversations?configId=${encodeURIComponent(activeBiz)}`);
+      const wrap = document.getElementById('conv-list');
+      if (!conversations.length) { wrap.innerHTML = '<div class="empty">No stored conversations yet (demo presets skip transcript storage).</div>'; return; }
+      wrap.innerHTML = conversations.map(c => `
+        <div class="faq-item">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <div><strong>${esc(c.sessionId.slice(0, 18))}…</strong> · ${c.messageCount} messages <span class="badge ${c.resolved ? 'ok' : ''}">${c.resolved ? 'resolved' : 'open'}</span></div>
+            <div class="btn-row">
+              <button type="button" class="btn" style="padding:3px 9px;font-size:11px;" data-res-c="${esc(c.sessionId)}" data-val="${!c.resolved}">${c.resolved ? 'Reopen' : 'Mark resolved'}</button>
+              <button type="button" class="btn btn-danger" style="padding:3px 9px;font-size:11px;" data-del-c="${esc(c.sessionId)}">Delete</button>
+            </div>
+          </div>
+          <div style="font-size:12.5px;color:var(--ink-soft);">${(c.messages || []).slice(-4).map(m => `<div><strong>${esc(m.role)}:</strong> ${esc(String(m.content).slice(0, 160))}</div>`).join('')}</div>
+        </div>
+      `).join('');
+      wrap.querySelectorAll('[data-res-c]').forEach(btn => btn.addEventListener('click', async () => {
+        await api(`/api/admin/conversations/${encodeURIComponent(btn.dataset.resC)}`, { method: 'PATCH', body: JSON.stringify({ resolved: btn.dataset.val === 'true' }) });
+        await loadConversations();
+      }));
+      wrap.querySelectorAll('[data-del-c]').forEach(btn => btn.addEventListener('click', async () => {
+        await api(`/api/admin/conversations/${encodeURIComponent(btn.dataset.delC)}`, { method: 'DELETE' });
+        await loadConversations();
+      }));
+    }
+
+    function renderInstallCode() {
+      const base = location.origin;
+      const p = document.getElementById('inst-platform').value;
+      const code = document.getElementById('inst-code');
+      const guide = document.getElementById('inst-guide');
+      const url = `${base}/embed.js?config=${encodeURIComponent(activeBiz)}`;
+      const guides = {
+        html: ['Paste this tag just before </body> in your HTML.', `<script\n  src="${base}/embed.js"\n  data-config="${activeBiz}"\n  async\n><\/script>`],
+        url: ['Paste into Shopify (theme.liquid), Webflow (Footer Code), Wix (Custom Code), or Squarespace (Footer Code Injection).', `<script src="${url}" async><\/script>`],
+        iframe: ['Use when a platform blocks external <script> tags.', `<iframe src="${base}/embed-frame?config=${encodeURIComponent(activeBiz)}" style="width:380px;height:560px;border:1px solid #e7e5e4;border-radius:18px;" allow="clipboard-write"></iframe>`],
+        nextjs: ['Place inside app/layout.tsx.', `import Script from 'next/script';\n\n<Script src="${base}/embed.js" data-config="${activeBiz}" strategy="afterInteractive" />`],
+        react: ['Add inside your app index.html before </body>.', `<script src="${base}/embed.js" data-config="${activeBiz}" async><\/script>`],
+        gtm: ['Create a Custom HTML tag in Google Tag Manager triggered on All Pages.', `<script src="${url}" async><\/script>`]
+      };
+      const [g, snippet] = guides[p] || guides.html;
+      guide.textContent = g;
+      code.textContent = snippet;
+    }
+    document.getElementById('inst-platform').addEventListener('change', renderInstallCode);
+    document.getElementById('inst-copy-btn').addEventListener('click', e => {
+      navigator.clipboard.writeText(document.getElementById('inst-code').textContent).then(() => {
+        e.currentTarget.textContent = 'Copied ✓';
+        setTimeout(() => { e.currentTarget.textContent = 'Copy snippet'; }, 1500);
+      });
+    });
+    document.getElementById('install-check-btn').addEventListener('click', async () => {
+      const r = await api(`/api/admin/install-check?configId=${encodeURIComponent(activeBiz)}`);
+      const warn = r.warnings.length ? `<br/>Warnings: ${r.warnings.map(esc).join(' · ')}` : '';
+      document.getElementById('install-check-result').innerHTML = `<div class="toast ${r.published ? 'ok' : 'warn'}">Config <strong>${esc(r.configId)}</strong> · Published: ${r.published ? 'Yes' : 'No (still draft)'} · Version v${r.version}${warn}</div>`;
+    });
+
+    async function loadSettings() {
+      const { settings } = await api('/api/admin/settings');
+      document.getElementById('settings-info').innerHTML = `
+        <table>
+          <tr><th>Access role</th><td>${esc(settings.role)}</td></tr>
+          <tr><th>Storage backend</th><td><span class="badge ${settings.storageMode === 'postgres' ? 'ok' : 'warn'}">${esc(settings.storageMode)}</span></td></tr>
+          <tr><th>AI provider</th><td>${settings.aiConfigured ? `Google Gemini (${esc(settings.model)})` : 'Deterministic fallback engine (no GEMINI_API_KEY)'}</td></tr>
+          <tr><th>Daily AI cap</th><td>${settings.dailyAiCap || 'Unlimited'} (${settings.aiRequestsToday} used today)</td></tr>
+          <tr><th>Allowed origins</th><td>${esc(settings.allowedOrigins.join(', '))}</td></tr>
+          <tr><th>Webhook alerts</th><td>${settings.webhookConfigured ? 'Configured' : 'Not set (LEAD_WEBHOOK_URL)'}</td></tr>
+          <tr><th>Email alerts</th><td>${settings.emailNotificationsConfigured ? 'Configured' : 'Not set (EMAIL_API_KEY)'}</td></tr>
+          <tr><th>Store transcripts</th><td>${settings.conversationsStored ? 'Enabled' : 'Disabled'}</td></tr>
+        </table>`;
+    }
+
+    // Guided Onboarding Wizard
+    function setWizStep(n) {
+      [1,2,3,4,5].forEach(i => {
+        document.getElementById('wiz-' + i).classList.toggle('hidden', i !== n);
+        const pill = document.querySelector(`.w-step[data-w="${i}"]`);
+        pill.classList.toggle('active', i === n);
+        pill.classList.toggle('done', i < n);
+      });
+    }
+
+    function fillWizReview(cfg, extraPages = []) {
+      wizDraft = cfg;
+      document.getElementById('wiz-name').value = cfg.businessName || '';
+      document.getElementById('wiz-email').value = cfg.contactEmail || '';
+      document.getElementById('wiz-phone').value = cfg.contactPhone || '';
+      document.getElementById('wiz-hours').value = cfg.knowledgeBase?.hours || '';
+      document.getElementById('wiz-desc').value = cfg.knowledgeBase?.description || '';
+      document.getElementById('wiz-pricing').value = cfg.knowledgeBase?.pricing || '';
+      document.getElementById('wiz-shipping').value = cfg.knowledgeBase?.shippingPolicy || '';
+      document.getElementById('wiz-returns').value = cfg.knowledgeBase?.returnPolicy || '';
+      document.getElementById('wiz-title').value = cfg.title || cfg.businessName || '';
+      document.getElementById('wiz-color').value = cfg.primaryColor || '#18181b';
+      document.getElementById('wiz-pages-list').innerHTML = extraPages.length
+        ? 'Extracted from: ' + extraPages.map(p => esc(p.url)).join(', ')
+        : '';
+    }
+
+    document.getElementById('wiz-extract-btn').addEventListener('click', async () => {
+      const url = document.getElementById('wiz-url').value.trim();
+      const slug = document.getElementById('wiz-slug').value.trim().toLowerCase();
+      if (!url) return showToast('Enter a website URL or choose manual setup.', 'warn');
+      setWizStep(2);
+      try {
+        const res = await api('/api/onboarding/extract', { method: 'POST', body: JSON.stringify({ url }) });
+        const draft = res.draftConfig;
+        draft.id = slug || draft.configId;
+        draft.isDemo = false;
+        draft.status = 'draft';
+        fillWizReview(draft, res.extractedFacts?.visitedPages || []);
+        setWizStep(3);
+      } catch (err) {
+        setWizStep(1);
+        showToast(err.message, 'err');
+      }
+    });
+
+    document.getElementById('wiz-manual-btn').addEventListener('click', async () => {
+      const slug = document.getElementById('wiz-slug').value.trim().toLowerCase();
+      if (!slug) return showToast('Choose a chatbot ID slug first (e.g. acme-bakery).', 'warn');
+      try {
+        const res = await api('/api/admin/configs', { method: 'POST', body: JSON.stringify({ id: slug, businessName: slug.replace(/-/g, ' ') }) });
+        fillWizReview(res.draft, []);
+        setWizStep(3);
+      } catch (err) { showToast(err.message, 'err'); }
+    });
+
+    document.getElementById('wiz-back-1').addEventListener('click', () => setWizStep(1));
+    document.getElementById('wiz-back-3').addEventListener('click', () => setWizStep(3));
+    document.getElementById('wiz-to-4').addEventListener('click', () => {
+      wizDraft.businessName = document.getElementById('wiz-name').value.trim();
+      wizDraft.contactEmail = document.getElementById('wiz-email').value.trim();
+      wizDraft.contactPhone = document.getElementById('wiz-phone').value.trim();
+      wizDraft.knowledgeBase = {
+        ...(wizDraft.knowledgeBase || {}),
+        description: document.getElementById('wiz-desc').value.trim(),
+        hours: document.getElementById('wiz-hours').value.trim(),
+        pricing: document.getElementById('wiz-pricing').value.trim(),
+        shippingPolicy: document.getElementById('wiz-shipping').value.trim(),
+        returnPolicy: document.getElementById('wiz-returns').value.trim()
+      };
+      if (!document.getElementById('wiz-title').value.trim()) document.getElementById('wiz-title').value = wizDraft.businessName;
+      setWizStep(4);
+    });
+
+    function finalizeWizConfig() {
+      wizDraft.title = document.getElementById('wiz-title').value.trim() || wizDraft.businessName;
+      wizDraft.primaryColor = document.getElementById('wiz-color').value;
+      wizDraft.secondaryColor = wizDraft.primaryColor;
+      wizDraft.theme = document.getElementById('wiz-theme').value;
+      wizDraft.position = document.getElementById('wiz-pos').value;
+      return wizDraft;
+    }
+
+    document.getElementById('wiz-save-draft').addEventListener('click', async () => {
+      try {
+        const cfg = finalizeWizConfig();
+        const res = await api(`/api/admin/configs/${encodeURIComponent(cfg.id)}`, { method: 'PUT', body: JSON.stringify(cfg) });
+        document.getElementById('wiz-warnings').innerHTML = (res.warnings || []).length
+          ? `<div class="toast warn">${res.warnings.map(esc).join(' · ')}</div>` : '';
+        showToast('Draft saved!', 'ok');
+      } catch (err) { showToast(err.message, 'err'); }
+    });
+
+    document.getElementById('wiz-publish-btn').addEventListener('click', async () => {
+      try {
+        const cfg = finalizeWizConfig();
+        await api(`/api/admin/configs/${encodeURIComponent(cfg.id)}/publish`, { method: 'POST', body: JSON.stringify({ config: cfg, note: 'Published via onboarding wizard' }) });
+        activeBiz = cfg.id;
+        document.getElementById('wiz-snippet').textContent = `<script\n  src="${location.origin}/embed.js"\n  data-config="${cfg.id}"\n  async\n><\/script>`;
+        setWizStep(5);
+        await bootstrap();
+      } catch (err) { showToast(err.message, 'err'); }
+    });
+
+    document.getElementById('wiz-copy-btn').addEventListener('click', e => {
+      navigator.clipboard.writeText(document.getElementById('wiz-snippet').textContent).then(() => {
+        e.currentTarget.textContent = 'Copied ✓';
+      });
+    });
+    document.getElementById('wiz-open-kb').addEventListener('click', () => switchTab('knowledge'));
+
+    if (apiKey) bootstrap();
+  </script>
+</body>
+</html>

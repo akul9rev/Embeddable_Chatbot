@@ -2,21 +2,29 @@
 
 const express = require('express');
 const cors = require('cors');
-const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 const { GoogleGenAI } = require('@google/genai');
 
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
 const {
   sanitizeConfigId,
+  isValidConfigId,
+  createBlankConfig,
+  normalizeConfig,
+  getConfigWarnings,
+  isPlaceholderEmail,
   toPublicWidgetConfig,
   buildSystemInstruction
 } = require('./config-store');
-const { getFallbackResponse } = require('./fallback-engine');
-const { fetchWebsiteConfig } = require('./url-inspector');
-const { StorageAdapter, notifyLeadWebhook } = require('./storage');
+const { getStructuredFallbackResponse } = require('./fallback-engine');
+const { fetchWebsiteConfig, extractWebsiteOnboarding } = require('./url-inspector');
+const { importStructuredKnowledge } = require('./knowledge-importer');
+const { StorageAdapter } = require('./storage');
+const { dispatchLeadNotifications } = require('./notifications');
+const { authenticateAdmin, canAccessConfig, requireConfigScope } = require('./auth');
 
 const PACKAGE_JSON = require(path.join(__dirname, '..', 'package.json'));
 
@@ -24,10 +32,11 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-flash-latest';
 const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000;
-const RATE_LIMIT_MAX_REQUESTS = Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 100;
+const RATE_LIMIT_MAX_REQUESTS = Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 120;
 const CHAT_RATE_LIMIT_MAX = Number(process.env.CHAT_RATE_LIMIT_MAX) || 30;
 const DAILY_AI_REQUEST_CAP = Math.max(0, Number(process.env.DAILY_AI_REQUEST_CAP) || 0);
 const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS) || 60 * 60 * 1000;
+const STORE_CONVERSATIONS = String(process.env.STORE_CONVERSATIONS || 'true').toLowerCase() !== 'false';
 const MAX_MESSAGE_LENGTH = 4000;
 const MAX_HISTORY_TURNS = 20;
 const MAX_SESSIONS = 2000;
@@ -48,8 +57,8 @@ function resolveGeminiClient() {
   }
   try {
     return new GoogleGenAI({ apiKey: rawKey });
-  } catch (error) {
-    console.error('Failed to initialize Google Gen AI client:', error.message);
+  } catch {
+    console.error('AI client initialization failed.');
     return null;
   }
 }
@@ -64,11 +73,12 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '256kb' }));
+app.use(express.json({ limit: '384kb' }));
 app.use(express.urlencoded({ extended: false }));
 
-// CORS configuration honoring ALLOWED_ORIGINS / WIDGET_ORIGINS.
-// Only anonymous widget calls are cross-origin by default; history stays same-origin.
+// Scoped CORS honoring ALLOWED_ORIGINS / WIDGET_ORIGINS.
+// Only anonymous widget endpoints allow cross-origin embedding by default;
+// conversation history and admin endpoints stay same-origin unless allowlisted.
 const rawOrigins = (process.env.ALLOWED_ORIGINS || process.env.WIDGET_ORIGINS || '').trim();
 const allowedOriginsList = rawOrigins && rawOrigins !== '*'
   ? rawOrigins.split(',').map(o => o.trim()).filter(Boolean)
@@ -76,32 +86,26 @@ const allowedOriginsList = rawOrigins && rawOrigins !== '*'
 
 const widgetCors = cors({
   origin(origin, callback) {
-    // Allow same-origin / server-to-server requests (no Origin header)
-    if (!origin || !allowedOriginsList) {
-      return callback(null, true);
-    }
-    if (allowedOriginsList.includes(origin)) {
-      return callback(null, true);
-    }
+    if (!origin || !allowedOriginsList) return callback(null, true);
+    if (allowedOriginsList.includes(origin)) return callback(null, true);
     return callback(new Error(`Origin ${origin} is not allowed by CORS`));
   },
   credentials: false,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Admin-Key']
 });
 
 app.use('/api/widget', widgetCors);
 app.use('/api/chat', (req, res, next) => {
-  // Keep /api/chat/history/:sessionId same-origin by default unless explicitly allowlisted
   if (req.path.startsWith('/history/') && !allowedOriginsList) {
     return next();
   }
   return widgetCors(req, res, next);
 });
 app.use('/api/leads', widgetCors);
+app.use('/api/feedback', widgetCors);
 app.use('/api/health', widgetCors);
 
-// Handle CORS errors cleanly as 403
 app.use((err, req, res, next) => {
   if (err && err.message && err.message.includes('not allowed by CORS')) {
     return res.status(403).json({ success: false, error: 'Origin not allowed' });
@@ -109,7 +113,7 @@ app.use((err, req, res, next) => {
   return next(err);
 });
 
-// Serve static assets using __dirname so cwd never matters
+// Static assets resolved from __dirname
 const WIDGET_DIR = path.join(__dirname, '..', 'widget');
 const DEMO_DIR = path.join(__dirname, '..', 'demo');
 const DIST_DIR = path.join(__dirname, '..', 'dist');
@@ -124,25 +128,21 @@ app.get('/favicon.ico', (req, res) => res.status(204).end());
 
 app.get('/', (req, res) => {
   const indexHtml = path.join(DEMO_DIR, 'index.html');
-  if (fs.existsSync(indexHtml)) {
-    return res.sendFile(indexHtml);
-  }
-  return res.json({
-    name: 'Embeddable Chatbot API',
-    version: PACKAGE_JSON.version,
-    health: '/api/health',
-    embed: '/embed.js'
-  });
+  if (fs.existsSync(indexHtml)) return res.sendFile(indexHtml);
+  return res.json({ name: 'Embeddable Chatbot API', version: PACKAGE_JSON.version });
 });
 
-// In-memory stores
+app.get(['/dashboard', '/dashboard/*', '/onboarding'], (req, res) => {
+  const dashHtml = path.join(DEMO_DIR, 'dashboard.html');
+  if (fs.existsSync(dashHtml)) return res.sendFile(dashHtml);
+  return res.status(404).json({ success: false, error: 'Dashboard page not found.' });
+});
+
+// In-memory bounded session & rate-limit stores
 const chatSessions = new Map();
 const rateLimitMap = new Map();
 const chatRateLimitMap = new Map();
-let aiUsageState = {
-  day: new Date().toISOString().slice(0, 10),
-  count: 0
-};
+let aiUsageState = { day: new Date().toISOString().slice(0, 10), count: 0 };
 
 function currentDayKey() {
   return new Date().toISOString().slice(0, 10);
@@ -158,20 +158,18 @@ function getAiRequestsToday() {
 
 function consumeDailyAiQuota() {
   const count = getAiRequestsToday();
-  if (DAILY_AI_REQUEST_CAP > 0 && count >= DAILY_AI_REQUEST_CAP) {
-    return false;
-  }
+  if (DAILY_AI_REQUEST_CAP > 0 && count >= DAILY_AI_REQUEST_CAP) return false;
   aiUsageState.count += 1;
   return true;
 }
 
 function cleanupMemoryStores() {
   const now = Date.now();
-  for (const [key, entry] of rateLimitMap.entries()) {
-    if (now > entry.resetTime) rateLimitMap.delete(key);
+  for (const [k, v] of rateLimitMap.entries()) {
+    if (now > v.resetTime) rateLimitMap.delete(k);
   }
-  for (const [key, entry] of chatRateLimitMap.entries()) {
-    if (now > entry.resetTime) chatRateLimitMap.delete(key);
+  for (const [k, v] of chatRateLimitMap.entries()) {
+    if (now > v.resetTime) chatRateLimitMap.delete(k);
   }
   for (const [id, session] of chatSessions.entries()) {
     if (now - session.lastActivityMs > SESSION_TTL_MS) chatSessions.delete(id);
@@ -179,12 +177,10 @@ function cleanupMemoryStores() {
 }
 
 const cleanupTimer = setInterval(cleanupMemoryStores, 5 * 60 * 1000);
-if (typeof cleanupTimer.unref === 'function') {
-  cleanupTimer.unref();
-}
+if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
 
 function createRateLimiter(store, maxRequests, message) {
-  return function limitMiddleware(req, res, next) {
+  return (req, res, next) => {
     const clientId = req.ip || req.socket.remoteAddress || 'unknown';
     const now = Date.now();
     const existing = store.get(clientId);
@@ -197,11 +193,7 @@ function createRateLimiter(store, maxRequests, message) {
     if (existing.count >= maxRequests) {
       const retryAfter = Math.max(1, Math.ceil((existing.resetTime - now) / 1000));
       res.setHeader('Retry-After', String(retryAfter));
-      return res.status(429).json({
-        success: false,
-        error: message,
-        retryAfter
-      });
+      return res.status(429).json({ success: false, error: message, retryAfter });
     }
 
     existing.count += 1;
@@ -209,29 +201,25 @@ function createRateLimiter(store, maxRequests, message) {
   };
 }
 
-const rateLimit = createRateLimiter(
-  rateLimitMap,
-  RATE_LIMIT_MAX_REQUESTS,
-  'Too many requests. Please wait a moment and try again.'
-);
-const chatRateLimit = createRateLimiter(
-  chatRateLimitMap,
-  CHAT_RATE_LIMIT_MAX,
-  'Chat limit reached for now. Please wait a moment before sending more messages.'
-);
+const rateLimit = createRateLimiter(rateLimitMap, RATE_LIMIT_MAX_REQUESTS, 'Too many requests. Please wait a moment and try again.');
+const chatRateLimit = createRateLimiter(chatRateLimitMap, CHAT_RATE_LIMIT_MAX, 'Too many messages right now. Please wait a moment and try again.');
 
 function sanitizeSessionId(rawId) {
   if (typeof rawId === 'string') {
     const trimmed = rawId.trim();
-    if (/^[a-zA-Z0-9_-]{6,128}$/.test(trimmed)) {
-      return trimmed;
-    }
+    if (/^[a-zA-Z0-9_-]{6,128}$/.test(trimmed)) return trimmed;
   }
-  return 'sess_' + crypto.randomBytes(12).toString('hex');
+  return 'session_' + crypto.randomBytes(16).toString('hex');
+}
+
+// Namespace in-memory sessions by configId so different businesses never leak state!
+function sessionMapKey(configId, sessionId) {
+  return `${sanitizeConfigId(configId)}::${sessionId}`;
 }
 
 function getOrCreateSession(sessionId, configId) {
-  let session = chatSessions.get(sessionId);
+  const key = sessionMapKey(configId, sessionId);
+  let session = chatSessions.get(key);
   if (!session) {
     if (chatSessions.size >= MAX_SESSIONS) {
       const oldestKey = chatSessions.keys().next().value;
@@ -240,13 +228,13 @@ function getOrCreateSession(sessionId, configId) {
     const nowIso = new Date().toISOString();
     session = {
       id: sessionId,
-      configId,
+      configId: sanitizeConfigId(configId),
       messages: [],
       createdAt: nowIso,
       lastActivity: nowIso,
       lastActivityMs: Date.now()
     };
-    chatSessions.set(sessionId, session);
+    chatSessions.set(key, session);
   }
   return session;
 }
@@ -258,72 +246,78 @@ function buildGeminiContents(messages) {
   }));
 }
 
-function requireAdminKey(req, res, next) {
-  const expectedKey = (process.env.ADMIN_API_KEY || '').trim();
-  if (!expectedKey) {
-    return res.status(403).json({
-      success: false,
-      error: 'ADMIN_API_KEY is not configured on the server.'
-    });
-  }
-  const authHeader = req.get('Authorization') || '';
-  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  const providedKey = req.get('X-Admin-Key') || bearerToken;
-
-  const expectedBuf = Buffer.from(expectedKey);
-  const providedBuf = Buffer.from(String(providedKey || ''));
-  if (
-    expectedBuf.length !== providedBuf.length ||
-    !crypto.timingSafeEqual(expectedBuf, providedBuf)
-  ) {
-    return res.status(401).json({ success: false, error: 'Unauthorized' });
-  }
-  return next();
-}
-
-function classifyAIError(error) {
-  const msg = String(error?.message || '').toLowerCase();
-  const status = Number(error?.status || error?.statusCode || 0);
-  if (status === 401 || status === 403 || msg.includes('api_key') || msg.includes('api key')) {
-    return { status: 502, message: 'AI service authentication failed. Verify GEMINI_API_KEY.' };
-  }
-  if (status === 429 || msg.includes('quota') || msg.includes('resource_exhausted') || msg.includes('rate')) {
-    return { status: 429, message: 'AI service is temporarily busy. Please try again shortly.' };
-  }
-  return { status: 502, message: 'Unable to reach AI service right now. Showing local assistant reply.' };
-}
-
 function validateChatPayload(body) {
   const rawMessage = body?.message;
   if (typeof rawMessage !== 'string' || !rawMessage.trim()) {
-    return { error: 'Message is required.' };
+    return { error: 'Please enter a message.' };
   }
   const message = rawMessage.trim();
   if (message.length > MAX_MESSAGE_LENGTH) {
-    return { error: `Message is too long (max ${MAX_MESSAGE_LENGTH} characters).` };
+    return { error: `Message is too long (maximum ${MAX_MESSAGE_LENGTH} characters).` };
   }
   const configId = sanitizeConfigId(body?.configId || 'default');
   const sessionId = sanitizeSessionId(body?.sessionId);
   const pageContext = body?.pageContext && typeof body.pageContext === 'object' ? body.pageContext : null;
-  return { message, configId, sessionId, pageContext };
+  const includeDraft = Boolean(body?.previewDraft);
+  return { message, configId, sessionId, pageContext, includeDraft };
+}
+
+function sanitizeHexParam(value) {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.trim().replace(/^#/, '');
+  if (/^([0-9a-f]{3}|[0-9a-f]{6})$/i.test(cleaned)) {
+    return '#' + cleaned.toLowerCase();
+  }
+  return null;
+}
+
+function escapeHtmlAttr(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function csvCell(value) {
+  const str = String(value ?? '');
+  // Guard against CSV formula injection in spreadsheet tools
+  const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  return `"${neutralized.replace(/"/g, '""')}"`;
 }
 
 async function resolveEffectiveConfig(configId, body) {
-  const base = await storage.getWidgetConfig(configId);
-  // Allow safe lightweight context override from demo/playground only for non-empty string
+  const base = await storage.getWidgetConfig(configId, { includeDraft: Boolean(body?.previewDraft) });
   if (body?.context && typeof body.context === 'object' && typeof body.context.businessName === 'string') {
     const safeName = body.context.businessName.trim().slice(0, 80);
-    if (safeName) {
-      return { ...base, businessName: safeName };
-    }
+    if (safeName) return { ...base, businessName: safeName };
   }
   return base;
 }
 
-// ---------- Routes ----------
+async function recordChatOutcome({ config, session, message, replyText, matched, isAI, source }) {
+  const nowIso = new Date().toISOString();
+  session.messages.push({ role: 'assistant', content: replyText, timestamp: nowIso });
+  session.lastActivity = nowIso;
+  session.lastActivityMs = Date.now();
+
+  if (STORE_CONVERSATIONS && !config.isDemo) {
+    storage.saveConversation(session).catch(() => {});
+  }
+
+  storage.recordEvent(config.id, 'message', session.id, { source }).catch(() => {});
+  storage.recordEvent(config.id, isAI ? 'ai_reply' : 'fallback_reply', session.id, { matched }).catch(() => {});
+
+  if (!matched && !/\b(hi|hello|hey|thanks|bye)\b/i.test(message)) {
+    storage.recordUnanswered(config.id, message).catch(() => {});
+  }
+}
+
+// =====================================================================
+// PUBLIC HEALTH & READINESS
+// =====================================================================
 
 app.get('/api/health', (req, res) => {
-  const usedToday = getAiRequestsToday();
   res.json({
     status: 'healthy',
     timestamp: new Date().toISOString(),
@@ -333,15 +327,28 @@ app.get('/api/health', (req, res) => {
     storage: storage.mode,
     webhookConfigured: Boolean((process.env.LEAD_WEBHOOK_URL || '').trim()),
     dailyAiCap: DAILY_AI_REQUEST_CAP > 0 ? DAILY_AI_REQUEST_CAP : null,
-    aiRequestsToday: usedToday,
+    aiRequestsToday: getAiRequestsToday(),
     activeSessions: chatSessions.size,
     uptimeSeconds: Math.floor(process.uptime())
   });
 });
 
+app.get('/api/ready', async (req, res) => {
+  try {
+    const status = await storage.ping();
+    res.json({ ready: true, storage: status.mode, aiConfigured: Boolean(aiClient) });
+  } catch {
+    res.status(503).json({ ready: false, error: 'Storage unavailable.' });
+  }
+});
+
+// =====================================================================
+// PUBLIC WIDGET CONFIGS & CHAT
+// =====================================================================
+
 app.get('/api/widget/configs', async (req, res, next) => {
   try {
-    const configs = await storage.listWidgetConfigs();
+    const configs = await storage.listWidgetConfigs({ publishedOnly: true });
     res.json({ success: true, configs });
   } catch (error) {
     next(error);
@@ -351,7 +358,7 @@ app.get('/api/widget/configs', async (req, res, next) => {
 app.get('/api/widget/config/:configId?', async (req, res, next) => {
   try {
     const configId = sanitizeConfigId(req.params.configId || 'default');
-    const config = await storage.getWidgetConfig(configId);
+    const config = await storage.getWidgetConfig(configId, { includeDraft: false });
     res.json({
       success: true,
       configId: config.id,
@@ -363,38 +370,13 @@ app.get('/api/widget/config/:configId?', async (req, res, next) => {
 });
 
 app.post('/api/widget/generate-from-url', rateLimit, async (req, res) => {
-  const rawUrl = req.body?.url;
   try {
-    const generated = await fetchWebsiteConfig(rawUrl);
-    return res.json({
-      success: true,
-      config: generated
-    });
+    const generated = await fetchWebsiteConfig(req.body?.url);
+    return res.json({ success: true, config: generated });
   } catch (error) {
-    const msg = error?.message || 'Could not inspect URL.';
+    const msg = error?.message || 'Could not read that website.';
     const isClientError = /invalid|valid website|only http|embedded credentials|private or local|blocked ip|domain name|html page/i.test(msg);
-    return res.status(isClientError ? 400 : 502).json({
-      success: false,
-      error: msg
-    });
-  }
-});
-
-app.put('/api/widget/config/:configId', requireAdminKey, async (req, res) => {
-  try {
-    const payload = req.body;
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-      return res.status(400).json({ success: false, error: 'Invalid config body.' });
-    }
-    const saved = await storage.saveWidgetConfig(req.params.configId, payload);
-    return res.json({
-      success: true,
-      configId: saved.id,
-      storage: storage.mode,
-      config: toPublicWidgetConfig(saved)
-    });
-  } catch (error) {
-    return res.status(400).json({ success: false, error: error.message });
+    return res.status(isClientError ? 400 : 502).json({ success: false, error: msg });
   }
 });
 
@@ -407,30 +389,32 @@ app.post('/api/chat', chatRateLimit, async (req, res) => {
   const { message, configId, sessionId, pageContext } = validated;
   const config = await resolveEffectiveConfig(configId, req.body);
   const session = getOrCreateSession(sessionId, config.id);
+  const priorHistory = [...session.messages];
 
-  session.messages.push({
-    role: 'user',
-    content: message,
-    timestamp: new Date().toISOString()
-  });
+  session.messages.push({ role: 'user', content: message, timestamp: new Date().toISOString() });
 
   const canUseAI = Boolean(aiClient) && consumeDailyAiQuota();
   if (!canUseAI) {
-    const fallbackResponse = getFallbackResponse(message, config);
-    session.messages.push({
-      role: 'assistant',
-      content: fallbackResponse,
-      timestamp: new Date().toISOString()
+    const fb = getStructuredFallbackResponse(message, config, priorHistory);
+    await recordChatOutcome({
+      config,
+      session,
+      message,
+      replyText: fb.answer,
+      matched: fb.matched,
+      isAI: false,
+      source: aiClient ? 'fallback-budget' : 'fallback'
     });
-    session.lastActivity = new Date().toISOString();
-    session.lastActivityMs = Date.now();
-
     return res.json({
       success: true,
-      response: fallbackResponse,
+      response: fb.answer,
       sessionId,
       isAI: false,
       source: aiClient ? 'fallback-budget' : 'fallback',
+      matched: fb.matched,
+      intent: fb.intent,
+      sources: fb.sources,
+      offerLead: fb.offerLead,
       timestamp: session.lastActivity
     });
   }
@@ -440,25 +424,26 @@ app.post('/api/chat', chatRateLimit, async (req, res) => {
     const result = await aiClient.models.generateContent({
       model: GEMINI_MODEL,
       contents: buildGeminiContents(session.messages),
-      config: {
-        systemInstruction,
-        temperature: 0.6,
-        maxOutputTokens: 1024
-      }
+      config: { systemInstruction, temperature: 0.5, maxOutputTokens: 1024 }
     });
 
-    const aiResponse =
-      (result && typeof result.text === 'string' && result.text.trim()) ||
-      getFallbackResponse(message, config);
+    const aiResponse = (result && typeof result.text === 'string' && result.text.trim()) || '';
+    if (!aiResponse) {
+      const fb = getStructuredFallbackResponse(message, config, priorHistory);
+      await recordChatOutcome({ config, session, message, replyText: fb.answer, matched: fb.matched, isAI: false, source: 'fallback' });
+      return res.json({
+        success: true,
+        response: fb.answer,
+        sessionId,
+        isAI: false,
+        source: 'fallback',
+        sources: fb.sources,
+        offerLead: fb.offerLead,
+        timestamp: session.lastActivity
+      });
+    }
 
-    session.messages.push({
-      role: 'assistant',
-      content: aiResponse,
-      timestamp: new Date().toISOString()
-    });
-    session.lastActivity = new Date().toISOString();
-    session.lastActivityMs = Date.now();
-
+    await recordChatOutcome({ config, session, message, replyText: aiResponse, matched: true, isAI: true, source: 'gemini' });
     return res.json({
       success: true,
       response: aiResponse,
@@ -466,31 +451,29 @@ app.post('/api/chat', chatRateLimit, async (req, res) => {
       isAI: true,
       source: 'gemini',
       model: GEMINI_MODEL,
+      matched: true,
+      sources: [],
+      offerLead: false,
       timestamp: session.lastActivity
     });
-  } catch (error) {
-    console.error('Gemini chat error:', error.message);
-    const classified = classifyAIError(error);
-    const fallbackResponse = getFallbackResponse(message, config);
-
-    session.messages.push({
-      role: 'assistant',
-      content: fallbackResponse,
-      timestamp: new Date().toISOString()
-    });
-    session.lastActivity = new Date().toISOString();
-    session.lastActivityMs = Date.now();
-
-    return res.status(classified.status).json({
-      success: false,
-      error: classified.message,
-      fallback: fallbackResponse,
-      sessionId
+  } catch {
+    // Never leak upstream error details, API keys, or stack traces to visitors!
+    const fb = getStructuredFallbackResponse(message, config, priorHistory);
+    await recordChatOutcome({ config, session, message, replyText: fb.answer, matched: fb.matched, isAI: false, source: 'fallback-recovery' });
+    return res.json({
+      success: true,
+      response: fb.answer,
+      sessionId,
+      isAI: false,
+      source: 'fallback-recovery',
+      matched: fb.matched,
+      sources: fb.sources,
+      offerLead: fb.offerLead,
+      timestamp: session.lastActivity
     });
   }
 });
 
-// Server-Sent Events streaming chat endpoint
 app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
   const validated = validateChatPayload(req.body);
   if (validated.error) {
@@ -500,20 +483,15 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
   const { message, configId, sessionId, pageContext } = validated;
   const config = await resolveEffectiveConfig(configId, req.body);
   const session = getOrCreateSession(sessionId, config.id);
+  const priorHistory = [...session.messages];
 
-  session.messages.push({
-    role: 'user',
-    content: message,
-    timestamp: new Date().toISOString()
-  });
+  session.messages.push({ role: 'user', content: message, timestamp: new Date().toISOString() });
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
-  if (typeof res.flushHeaders === 'function') {
-    res.flushHeaders();
-  }
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
 
   const sendEvent = (event, payload) => {
     if (!res.writableEnded) {
@@ -521,53 +499,48 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
     }
   };
 
-  const canUseAI = Boolean(aiClient) && consumeDailyAiQuota();
-  sendEvent('meta', { sessionId, isAI: canUseAI, model: canUseAI ? GEMINI_MODEL : 'local-fallback' });
-
   let clientClosed = false;
   res.on('close', () => {
-    if (!res.writableEnded) {
-      clientClosed = true;
-    }
+    if (!res.writableEnded) clientClosed = true;
   });
 
-  if (!canUseAI) {
-    const fallbackText = getFallbackResponse(message, config);
-    const words = fallbackText.split(/(\s+)/);
+  const canUseAI = Boolean(aiClient) && consumeDailyAiQuota();
+  sendEvent('meta', { sessionId, isAI: canUseAI });
+
+  const streamFallback = async (sourceTag) => {
+    const fb = getStructuredFallbackResponse(message, config, priorHistory);
+    const words = fb.answer.split(/(\s+)/);
     for (const chunk of words) {
       if (clientClosed) break;
       sendEvent('chunk', { text: chunk });
-      await new Promise(resolve => setTimeout(resolve, 18));
+      await new Promise(resolve => setTimeout(resolve, 14));
     }
-    session.messages.push({
-      role: 'assistant',
-      content: fallbackText,
-      timestamp: new Date().toISOString()
-    });
-    session.lastActivity = new Date().toISOString();
-    session.lastActivityMs = Date.now();
+    await recordChatOutcome({ config, session, message, replyText: fb.answer, matched: fb.matched, isAI: false, source: sourceTag });
     sendEvent('done', {
       sessionId,
       isAI: false,
-      source: aiClient ? 'fallback-budget' : 'fallback',
-      response: fallbackText
+      source: sourceTag,
+      matched: fb.matched,
+      sources: fb.sources,
+      offerLead: fb.offerLead,
+      response: fb.answer
     });
     return res.end();
+  };
+
+  if (!canUseAI) {
+    return streamFallback(aiClient ? 'fallback-budget' : 'fallback');
   }
 
+  let fullText = '';
   try {
     const systemInstruction = buildSystemInstruction(config, pageContext);
     const stream = await aiClient.models.generateContentStream({
       model: GEMINI_MODEL,
       contents: buildGeminiContents(session.messages),
-      config: {
-        systemInstruction,
-        temperature: 0.6,
-        maxOutputTokens: 1024
-      }
+      config: { systemInstruction, temperature: 0.5, maxOutputTokens: 1024 }
     });
 
-    let fullText = '';
     for await (const chunk of stream) {
       if (clientClosed) break;
       const text = typeof chunk?.text === 'string' ? chunk.text : '';
@@ -577,45 +550,45 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
       }
     }
 
-    const finalResponse = fullText.trim() || getFallbackResponse(message, config);
-    session.messages.push({
-      role: 'assistant',
-      content: finalResponse,
-      timestamp: new Date().toISOString()
+    const finalResponse = fullText.trim();
+    if (!finalResponse) {
+      return streamFallback('fallback');
+    }
+
+    await recordChatOutcome({ config, session, message, replyText: finalResponse, matched: true, isAI: true, source: 'gemini' });
+    sendEvent('done', {
+      sessionId,
+      isAI: true,
+      source: 'gemini',
+      matched: true,
+      sources: [],
+      offerLead: false,
+      response: finalResponse
     });
-    session.lastActivity = new Date().toISOString();
-    session.lastActivityMs = Date.now();
-    sendEvent('done', { sessionId, isAI: true, source: 'gemini', model: GEMINI_MODEL, response: finalResponse });
     return res.end();
-  } catch (error) {
-    console.error('Gemini stream error:', error.message);
-    const classified = classifyAIError(error);
-    const fallbackText = getFallbackResponse(message, config);
-    sendEvent('error', { error: classified.message, fallback: fallbackText });
-    session.messages.push({
-      role: 'assistant',
-      content: fallbackText,
-      timestamp: new Date().toISOString()
+  } catch {
+    if (!fullText.trim()) {
+      return streamFallback('fallback-recovery');
+    }
+    // Preserve partial completed text cleanly without duplicating
+    await recordChatOutcome({ config, session, message, replyText: fullText.trim(), matched: true, isAI: true, source: 'gemini-partial' });
+    sendEvent('done', {
+      sessionId,
+      isAI: true,
+      source: 'gemini-partial',
+      response: fullText.trim()
     });
-    session.lastActivity = new Date().toISOString();
-    session.lastActivityMs = Date.now();
-    sendEvent('done', { sessionId, isAI: false, source: 'fallback', response: fallbackText });
     return res.end();
   }
 });
 
 app.get('/api/chat/history/:sessionId', (req, res) => {
   const sessionId = String(req.params.sessionId || '').trim();
-  const session = chatSessions.get(sessionId);
-
+  const configId = sanitizeConfigId(req.query.configId || 'default');
+  const session = chatSessions.get(sessionMapKey(configId, sessionId));
   if (!session) {
-    return res.json({
-      success: true,
-      messages: [],
-      sessionId
-    });
+    return res.json({ success: true, messages: [], sessionId, configId });
   }
-
   return res.json({
     success: true,
     messages: session.messages,
@@ -628,37 +601,71 @@ app.get('/api/chat/history/:sessionId', (req, res) => {
 
 app.delete('/api/chat/history/:sessionId', (req, res) => {
   const sessionId = String(req.params.sessionId || '').trim();
-  const existed = chatSessions.delete(sessionId);
-  return res.json({ success: true, cleared: existed, sessionId });
+  const configId = sanitizeConfigId(req.query.configId || 'default');
+  let cleared = chatSessions.delete(sessionMapKey(configId, sessionId));
+  if (!cleared) {
+    // Also check if called without configId query parameter
+    for (const key of [...chatSessions.keys()]) {
+      if (key.endsWith(`::${sessionId}`)) {
+        chatSessions.delete(key);
+        cleared = true;
+      }
+    }
+  }
+  return res.json({ success: true, cleared, sessionId });
 });
 
-// Lead capture endpoint
 app.post('/api/leads', rateLimit, async (req, res, next) => {
   try {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 120) : '';
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().slice(0, 200) : '';
+    const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim().slice(0, 40) : '';
     const message = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 2000) : '';
+    const preferredContact = typeof req.body?.preferredContact === 'string' ? req.body.preferredContact.trim().slice(0, 40) : '';
     const sessionId = sanitizeSessionId(req.body?.sessionId);
     const configId = sanitizeConfigId(req.body?.configId || 'default');
     const pageUrl = typeof req.body?.pageUrl === 'string' ? req.body.pageUrl.trim().slice(0, 300) : '';
+    const consentGiven = req.body?.consentGiven !== false;
 
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return res.status(400).json({ success: false, error: 'Please enter a valid email address.' });
     }
+    if (!consentGiven) {
+      return res.status(400).json({ success: false, error: 'Please confirm consent so we can reply to your enquiry.' });
+    }
+
+    // Duplicate submission protection within 10 minutes
+    const duplicate = await storage.findDuplicateLead(configId, email, 10 * 60 * 1000);
+    if (duplicate) {
+      return res.status(200).json({
+        success: true,
+        duplicate: true,
+        leadId: duplicate.id,
+        message: 'We already received your enquiry moments ago — our team will follow up shortly.'
+      });
+    }
 
     const lead = await storage.saveLead({
       id: 'lead_' + crypto.randomBytes(8).toString('hex'),
+      configId,
       name: name || 'Website Visitor',
       email,
+      phone,
       message,
-      configId,
+      preferredContact,
       sessionId,
       pageUrl,
+      consentGiven: true,
+      notificationStatus: 'pending',
       createdAt: new Date().toISOString()
     });
 
-    // Fire-and-forget webhook notification when LEAD_WEBHOOK_URL is set
-    notifyLeadWebhook(lead).catch(() => {});
+    storage.recordEvent(configId, 'handoff', sessionId, { leadId: lead.id }).catch(() => {});
+
+    // Dispatch configured webhook/email notifications asynchronously with retry
+    dispatchLeadNotifications(lead)
+      .then(result => storage.updateLead(lead.id, { notificationStatus: result.status }))
+      .catch(() => {});
 
     return res.status(201).json({
       success: true,
@@ -670,41 +677,419 @@ app.post('/api/leads', rateLimit, async (req, res, next) => {
   }
 });
 
-app.get('/api/leads', requireAdminKey, async (req, res, next) => {
+app.post('/api/feedback', rateLimit, async (req, res, next) => {
   try {
-    const leads = await storage.listLeads();
+    const rating = req.body?.rating === 'down' ? 'down' : req.body?.rating === 'up' ? 'up' : null;
+    if (!rating) {
+      return res.status(400).json({ success: false, error: 'Rating must be "up" or "down".' });
+    }
+    const saved = await storage.saveFeedback({
+      configId: sanitizeConfigId(req.body?.configId || 'default'),
+      sessionId: sanitizeSessionId(req.body?.sessionId),
+      messageId: String(req.body?.messageId || '').slice(0, 64),
+      rating,
+      comment: String(req.body?.comment || '').slice(0, 500)
+    });
+    return res.status(201).json({ success: true, id: saved.id });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+// =====================================================================
+// ONBOARDING & ADMIN API (Protected by ADMIN_API_KEY / BUSINESS_API_KEYS)
+// =====================================================================
+
+app.post('/api/onboarding/extract', authenticateAdmin, rateLimit, async (req, res) => {
+  try {
+    const result = await extractWebsiteOnboarding(req.body?.url);
+    return res.json({ success: true, ...result });
+  } catch (error) {
+    const msg = error?.message || 'Could not extract information from that website.';
+    const isClientError = /invalid|valid website|only http|embedded credentials|private or local|blocked ip|domain name|html page/i.test(msg);
+    return res.status(isClientError ? 400 : 502).json({ success: false, error: msg });
+  }
+});
+
+app.post('/api/onboarding/import', authenticateAdmin, rateLimit, (req, res) => {
+  try {
+    const imported = importStructuredKnowledge({
+      format: req.body?.format,
+      content: req.body?.content
+    });
+    return res.json({ success: true, ...imported });
+  } catch (error) {
+    return res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+app.get('/api/admin/configs', authenticateAdmin, async (req, res, next) => {
+  try {
+    const configs = await storage.listWidgetConfigs({
+      allowedConfigIds: req.auth.allowedConfigIds
+    });
+    res.json({ success: true, storage: storage.mode, configs });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/admin/configs', authenticateAdmin, async (req, res) => {
+  try {
+    if (req.auth.role !== 'superadmin') {
+      return res.status(403).json({ success: false, error: 'Only superadmin can create new business workspaces.' });
+    }
+    const rawId = String(req.body?.id || '').trim().toLowerCase();
+    if (!isValidConfigId(rawId)) {
+      return res.status(400).json({ success: false, error: 'Choose a valid slug (lowercase letters, numbers, hyphens).' });
+    }
+    const blank = createBlankConfig(rawId, req.body || {});
+    const saved = await storage.saveDraftConfig(rawId, blank);
+    return res.status(201).json({
+      success: true,
+      configId: saved.id,
+      draft: saved,
+      warnings: getConfigWarnings(saved)
+    });
+  } catch (error) {
+    return res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+app.get('/api/admin/configs/:configId', authenticateAdmin, requireConfigScope(req => req.params.configId), async (req, res, next) => {
+  try {
+    const record = await storage.getConfigRecord(req.params.configId);
+    if (!record) return res.status(404).json({ success: false, error: 'Configuration not found.' });
+    const active = record.draft || record.published;
+    res.json({
+      success: true,
+      ...record,
+      warnings: active ? getConfigWarnings(active) : []
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.put('/api/admin/configs/:configId', authenticateAdmin, requireConfigScope(req => req.params.configId), async (req, res) => {
+  try {
+    const saved = await storage.saveDraftConfig(req.params.configId, req.body || {});
+    res.json({
+      success: true,
+      configId: saved.id,
+      draft: saved,
+      warnings: getConfigWarnings(saved)
+    });
+  } catch (error) {
+    res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfigScope(req => req.params.configId), async (req, res) => {
+  try {
+    const candidate = req.body?.config || null;
+    if (candidate) {
+      const normalized = normalizeConfig({ ...candidate, id: req.params.configId }, req.params.configId);
+      if (!normalized.isDemo && isPlaceholderEmail(normalized.contactEmail)) {
+        return res.status(400).json({
+          success: false,
+          error: `Cannot publish with placeholder email (${normalized.contactEmail}). Replace or clear it first.`
+        });
+      }
+    }
+    const published = await storage.publishWidgetConfig(req.params.configId, candidate, req.body?.note || 'Published from dashboard');
+    res.json({
+      success: true,
+      configId: published.id,
+      version: published.version,
+      published,
+      warnings: getConfigWarnings(published)
+    });
+  } catch (error) {
+    res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/api/admin/configs/:configId/rollback', authenticateAdmin, requireConfigScope(req => req.params.configId), async (req, res) => {
+  try {
+    const rolled = await storage.rollbackWidgetConfig(req.params.configId, req.body?.version);
+    res.json({ success: true, version: rolled.version, published: rolled });
+  } catch (error) {
+    res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+app.get('/api/admin/configs/:configId/export', authenticateAdmin, requireConfigScope(req => req.params.configId), async (req, res, next) => {
+  try {
+    const config = await storage.getWidgetConfig(req.params.configId, { includeDraft: true });
+    res.setHeader('Content-Disposition', `attachment; filename="${sanitizeConfigId(req.params.configId)}.json"`);
+    res.setHeader('Content-Type', 'application/json');
+    res.send(JSON.stringify(config, null, 2) + '\n');
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.delete('/api/admin/configs/:configId', authenticateAdmin, requireConfigScope(req => req.params.configId), async (req, res, next) => {
+  try {
+    const deleted = await storage.deleteWidgetConfig(req.params.configId);
+    if (!deleted) return res.status(404).json({ success: false, error: 'Custom configuration not found (built-in demo presets cannot be deleted).' });
+    res.json({ success: true, deleted: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/admin/overview', authenticateAdmin, async (req, res, next) => {
+  try {
+    const requestedId = req.query.configId ? sanitizeConfigId(req.query.configId) : null;
+    if (requestedId && !canAccessConfig(req.auth, requestedId)) {
+      return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
+    }
+    const metrics = await storage.getOverviewMetrics({
+      configId: requestedId,
+      allowedConfigIds: req.auth.allowedConfigIds,
+      days: Number(req.query.days) || 30
+    });
+    res.json({ success: true, metrics });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/admin/leads', authenticateAdmin, async (req, res, next) => {
+  try {
+    const configId = req.query.configId ? sanitizeConfigId(req.query.configId) : null;
+    if (configId && !canAccessConfig(req.auth, configId)) {
+      return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
+    }
+    const leads = await storage.listLeads({
+      configId,
+      allowedConfigIds: req.auth.allowedConfigIds,
+      status: req.query.status ? String(req.query.status) : null,
+      q: req.query.q ? String(req.query.q) : null
+    });
     res.json({ success: true, storage: storage.mode, count: leads.length, leads });
   } catch (error) {
     next(error);
   }
 });
 
-app.delete('/api/leads/:leadId', requireAdminKey, async (req, res, next) => {
+app.get('/api/admin/leads/export.csv', authenticateAdmin, async (req, res, next) => {
   try {
-    const deleted = await storage.deleteLead(req.params.leadId);
-    if (!deleted) {
-      return res.status(404).json({ success: false, error: 'Lead not found.' });
-    }
-    return res.json({ success: true, deleted: true, leadId: req.params.leadId });
+    const leads = await storage.listLeads({
+      configId: req.query.configId ? sanitizeConfigId(req.query.configId) : null,
+      allowedConfigIds: req.auth.allowedConfigIds
+    });
+    const header = ['ID', 'Business', 'Name', 'Email', 'Phone', 'Status', 'Message', 'Notes', 'Page URL', 'Created At'].map(csvCell).join(',');
+    const rows = leads.map(l =>
+      [l.id, l.configId, l.name, l.email, l.phone, l.status, l.message, l.notes, l.pageUrl, l.createdAt]
+        .map(csvCell)
+        .join(',')
+    );
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="chatbot-leads.csv"');
+    res.send([header, ...rows].join('\n') + '\n');
   } catch (error) {
-    return next(error);
+    next(error);
   }
 });
 
-function sanitizeHexParam(value) {
-  if (typeof value !== 'string') return null;
-  const cleaned = value.trim().replace(/^#/, '');
-  if (/^([0-9a-f]{3}|[0-9a-f]{6})$/i.test(cleaned)) {
-    return '#' + cleaned.toLowerCase();
+app.patch('/api/admin/leads/:leadId', authenticateAdmin, async (req, res, next) => {
+  try {
+    const leads = await storage.listLeads({ allowedConfigIds: req.auth.allowedConfigIds });
+    if (!leads.some(l => l.id === req.params.leadId)) {
+      return res.status(404).json({ success: false, error: 'Lead not found.' });
+    }
+    const updated = await storage.updateLead(req.params.leadId, {
+      status: req.body?.status,
+      notes: req.body?.notes
+    });
+    res.json({ success: true, lead: updated });
+  } catch (error) {
+    next(error);
   }
-  return null;
-}
+});
 
-// Dynamic one-line embed loader (safe JSON serialization, zero XSS)
-// Supports:
-//   1) Query params: /embed.js?config=noir-vogue&title=My+Store&color=0f766e&theme=light&position=bottom-left
-//   2) Script data-* attrs: <script src=".../embed.js" data-config="noir-vogue" data-title="My Store" data-color="#0f766e" data-theme="light" async></script>
-//   3) Legacy global: window.EMBEDDABLE_CHATBOT_CONFIG
+app.delete('/api/admin/leads/:leadId', authenticateAdmin, async (req, res, next) => {
+  try {
+    const deleted = await storage.deleteLead(req.params.leadId, req.auth.allowedConfigIds);
+    if (!deleted) return res.status(404).json({ success: false, error: 'Lead not found.' });
+    res.json({ success: true, deleted: true, leadId: req.params.leadId });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/admin/conversations', authenticateAdmin, async (req, res, next) => {
+  try {
+    const conversations = await storage.listConversations({
+      configId: req.query.configId ? sanitizeConfigId(req.query.configId) : null,
+      allowedConfigIds: req.auth.allowedConfigIds,
+      q: req.query.q ? String(req.query.q) : null
+    });
+    res.json({ success: true, count: conversations.length, conversations });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.patch('/api/admin/conversations/:sessionId', authenticateAdmin, async (req, res, next) => {
+  try {
+    const updated = await storage.setConversationResolved(req.params.sessionId, Boolean(req.body?.resolved));
+    if (!updated) return res.status(404).json({ success: false, error: 'Conversation not found.' });
+    res.json({ success: true, ...updated });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.delete('/api/admin/conversations/:sessionId', authenticateAdmin, async (req, res, next) => {
+  try {
+    const deleted = await storage.deleteConversation(req.params.sessionId);
+    if (!deleted) return res.status(404).json({ success: false, error: 'Conversation not found.' });
+    res.json({ success: true, deleted: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/admin/unanswered', authenticateAdmin, async (req, res, next) => {
+  try {
+    const items = await storage.listUnanswered({
+      configId: req.query.configId ? sanitizeConfigId(req.query.configId) : null,
+      allowedConfigIds: req.auth.allowedConfigIds,
+      status: req.query.status ? String(req.query.status) : null
+    });
+    res.json({ success: true, count: items.length, items });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/admin/unanswered/:id/approve', authenticateAdmin, async (req, res, next) => {
+  try {
+    const item = await storage.getUnansweredById(req.params.id);
+    if (!item || !canAccessConfig(req.auth, item.configId)) {
+      return res.status(404).json({ success: false, error: 'Unanswered question not found.' });
+    }
+    const question = String(req.body?.question || item.sampleQuestion).trim().slice(0, 300);
+    const answer = String(req.body?.answer || '').trim().slice(0, 2000);
+    if (!question || !answer) {
+      return res.status(400).json({ success: false, error: 'Both question and approved answer are required.' });
+    }
+
+    const current = await storage.getWidgetConfig(item.configId, { includeDraft: true });
+    const nextFaqs = [
+      ...(current.knowledgeBase?.faqs || []),
+      {
+        id: `faq_${Date.now().toString(36)}`,
+        question,
+        answer,
+        sourceUrl: '',
+        verified: true,
+        approved: true,
+        updatedAt: new Date().toISOString()
+      }
+    ];
+    const published = await storage.publishWidgetConfig(
+      item.configId,
+      { ...current, knowledgeBase: { ...current.knowledgeBase, faqs: nextFaqs } },
+      `Added approved FAQ: ${question.slice(0, 60)}`
+    );
+    await storage.markUnansweredStatus(item.id, 'answered');
+
+    res.json({ success: true, version: published.version, faqAdded: { question, answer } });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.delete('/api/admin/unanswered/:id', authenticateAdmin, async (req, res, next) => {
+  try {
+    const item = await storage.getUnansweredById(req.params.id);
+    if (!item || !canAccessConfig(req.auth, item.configId)) {
+      return res.status(404).json({ success: false, error: 'Not found.' });
+    }
+    await storage.deleteUnanswered(item.id);
+    res.json({ success: true, deleted: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/admin/settings', authenticateAdmin, (req, res) => {
+  res.json({
+    success: true,
+    settings: {
+      role: req.auth.role,
+      storageMode: storage.mode,
+      aiConfigured: Boolean(aiClient),
+      model: aiClient ? GEMINI_MODEL : 'local-fallback',
+      dailyAiCap: DAILY_AI_REQUEST_CAP > 0 ? DAILY_AI_REQUEST_CAP : null,
+      aiRequestsToday: getAiRequestsToday(),
+      allowedOrigins: allowedOriginsList || ['*'],
+      webhookConfigured: Boolean((process.env.LEAD_WEBHOOK_URL || '').trim()),
+      emailNotificationsConfigured: Boolean(process.env.EMAIL_API_KEY && process.env.NOTIFICATION_EMAIL_TO),
+      conversationsStored: STORE_CONVERSATIONS
+    }
+  });
+});
+
+app.get('/api/admin/install-check', authenticateAdmin, async (req, res, next) => {
+  try {
+    const configId = sanitizeConfigId(req.query.configId || 'default');
+    if (!canAccessConfig(req.auth, configId)) {
+      return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
+    }
+    const record = await storage.getConfigRecord(configId);
+    const active = record?.published || record?.draft;
+    res.json({
+      success: true,
+      configId,
+      exists: Boolean(active),
+      published: Boolean(record?.published),
+      version: record?.version || 1,
+      warnings: active ? getConfigWarnings(active) : ['Configuration does not exist yet.']
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Backwards-compatible v2 aliases
+app.put('/api/widget/config/:configId', authenticateAdmin, requireConfigScope(req => req.params.configId), async (req, res) => {
+  try {
+    const saved = await storage.saveWidgetConfig(req.params.configId, req.body || {});
+    res.json({ success: true, configId: saved.id, storage: storage.mode, config: toPublicWidgetConfig(saved) });
+  } catch (error) {
+    res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+app.get('/api/leads', authenticateAdmin, async (req, res, next) => {
+  try {
+    const leads = await storage.listLeads({ allowedConfigIds: req.auth.allowedConfigIds });
+    res.json({ success: true, storage: storage.mode, count: leads.length, leads });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.delete('/api/leads/:leadId', authenticateAdmin, async (req, res, next) => {
+  try {
+    const deleted = await storage.deleteLead(req.params.leadId, req.auth.allowedConfigIds);
+    if (!deleted) return res.status(404).json({ success: false, error: 'Lead not found.' });
+    res.json({ success: true, deleted: true, leadId: req.params.leadId });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// =====================================================================
+// EMBED LOADERS (/embed.js & /embed-frame)
+// =====================================================================
+
 app.get('/embed.js', async (req, res, next) => {
   try {
     const configId = sanitizeConfigId(req.query.config || 'default');
@@ -713,35 +1098,34 @@ app.get('/embed.js', async (req, res, next) => {
     const serverUrl = `${protocol}://${req.get('host')}`;
     const publicConfig = toPublicWidgetConfig(await storage.getWidgetConfig(configId));
 
-  // Optional clean query overrides for ultra-short single-line URLs
-  if (typeof req.query.title === 'string' && req.query.title.trim()) {
-    publicConfig.title = req.query.title.trim().slice(0, 80);
-  }
-  if (typeof req.query.subtitle === 'string' && req.query.subtitle.trim()) {
-    publicConfig.subtitle = req.query.subtitle.trim().slice(0, 80);
-  }
-  if (typeof req.query.welcome === 'string' && req.query.welcome.trim()) {
-    publicConfig.welcomeMessage = req.query.welcome.trim().slice(0, 400);
-  }
-  const queryColor = sanitizeHexParam(req.query.color);
-  if (queryColor) {
-    publicConfig.primaryColor = queryColor;
-    publicConfig.secondaryColor = sanitizeHexParam(req.query.secondary) || queryColor;
-  } else {
-    const querySecondary = sanitizeHexParam(req.query.secondary);
-    if (querySecondary) publicConfig.secondaryColor = querySecondary;
-  }
-  if (req.query.theme === 'light' || req.query.theme === 'dark') {
-    publicConfig.theme = req.query.theme;
-  }
-  if (['bottom-right', 'bottom-left', 'top-right', 'top-left'].includes(req.query.position)) {
-    publicConfig.position = req.query.position;
-  }
-  if (req.query.open === 'true' || req.query.open === '1') {
-    publicConfig.autoExpand = true;
-  }
+    if (typeof req.query.title === 'string' && req.query.title.trim()) {
+      publicConfig.title = req.query.title.trim().slice(0, 80);
+    }
+    if (typeof req.query.subtitle === 'string' && req.query.subtitle.trim()) {
+      publicConfig.subtitle = req.query.subtitle.trim().slice(0, 80);
+    }
+    if (typeof req.query.welcome === 'string' && req.query.welcome.trim()) {
+      publicConfig.welcomeMessage = req.query.welcome.trim().slice(0, 400);
+    }
+    const queryColor = sanitizeHexParam(req.query.color);
+    if (queryColor) {
+      publicConfig.primaryColor = queryColor;
+      publicConfig.secondaryColor = sanitizeHexParam(req.query.secondary) || queryColor;
+    } else {
+      const querySecondary = sanitizeHexParam(req.query.secondary);
+      if (querySecondary) publicConfig.secondaryColor = querySecondary;
+    }
+    if (['light', 'dark', 'system'].includes(req.query.theme)) {
+      publicConfig.theme = req.query.theme;
+    }
+    if (['bottom-right', 'bottom-left', 'top-right', 'top-left'].includes(req.query.position)) {
+      publicConfig.position = req.query.position;
+    }
+    if (req.query.open === 'true' || req.query.open === '1') {
+      publicConfig.autoExpand = true;
+    }
 
-  const embedScript = `(function () {
+    const embedScript = `(function () {
   'use strict';
   if (window.__EMBEDDABLE_CHATBOT_LOADED__) return;
   window.__EMBEDDABLE_CHATBOT_LOADED__ = true;
@@ -770,7 +1154,7 @@ app.get('/embed.js', async (req, res, next) => {
     } else if (d.secondary) {
       out.secondaryColor = d.secondary;
     }
-    if (d.theme === 'light' || d.theme === 'dark') out.theme = d.theme;
+    if (d.theme === 'light' || d.theme === 'dark' || d.theme === 'system') out.theme = d.theme;
     if (d.position) out.position = d.position;
     if (d.apiUrl) out.apiUrl = d.apiUrl;
     if (d.open === 'true') out.autoExpand = true;
@@ -800,29 +1184,20 @@ app.get('/embed.js', async (req, res, next) => {
   script.async = true;
   script.onload = boot;
   script.onerror = function () {
-    console.error('[EmbeddableChatbot] Failed to load widget script from ' + script.src);
+    console.error('[EmbeddableChatbot] Failed to load widget script.');
   };
   document.head.appendChild(script);
 })();
 `;
 
-  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-  res.setHeader('Cache-Control', 'public, max-age=300');
-  res.send(embedScript);
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.send(embedScript);
   } catch (error) {
     next(error);
   }
 });
 
-function escapeHtmlAttr(value) {
-  return String(value || '')
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
-
-// Standalone iframe embed endpoint for platforms that block custom <script> tags
 app.get('/embed-frame', async (req, res, next) => {
   try {
     const configId = sanitizeConfigId(req.query.config || 'default');
@@ -831,127 +1206,84 @@ app.get('/embed-frame', async (req, res, next) => {
     const serverUrl = `${protocol}://${req.get('host')}`;
     const publicConfig = toPublicWidgetConfig(await storage.getWidgetConfig(configId));
 
-  if (typeof req.query.title === 'string' && req.query.title.trim()) {
-    publicConfig.title = req.query.title.trim().slice(0, 80);
-  }
-  const queryColor = sanitizeHexParam(req.query.color);
-  if (queryColor) {
-    publicConfig.primaryColor = queryColor;
-    publicConfig.secondaryColor = sanitizeHexParam(req.query.secondary) || queryColor;
-  } else {
-    const querySecondary = sanitizeHexParam(req.query.secondary);
-    if (querySecondary) publicConfig.secondaryColor = querySecondary;
-  }
-  if (req.query.theme === 'light' || req.query.theme === 'dark') {
-    publicConfig.theme = req.query.theme;
-  }
+    if (typeof req.query.title === 'string' && req.query.title.trim()) {
+      publicConfig.title = req.query.title.trim().slice(0, 80);
+    }
+    const queryColor = sanitizeHexParam(req.query.color);
+    if (queryColor) {
+      publicConfig.primaryColor = queryColor;
+      publicConfig.secondaryColor = sanitizeHexParam(req.query.secondary) || queryColor;
+    }
+    if (['light', 'dark', 'system'].includes(req.query.theme)) {
+      publicConfig.theme = req.query.theme;
+    }
 
-  publicConfig.configId = configId;
-  publicConfig.apiUrl = `${serverUrl}/api`;
-  publicConfig.autoExpand = true;
-  publicConfig.position = 'bottom-right';
-  publicConfig.showSettingsButton = false;
+    publicConfig.configId = configId;
+    publicConfig.apiUrl = `${serverUrl}/api`;
+    publicConfig.autoExpand = true;
+    publicConfig.position = 'bottom-right';
+    publicConfig.showSettingsButton = false;
 
-  const isLight = publicConfig.theme === 'light';
-  const bg = isLight ? '#ffffff' : '#111113';
-
-  const html = `<!DOCTYPE html>
+    const bg = publicConfig.theme === 'dark' ? '#111113' : '#ffffff';
+    const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>${escapeHtmlAttr(publicConfig.title)}</title>
-  <style>
-    html, body {
-      margin: 0;
-      padding: 0;
-      width: 100%;
-      height: 100%;
-      overflow: hidden;
-      background: ${bg};
-    }
-  </style>
+  <style>html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: ${bg}; }</style>
 </head>
 <body>
-  <script>
-    window.EMBEDDABLE_CHATBOT_CONFIG = ${JSON.stringify(publicConfig).replace(/</g, '\\u003c')};
-  </script>
+  <script>window.EMBEDDABLE_CHATBOT_CONFIG = ${JSON.stringify(publicConfig).replace(/</g, '\\u003c')};</script>
   <script src="${escapeHtmlAttr(serverUrl)}/widget/embeddable-chatbot.js"></script>
   <script>
     (function fillFrame() {
       var host = document.getElementById('embeddable-chatbot-host');
-      if (!host || !host.shadowRoot) {
-        return setTimeout(fillFrame, 25);
-      }
+      if (!host || !host.shadowRoot) return setTimeout(fillFrame, 25);
       var style = document.createElement('style');
-      style.textContent = [
-        '.ec-bubble { display: none !important; }',
-        '.ec-window {',
-        '  inset: 0 !important;',
-        '  width: 100vw !important;',
-        '  height: 100vh !important;',
-        '  max-width: 100vw !important;',
-        '  max-height: 100vh !important;',
-        '  border-radius: 0 !important;',
-        '  border: none !important;',
-        '  box-shadow: none !important;',
-        '  transform: none !important;',
-        '  opacity: 1 !important;',
-        '  pointer-events: auto !important;',
-        '}',
-        '#ec-close-btn { display: none !important; }'
-      ].join('\\n');
+      style.textContent = '.ec-bubble{display:none!important}.ec-window{inset:0!important;width:100vw!important;height:100vh!important;max-width:100vw!important;max-height:100vh!important;border-radius:0!important;border:none!important;box-shadow:none!important;transform:none!important;opacity:1!important;pointer-events:auto!important}#ec-close-btn,#ec-expand-btn{display:none!important}';
       host.shadowRoot.appendChild(style);
-      if (window.chatbot) {
-        window.chatbot.open();
-      }
+      if (window.chatbot) window.chatbot.open();
     })();
   </script>
 </body>
 </html>`;
 
-  res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.send(html);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.send(html);
   } catch (error) {
     next(error);
   }
 });
 
-// Error handler
+// Error & 404 handlers
 app.use((err, req, res, next) => {
   console.error('Server request failed');
-  res.status(500).json({
-    success: false,
-    error: 'Internal server error',
-    message: 'Something went wrong'
-  });
+  res.status(500).json({ success: false, error: 'Internal server error', message: 'Something went wrong' });
 });
 
-// 404 handler
 app.use((req, res) => {
-  res.status(404).json({
-    success: false,
-    error: 'Endpoint not found',
-    path: req.path
-  });
+  res.status(404).json({ success: false, error: 'Endpoint not found', path: req.path });
 });
 
 if (require.main === module) {
-  storage.init().finally(() => {
-    app.listen(PORT, () => {
-      console.log(`Embeddable Chatbot Server v${PACKAGE_JSON.version} listening on http://localhost:${PORT}`);
-      console.log(`Demo page:     http://localhost:${PORT}/`);
-      console.log(`Embed script:  http://localhost:${PORT}/embed.js`);
-      console.log(`Health check:  http://localhost:${PORT}/api/health`);
-      console.log(`Storage mode:  ${storage.mode}`);
-      if (aiClient) {
-        console.log(`AI provider:   Google Gemini (${GEMINI_MODEL})${DAILY_AI_REQUEST_CAP > 0 ? ` | daily cap: ${DAILY_AI_REQUEST_CAP}` : ''}`);
-      } else {
-        console.warn('AI provider:   Local fallback mode (set GEMINI_API_KEY in .env to enable live Gemini AI)');
-      }
+  storage
+    .init()
+    .then(() => {
+      app.listen(PORT, () => {
+        console.log(`Embeddable Chatbot Server v${PACKAGE_JSON.version} listening on http://localhost:${PORT}`);
+        console.log(`Demo & Landing: http://localhost:${PORT}/`);
+        console.log(`Owner Dashboard: http://localhost:${PORT}/dashboard`);
+        console.log(`Health check:    http://localhost:${PORT}/api/health`);
+        console.log(`Storage mode:    ${storage.mode}`);
+        console.log(`AI provider:     ${aiClient ? `Google Gemini (${GEMINI_MODEL})` : 'Deterministic fallback engine'}`);
+      });
+    })
+    .catch(err => {
+      console.error('Startup aborted:', err.message);
+      process.exit(1);
     });
-  });
 
   process.on('SIGTERM', () => {
     clearInterval(cleanupTimer);

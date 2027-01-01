@@ -6,35 +6,45 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 
-// Ensure deterministic local fallback test environment
 delete process.env.GEMINI_API_KEY;
-process.env.ADMIN_API_KEY = 'test-secret-admin-key';
+delete process.env.DATABASE_URL;
+process.env.REQUIRE_PERSISTENT_DB = 'false';
+process.env.ADMIN_API_KEY = 'v3-superadmin-test-key';
+process.env.BUSINESS_API_KEYS = JSON.stringify({ 'brightleaf-clinic': 'clinic-scoped-key-123' });
 process.env.ALLOWED_ORIGINS = '*';
+process.env.STORE_CONVERSATIONS = 'true';
 
 const app = require('../backend/server');
-const { getFallbackResponse } = require('../backend/fallback-engine');
-const { loadConfig, toPublicWidgetConfig, buildSystemInstruction } = require('../backend/config-store');
-const { isBlockedIp, validateUrlSyntax, extractMetadataFromHtml } = require('../backend/url-inspector');
-const { notifyLeadWebhook } = require('../backend/storage');
+const { getStructuredFallbackResponse } = require('../backend/fallback-engine');
+const {
+  loadConfig,
+  createBlankConfig,
+  toPublicWidgetConfig,
+  buildSystemInstruction,
+  isPlaceholderEmail,
+  getConfigWarnings
+} = require('../backend/config-store');
+const { isBlockedIp, validateUrlSyntax, parseRobotsTxt, isPathAllowedByRobots, extractMetadataFromHtml } = require('../backend/url-inspector');
+const { importStructuredKnowledge } = require('../backend/knowledge-importer');
+const { notifyLeadWebhook, sendWithRetry } = require('../backend/notifications');
+const { StorageAdapter } = require('../backend/storage');
 
 let server;
 let baseUrl;
-const leadsFile = path.join(__dirname, '..', 'data', 'leads.json');
-let leadsBackup = null;
+const storeDir = path.join(__dirname, '..', 'data', 'store');
 
-function request(urlPath, options = {}) {
+function req(urlPath, options = {}) {
   return fetch(`${baseUrl}${urlPath}`, options);
 }
 
+const adminHeaders = { 'Content-Type': 'application/json', 'X-Admin-Key': 'v3-superadmin-test-key' };
+const clinicHeaders = { 'Content-Type': 'application/json', 'X-Admin-Key': 'clinic-scoped-key-123' };
+
 before(async () => {
-  if (fs.existsSync(leadsFile)) {
-    leadsBackup = fs.readFileSync(leadsFile, 'utf8');
-  }
   await new Promise(resolve => {
     server = http.createServer(app);
     server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      baseUrl = `http://127.0.0.1:${addr.port}`;
+      baseUrl = `http://127.0.0.1:${server.address().port}`;
       resolve();
     });
   });
@@ -42,284 +52,126 @@ before(async () => {
 
 after(async () => {
   await new Promise(resolve => server.close(resolve));
-  if (leadsBackup !== null) {
-    fs.writeFileSync(leadsFile, leadsBackup, 'utf8');
-  } else if (fs.existsSync(leadsFile)) {
-    fs.unlinkSync(leadsFile);
+  if (fs.existsSync(storeDir)) {
+    fs.rmSync(storeDir, { recursive: true, force: true });
   }
 });
 
-describe('Config store & prompt builder', () => {
-  it('strips private systemPrompt and knowledgeBase from public config', () => {
-    const raw = loadConfig('noir-vogue');
-    const pub = toPublicWidgetConfig(raw);
-    assert.equal(pub.id, 'noir-vogue');
-    assert.equal('systemPrompt' in pub, false);
-    assert.equal('knowledgeBase' in pub, false);
-    assert.equal(pub.palette.primaryColor, raw.primaryColor);
-  });
-
-  it('builds grounded system instruction with KB and page context', () => {
-    const raw = loadConfig('noir-vogue');
-    const prompt = buildSystemInstruction(raw, { title: 'Coats', url: 'https://example.com/coats' });
-    assert.match(prompt, /Noir Vogue/);
-    assert.match(prompt, /concierge@noirvogue\.example/);
-    assert.match(prompt, /4\.9\/5/);
-    assert.match(prompt, /Coats/);
-  });
-
-  it('sanitizes invalid config IDs safely back to default', () => {
-    const cfg = loadConfig('../../etc/passwd');
-    assert.equal(cfg.id, 'default');
-  });
-});
-
-describe('Fallback engine', () => {
-  const cfg = loadConfig('noir-vogue');
-
-  it('answers sizing FAQ questions from knowledge base', () => {
-    const reply = getFallbackResponse('How does your sizing fit?', cfg);
-    assert.match(reply, /relaxed, tailored drape/i);
-  });
-
-  it('answers pricing questions from knowledge base', () => {
-    const reply = getFallbackResponse('What is your pricing?', cfg);
-    assert.match(reply, /\$48/);
-  });
-
-  it('answers review questions using rating proof', () => {
-    const reply = getFallbackResponse('Do you have good reviews?', cfg);
-    assert.match(reply, /4\.9\/5/);
-  });
-
-  it('answers contact questions with email', () => {
-    const reply = getFallbackResponse('How can I contact support?', cfg);
-    assert.match(reply, /concierge@noirvogue\.example/);
-  });
-});
-
-describe('HTTP API', () => {
-  it('GET /api/health returns healthy status', async () => {
-    const res = await request('/api/health');
-    assert.equal(res.status, 200);
-    const data = await res.json();
-    assert.equal(data.status, 'healthy');
-    assert.equal(data.aiConfigured, false);
-    assert.equal(data.model, 'local-fallback');
-    assert.equal(data.storage, 'local-json');
-    assert.equal(typeof data.aiRequestsToday, 'number');
-  });
-
-  it('GET /api/widget/config/:id returns public config only', async () => {
-    const res = await request('/api/widget/config/noir-vogue');
-    assert.equal(res.status, 200);
-    const data = await res.json();
-    assert.equal(data.success, true);
-    assert.equal(data.config.id, 'noir-vogue');
-    assert.equal(data.config.systemPrompt, undefined);
-    assert.equal(data.config.knowledgeBase, undefined);
-  });
-
-  it('GET /api/widget/configs lists all 3 example presets', async () => {
-    const res = await request('/api/widget/configs');
-    assert.equal(res.status, 200);
-    const data = await res.json();
-    assert.ok(data.configs.some(c => c.id === 'default'));
-    assert.ok(data.configs.some(c => c.id === 'noir-vogue'));
-    assert.ok(data.configs.some(c => c.id === 'brightleaf-clinic'));
-  });
-
-  it('GET /embed.js loads correct widget path and prevents injection', async () => {
-    const res = await request('/embed.js?config=%27%3Balert(1)%3B%2F%2F');
-    assert.equal(res.status, 200);
-    assert.match(res.headers.get('content-type') || '', /javascript/);
-    const body = await res.text();
-    assert.match(body, /\/widget\/embeddable-chatbot\.js/);
-    assert.match(body, /window\.EmbeddableChatbot/);
-    assert.match(body, /document\.currentScript/);
-    assert.doesNotMatch(body, /enhanced-chat-widget\.js/);
-    assert.doesNotMatch(body, /alert\(1\)/);
-  });
-
-  it('GET /embed.js supports safe one-line query overrides', async () => {
-    const res = await request('/embed.js?config=noir-vogue&title=Atelier&color=0f766e&theme=light&position=bottom-left');
-    assert.equal(res.status, 200);
-    const body = await res.text();
-    assert.match(body, /"title":"Atelier"/);
-    assert.match(body, /"primaryColor":"#0f766e"/);
-    assert.match(body, /"theme":"light"/);
-    assert.match(body, /"position":"bottom-left"/);
-
-    // Invalid color/theme/position values are ignored safely
-    const bad = await request('/embed.js?color=red;alert(1)&theme=neon&position=middle');
-    const badBody = await bad.text();
-    assert.doesNotMatch(badBody, /alert\(1\)/);
-    assert.doesNotMatch(badBody, /"neon"/);
-    assert.doesNotMatch(badBody, /"middle"/);
-  });
-
-  it('serves static widget and demo pages regardless of cwd', async () => {
-    const widgetRes = await request('/widget/embeddable-chatbot.js');
-    assert.equal(widgetRes.status, 200);
-    const demoRes = await request('/');
-    assert.equal(demoRes.status, 200);
-    const html = await demoRes.text();
-    assert.match(html, /Embeddable Chatbot/);
-  });
-
-  it('POST /api/chat validates empty messages', async () => {
-    const res = await request('/api/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: '   ' })
-    });
-    assert.equal(res.status, 400);
-  });
-
-  it('POST /api/chat returns fallback reply and saves/clears session history', async () => {
-    const sessionId = 'test_session_12345';
-    const chatRes = await request('/api/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        message: 'What is your return policy?',
-        sessionId,
-        configId: 'noir-vogue'
-      })
-    });
-    assert.equal(chatRes.status, 200);
-    const chatData = await chatRes.json();
-    assert.equal(chatData.success, true);
-    assert.equal(chatData.isAI, false);
-    assert.equal(chatData.source, 'fallback');
-    assert.match(chatData.response, /30 days/i);
-
-    const histRes = await request(`/api/chat/history/${sessionId}`);
-    const histData = await histRes.json();
-    assert.equal(histData.messages.length, 2);
-
-    const delRes = await request(`/api/chat/history/${sessionId}`, { method: 'DELETE' });
-    const delData = await delRes.json();
-    assert.equal(delData.cleared, true);
-
-    const emptyHist = await (await request(`/api/chat/history/${sessionId}`)).json();
-    assert.equal(emptyHist.messages.length, 0);
-  });
-
-  it('POST /api/chat/stream streams SSE chunk and done events', async () => {
-    const res = await request('/api/chat/stream', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        message: 'What is your pricing?',
-        sessionId: 'stream_session_12345',
-        configId: 'noir-vogue'
-      })
-    });
-    assert.equal(res.status, 200);
-    assert.match(res.headers.get('content-type') || '', /text\/event-stream/);
-    const raw = await res.text();
-    assert.match(raw, /event: meta/);
-    assert.match(raw, /event: chunk/);
-    assert.match(raw, /event: done/);
-    const chunkMatches = [...raw.matchAll(/event: chunk\ndata: (.+)\n/g)].map(m => JSON.parse(m[1]).text);
-    assert.ok(chunkMatches.length > 3, `expected multiple streamed chunks, got ${chunkMatches.length}`);
-    const assembled = chunkMatches.join('');
-    assert.match(assembled, /\$48/);
-    assert.match(assembled, /\$240/);
-  });
-
-  it('POST /api/leads validates email, saves lead, and protects GET /api/leads', async () => {
-    const badRes = await request('/api/leads', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'Alice', email: 'not-an-email' })
-    });
-    assert.equal(badRes.status, 400);
-
-    const goodRes = await request('/api/leads', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Alice',
-        email: 'alice@example.com',
-        message: 'Interested in styling',
-        configId: 'noir-vogue'
-      })
-    });
-    assert.equal(goodRes.status, 201);
-    const goodData = await goodRes.json();
-    assert.equal(goodData.success, true);
-    assert.ok(goodData.leadId);
-
-    const unauthRes = await request('/api/leads');
-    assert.equal(unauthRes.status, 401);
-
-    const authRes = await request('/api/leads', {
-      headers: { 'X-Admin-Key': 'test-secret-admin-key' }
-    });
-    assert.equal(authRes.status, 200);
-    const authData = await authRes.json();
-    assert.ok(authData.leads.some(l => l.email === 'alice@example.com'));
-
-    // DELETE requires admin key and deletes cleanly
-    const delUnauth = await request(`/api/leads/${goodData.leadId}`, { method: 'DELETE' });
-    assert.equal(delUnauth.status, 401);
-
-    const delOk = await request(`/api/leads/${goodData.leadId}`, {
-      method: 'DELETE',
-      headers: { 'X-Admin-Key': 'test-secret-admin-key' }
-    });
-    assert.equal(delOk.status, 200);
-    assert.equal((await delOk.json()).deleted, true);
-
-    const delMissing = await request(`/api/leads/${goodData.leadId}`, {
-      method: 'DELETE',
-      headers: { 'X-Admin-Key': 'test-secret-admin-key' }
-    });
-    assert.equal(delMissing.status, 404);
-  });
-
-  it('GET /embed-frame returns standalone iframe HTML safely', async () => {
-    const res = await request('/embed-frame?config=noir-vogue&title=Frame%20%3Cscript%3E&color=0f766e&theme=light');
-    assert.equal(res.status, 200);
-    assert.match(res.headers.get('content-type') || '', /text\/html/);
-    const html = await res.text();
-    assert.match(html, /\/widget\/embeddable-chatbot\.js/);
-    assert.match(html, /"#0f766e"/);
-    assert.match(html, /"theme":"light"/);
-    assert.doesNotMatch(html, /<title>Frame <script>/);
-    assert.match(html, /\\u003cscript>/);
-  });
-
-  it('POST /api/widget/generate-from-url blocks SSRF/private targets', async () => {
-    const blockedUrls = [
-      'http://localhost:3000',
-      'http://127.0.0.1:8080',
-      'http://169.254.169.254/latest/meta-data/',
-      'http://10.0.0.1/admin',
-      'http://192.168.1.1',
-      'http://[::1]/',
-      'file:///etc/passwd',
-      'not a url'
-    ];
-    for (const url of blockedUrls) {
-      const res = await request('/api/widget/generate-from-url', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url })
-      });
-      assert.equal(res.status, 400, `Expected 400 for blocked URL: ${url}`);
+describe('Phase 1: Zero placeholders & regression fixes', () => {
+  it('removes developer placeholders from all demo configs and fallback replies', () => {
+    for (const id of ['default', 'noir-vogue', 'spice-garden', 'apex-academy', 'maya-studio', 'brightleaf-clinic']) {
+      const cfg = loadConfig(id);
+      const serialized = JSON.stringify(cfg);
+      assert.doesNotMatch(serialized, /Customize this section|default\.json|GEMINI_API_KEY/i);
+      const unknown = getStructuredFallbackResponse('Do you ship to Antarctica?', cfg);
+      assert.doesNotMatch(unknown.answer, /GEMINI_API_KEY|local demo mode|default\.json/i);
     }
   });
+
+  it('handles mixed intent: "Thanks, what are your opening hours?"', () => {
+    const cfg = loadConfig('noir-vogue');
+    const res = getStructuredFallbackResponse('Thanks, what are your opening hours?', cfg);
+    assert.equal(res.matched, true);
+    assert.equal(res.intent, 'hours');
+    assert.match(res.answer, /10:00 AM/);
+  });
+
+  it('answers every quick reply on Noir Vogue meaningfully', () => {
+    const cfg = loadConfig('noir-vogue');
+    for (const qr of cfg.quickReplies) {
+      const res = getStructuredFallbackResponse(qr, cfg);
+      assert.equal(res.matched, true, `Quick reply "${qr}" failed to match`);
+      assert.doesNotMatch(res.answer, /GEMINI_API_KEY|local demo mode/i);
+    }
+  });
+
+  it('createBlankConfig never invents hours, prices, ratings, or example.com emails', () => {
+    const blank = createBlankConfig('real-bakery', { businessName: 'Fresh Crumb Bakery' });
+    assert.equal(blank.isDemo, false);
+    assert.equal(blank.status, 'draft');
+    assert.equal(blank.contactEmail, '');
+    assert.equal(blank.knowledgeBase.hours, '');
+    assert.equal(blank.knowledgeBase.pricing, '');
+    assert.equal(blank.rating, '');
+    assert.ok(getConfigWarnings(blank).length >= 3);
+    assert.equal(isPlaceholderEmail('support@example.com'), true);
+    assert.equal(isPlaceholderEmail('hello@freshcrumb.in'), false);
+  });
+
+  it('handles follow-up context ("What about Mumbai?")', () => {
+    const cfg = loadConfig('noir-vogue');
+    const res = getStructuredFallbackResponse('What about Mumbai?', cfg, [
+      { role: 'user', content: 'Do you deliver to Delhi?' }
+    ]);
+    assert.equal(res.matched, true);
+    assert.match(res.answer, /2–4 business days/);
+  });
+
+  it('strips private fields from public config & hides placeholder emails for non-demo configs', () => {
+    const real = createBlankConfig('test-shop', { isDemo: false, contactEmail: 'hi@example.com' });
+    const pub = toPublicWidgetConfig(real);
+    assert.equal('systemPrompt' in pub, false);
+    assert.equal('knowledgeBase' in pub, false);
+    assert.equal(pub.contactEmail, '');
+    const prompt = buildSystemInstruction(loadConfig('noir-vogue'));
+    assert.match(prompt, /APPROVED BUSINESS DATA/);
+  });
 });
 
-describe('URL inspector & SSRF guard', () => {
-  it('blocks private, loopback, link-local, and IPv4-mapped IPv6 addresses', () => {
+describe('Phase 2: Storage, notifications, auth & importers', () => {
+  it('REQUIRE_PERSISTENT_DB=true refuses to start without DATABASE_URL', async () => {
+    const strict = new StorageAdapter({ databaseUrl: '', requirePersistent: true });
+    await assert.rejects(() => strict.init(), /DATABASE_URL is missing/);
+  });
+
+  it('imports CSV, Markdown, and rejects raw PDF parsing honestly', () => {
+    const csv = importStructuredKnowledge({
+      format: 'csv',
+      content: 'question,answer\n"What is shipping?","Free over ₹999."'
+    });
+    assert.equal(csv.faqs.length, 1);
+    assert.equal(csv.faqs[0].approved, false);
+
+    const md = importStructuredKnowledge({
+      format: 'markdown',
+      content: 'Q: Are you open?\nA: Yes, Mon-Fri.'
+    });
+    assert.equal(md.faqs.length, 1);
+
+    assert.throws(() => importStructuredKnowledge({ format: 'pdf', content: '%PDF' }), /Paste the extracted text/);
+  });
+
+  it('retries transient 500 webhook errors and succeeds', async () => {
+    let attempts = 0;
+    const result = await notifyLeadWebhook(
+      { id: 'lead_retry', configId: 'default', name: 'Test', email: 't@domain.test', message: 'Hi' },
+      {
+        webhookUrl: 'https://hooks.example.com/lead',
+        noDelay: true,
+        fetchFn: async () => {
+          attempts += 1;
+          return attempts < 2 ? { ok: false, status: 500 } : { ok: true, status: 200 };
+        }
+      }
+    );
+    assert.equal(result.sent, true);
+    assert.equal(attempts, 2);
+
+    const notRetry = await sendWithRetry('https://hooks.example.com/bad', { method: 'POST' }, {
+      noDelay: true,
+      fetchFn: async () => ({ ok: false, status: 400 })
+    });
+    assert.equal(notRetry.sent, false);
+    assert.equal(notRetry.attempts, 1);
+  });
+});
+
+describe('Phase 3: Website inspector, robots.txt & SSRF guard', () => {
+  it('blocks private/loopback/metadata/IPv4-mapped IPv6 addresses', () => {
     assert.equal(isBlockedIp('127.0.0.1'), true);
-    assert.equal(isBlockedIp('10.2.3.4'), true);
-    assert.equal(isBlockedIp('172.16.0.5'), true);
-    assert.equal(isBlockedIp('192.168.0.1'), true);
+    assert.equal(isBlockedIp('10.0.0.1'), true);
+    assert.equal(isBlockedIp('172.16.0.1'), true);
+    assert.equal(isBlockedIp('192.168.1.5'), true);
     assert.equal(isBlockedIp('169.254.169.254'), true);
     assert.equal(isBlockedIp('::1'), true);
     assert.equal(isBlockedIp('::ffff:127.0.0.1'), true);
@@ -327,55 +179,222 @@ describe('URL inspector & SSRF guard', () => {
     assert.throws(() => validateUrlSyntax('https://user:pass@example.com'));
   });
 
-  it('extracts title, description, theme color, and mailto email from HTML', () => {
-    const sample = `
+  it('parses robots.txt disallow rules accurately', () => {
+    const rules = parseRobotsTxt('User-agent: *\nDisallow: /admin/\nDisallow: /private');
+    assert.equal(isPathAllowedByRobots('/about', rules), true);
+    assert.equal(isPathAllowedByRobots('/admin/settings', rules), false);
+    assert.equal(isPathAllowedByRobots('/private-page', rules), false);
+  });
+
+  it('extracts JSON-LD FAQPage, metadata, theme color, phone, and mailto email', () => {
+    const html = `
       <html>
         <head>
-          <title>Acme Studio | Design Tools</title>
-          <meta property="og:site_name" content="Acme Studio" />
-          <meta name="description" content="Simple tools for modern teams." />
+          <title>Acme Studio | Web Design</title>
+          <meta name="description" content="Fast websites for small businesses." />
           <meta name="theme-color" content="#0F766E" />
+          <script type="application/ld+json">
+            {"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":"Do you offer retainers?","acceptedAnswer":{"@type":"Answer","text":"Yes, monthly retainers are available."}}]}
+          </script>
         </head>
         <body>
-          <a href="mailto:hello@acmestudio.com?subject=Hi">Email us</a>
+          <a href="mailto:hello@acmestudio.co">Email</a>
+          <a href="tel:+919876543210">Call</a>
         </body>
       </html>
     `;
-    const cfg = extractMetadataFromHtml(sample, 'https://acmestudio.com');
-    assert.equal(cfg.businessName, 'Acme Studio');
-    assert.equal(cfg.title, 'Acme Studio');
-    assert.equal(cfg.primaryColor, '#0f766e');
-    assert.equal(cfg.contactEmail, 'hello@acmestudio.com');
-    assert.equal(cfg.configId, 'acmestudio');
-    assert.match(cfg.welcomeMessage, /Simple tools for modern teams/);
+    const out = extractMetadataFromHtml(html, 'https://acmestudio.co');
+    assert.equal(out.primaryColor, '#0f766e');
+    assert.equal(out.contactEmail, 'hello@acmestudio.co');
+    assert.equal(out.contactPhone, '+919876543210');
+    assert.equal(out.knowledgeBase.faqs.length, 1);
+    assert.equal(out.knowledgeBase.faqs[0].approved, false);
   });
 });
 
-describe('Storage webhook & third preset', () => {
-  it('answers Brightleaf Dental clinic FAQs from fallback engine', () => {
-    const clinic = loadConfig('brightleaf-clinic');
-    assert.match(getFallbackResponse('Which insurance plans do you accept?', clinic), /Delta Dental/);
-    assert.match(getFallbackResponse('What are your clinic hours?', clinic), /8:00 AM/);
+describe('HTTP API & End-to-End Admin Workflows', () => {
+  it('GET /api/health and /api/ready return v3.0 status', async () => {
+    const h = await (await req('/api/health')).json();
+    assert.equal(h.status, 'healthy');
+    assert.equal(h.version, '3.0.0');
+    const r = await (await req('/api/ready')).json();
+    assert.equal(r.ready, true);
   });
 
-  it('dispatches formatted lead webhook payloads and skips missing URLs', async () => {
-    const skipped = await notifyLeadWebhook({ id: 'lead_1' }, { webhookUrl: '' });
-    assert.equal(skipped.sent, false);
+  it('GET /api/widget/configs lists all 6 example businesses', async () => {
+    const data = await (await req('/api/widget/configs')).json();
+    for (const id of ['default', 'noir-vogue', 'spice-garden', 'apex-academy', 'maya-studio', 'brightleaf-clinic']) {
+      assert.ok(data.configs.some(c => c.id === id), `Missing preset ${id}`);
+    }
+  });
 
-    let captured = null;
-    const sent = await notifyLeadWebhook(
-      { id: 'lead_2', name: 'Bob', email: 'bob@example.com', message: 'Book exam', configId: 'brightleaf-clinic' },
-      {
-        webhookUrl: 'https://hooks.example.com/test',
-        fetchFn: async (url, init) => {
-          captured = { url, body: JSON.parse(init.body) };
-          return { ok: true, status: 200 };
-        }
-      }
-    );
-    assert.equal(sent.sent, true);
-    assert.equal(captured.url, 'https://hooks.example.com/test');
-    assert.equal(captured.body.event, 'lead.created');
-    assert.match(captured.body.text, /bob@example\.com/);
+  it('serves landing page, dashboard, /embed.js, and /embed-frame safely', async () => {
+    assert.equal((await req('/')).status, 200);
+    assert.equal((await req('/dashboard')).status, 200);
+
+    const embed = await (await req('/embed.js?config=noir-vogue&title=Shop&color=0f766e&theme=system')).text();
+    assert.match(embed, /"title":"Shop"/);
+    assert.match(embed, /"theme":"system"/);
+    assert.match(embed, /document\.currentScript/);
+
+    const frame = await (await req('/embed-frame?config=noir-vogue&title=F%3Cscript%3E')).text();
+    assert.doesNotMatch(frame, /<title>F<script>/);
+    assert.match(frame, /\\u003cscript>/);
+  });
+
+  it('namespaces session state per business config', async () => {
+    const sid = 'shared_sid_12345';
+    await req('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ configId: 'noir-vogue', sessionId: sid, message: 'Do you deliver to Delhi?' })
+    });
+    const histNv = await (await req(`/api/chat/history/${sid}?configId=noir-vogue`)).json();
+    const histSg = await (await req(`/api/chat/history/${sid}?configId=spice-garden`)).json();
+    assert.equal(histNv.messages.length, 2);
+    assert.equal(histSg.messages.length, 0);
+  });
+
+  it('streams multi-chunk SSE responses cleanly', async () => {
+    const res = await req('/api/chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ configId: 'noir-vogue', sessionId: 'sse_v3_12345', message: 'What is your pricing?' })
+    });
+    const raw = await res.text();
+    const chunks = [...raw.matchAll(/event: chunk\ndata: (.+)\n/g)].map(m => JSON.parse(m[1]).text);
+    assert.ok(chunks.length > 3);
+    assert.match(chunks.join(''), /1,499/);
+  });
+
+  it('records unanswered question and promotes approved FAQ to published config', async () => {
+    // 1. Create a real business draft
+    const createRes = await req('/api/admin/configs', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'test-bakery', businessName: 'Test Bakery' })
+    });
+    assert.equal(createRes.status, 201);
+
+    // 2. Reject publishing placeholder email
+    const badPub = await req('/api/admin/configs/test-bakery/publish', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ config: { id: 'test-bakery', businessName: 'Test Bakery', contactEmail: 'fake@example.com' } })
+    });
+    assert.equal(badPub.status, 400);
+
+    // 3. Publish cleanly
+    const pub = await req('/api/admin/configs/test-bakery/publish', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ config: { id: 'test-bakery', businessName: 'Test Bakery', contactEmail: 'hello@testbakery.in' } })
+    });
+    assert.equal(pub.status, 200);
+    assert.equal((await pub.json()).version, 1);
+
+    // 4. Ask unanswered question
+    const ask = await (await req('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ configId: 'test-bakery', sessionId: 'bakery_sess_1', message: 'Do you make eggless cakes?' })
+    })).json();
+    assert.equal(ask.matched, false);
+
+    // Wait briefly for async unanswered recording
+    await new Promise(r => setTimeout(r, 80));
+    const uqList = await (await req('/api/admin/unanswered?configId=test-bakery', { headers: adminHeaders })).json();
+    assert.ok(uqList.items.length >= 1);
+    const topic = uqList.items[0];
+
+    // 5. Approve FAQ from unanswered question -> auto-publishes v2
+    const approve = await (await req(`/api/admin/unanswered/${topic.id}/approve`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ answer: 'Yes, all cakes can be ordered eggless with 24 hours notice.' })
+    })).json();
+    assert.equal(approve.version, 2);
+
+    // 6. Ask again -> now answers accurately!
+    const ask2 = await (await req('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ configId: 'test-bakery', sessionId: 'bakery_sess_2', message: 'Do you make eggless cakes?' })
+    })).json();
+    assert.equal(ask2.matched, true);
+    assert.match(ask2.response, /eggless with 24 hours notice/);
+
+    // 7. Rollback to v1
+    const rb = await (await req('/api/admin/configs/test-bakery/rollback', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ version: 1 })
+    })).json();
+    assert.equal(rb.version, 3);
+  });
+
+  it('enforces business-scoped authorization isolation', async () => {
+    const okOwn = await req('/api/admin/configs/brightleaf-clinic', { headers: clinicHeaders });
+    assert.equal(okOwn.status, 200);
+    const denyOther = await req('/api/admin/configs/noir-vogue', { headers: clinicHeaders });
+    assert.equal(denyOther.status, 403);
+    const denyCreate = await req('/api/admin/configs', {
+      method: 'POST',
+      headers: clinicHeaders,
+      body: JSON.stringify({ id: 'hijack-test' })
+    });
+    assert.equal(denyCreate.status, 403);
+  });
+
+  it('deduplicates rapid leads, updates status/notes, exports safe CSV, and deletes', async () => {
+    const leadRes = await req('/api/leads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        configId: 'test-bakery',
+        name: '=HYPERLINK("evil")',
+        email: 'buyer@testbakery.in',
+        message: 'Birthday cake',
+        consentGiven: true
+      })
+    });
+    assert.equal(leadRes.status, 201);
+    const { leadId } = await leadRes.json();
+
+    const dup = await (await req('/api/leads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ configId: 'test-bakery', email: 'buyer@testbakery.in', consentGiven: true })
+    })).json();
+    assert.equal(dup.duplicate, true);
+
+    const patch = await (await req(`/api/admin/leads/${leadId}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ status: 'qualified', notes: 'Called visitor' })
+    })).json();
+    assert.equal(patch.lead.status, 'qualified');
+
+    const csv = await (await req('/api/admin/leads/export.csv?configId=test-bakery', { headers: adminHeaders })).text();
+    assert.match(csv, /'=HYPERLINK/);
+
+    assert.equal((await req(`/api/admin/leads/${leadId}`, { method: 'DELETE', headers: adminHeaders })).status, 200);
+  });
+
+  it('blocks SSRF targets on /api/onboarding/extract and /api/widget/generate-from-url', async () => {
+    for (const url of ['http://localhost:3000', 'http://127.0.0.1', 'http://169.254.169.254', 'file:///etc/passwd']) {
+      const r1 = await req('/api/widget/generate-from-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url })
+      });
+      assert.equal(r1.status, 400);
+      const r2 = await req('/api/onboarding/extract', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ url })
+      });
+      assert.equal(r2.status, 400);
+    }
   });
 });

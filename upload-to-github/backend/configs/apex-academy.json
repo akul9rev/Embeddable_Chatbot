@@ -1,0 +1,82 @@
+{
+  "id": "apex-academy",
+  "isDemo": true,
+  "status": "published",
+  "version": 1,
+  "title": "Apex Academy",
+  "subtitle": "Courses & admissions help",
+  "businessName": "Apex Academy",
+  "welcomeMessage": "Hi! Welcome to Apex Academy. Ask about cohorts, fees, certificates, or admissions.",
+  "placeholder": "Ask about courses or admissions...",
+  "position": "bottom-right",
+  "width": 380,
+  "height": 560,
+  "borderRadius": 18,
+  "primaryColor": "#1d4ed8",
+  "secondaryColor": "#2563eb",
+  "headerTextColor": "#ffffff",
+  "theme": "light",
+  "showTypingIndicator": true,
+  "showTimestamps": true,
+  "showSettingsButton": false,
+  "showLeadCapture": true,
+  "showFeedback": true,
+  "persistHistory": true,
+  "enableStreaming": true,
+  "maxMessages": 60,
+  "autoExpand": false,
+  "quickReplies": [
+    "Courses offered",
+    "Course fees",
+    "Admissions",
+    "Office hours"
+  ],
+  "contactEmail": "admissions@apexacademy.example",
+  "location": "Online live cohorts + Pune campus",
+  "systemPrompt": "You are the admissions assistant for Apex Academy, a practical technology and design institute. Be clear, encouraging, and strictly grounded in the approved course catalog and policies.",
+  "knowledgeBase": {
+    "description": "Apex Academy runs small-group, mentor-led programs in full-stack development, AI engineering, and product design.",
+    "services": [
+      "12-week Full-Stack Web Development cohort",
+      "10-week Applied AI & Python Engineering cohort",
+      "8-week UI/UX Product Design bootcamp",
+      "Weekly 1:1 mentor code and portfolio reviews"
+    ],
+    "products": [
+      { "name": "Full-Stack Web Cohort", "price": "₹24,000", "description": "12 weeks, live weekend classes, 3 capstone projects." },
+      { "name": "Applied AI Engineering", "price": "₹28,000", "description": "10 weeks covering Python, LLM APIs, evaluation, and deployment." },
+      { "name": "UI/UX Product Design", "price": "₹18,000", "description": "8 weeks covering Figma systems, UX research, and prototyping." }
+    ],
+    "pricing": "Tuition ranges from ₹18,000 to ₹28,000 depending on the program. Two-part installment plans are available.",
+    "currency": "INR",
+    "hours": "Monday–Saturday, 9:30 AM–6:30 PM IST. Closed Sunday.",
+    "timezone": "IST",
+    "location": "Live online across India, with an optional study campus in Baner, Pune.",
+    "bookingInfo": "Share your email and preferred course via the enquiry form to book a free syllabus & counselor call.",
+    "refundPolicy": "Students may withdraw within the first 7 days of cohort start for a full refund.",
+    "discountPolicy": "Merit scholarships of up to 15% are reviewed on application before each cohort begins.",
+    "faqs": [
+      {
+        "id": "aa_1",
+        "question": "Do I receive a certificate after completing the course?",
+        "answer": "Yes! Graduates who submit all capstone projects receive a verified Apex Academy completion certificate.",
+        "verified": true,
+        "approved": true
+      },
+      {
+        "id": "aa_2",
+        "question": "Are classes recorded if I miss a session?",
+        "answer": "Yes, every live session is recorded and available in your student portal within 2 hours.",
+        "verified": true,
+        "approved": true
+      },
+      {
+        "id": "aa_3",
+        "question": "How do admissions work?",
+        "answer": "Submit your enquiry with your chosen cohort, complete a short 10-minute readiness check, and our counselor will confirm your seat.",
+        "verified": true,
+        "approved": true
+      }
+    ]
+  }
+}

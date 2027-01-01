@@ -1,5 +1,8 @@
 {
   "id": "brightleaf-clinic",
+  "isDemo": true,
+  "status": "published",
+  "version": 1,
   "title": "Brightleaf Dental",
   "subtitle": "Appointments & patient help",
   "businessName": "Brightleaf Dental",

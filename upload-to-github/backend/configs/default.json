@@ -1,59 +1,79 @@
 {
   "id": "default",
-  "title": "Chat Assistant",
-  "subtitle": "Typically replies in seconds",
-  "businessName": "Your Company",
-  "welcomeMessage": "Hi there! How can I help you today?",
-  "placeholder": "Type your message...",
+  "isDemo": true,
+  "status": "published",
+  "version": 1,
+  "title": "CloudDesk",
+  "subtitle": "Product & setup help",
+  "businessName": "CloudDesk",
+  "welcomeMessage": "Hi! Welcome to CloudDesk. Ask about features, plans, onboarding, or talking with our team.",
+  "placeholder": "Ask about CloudDesk...",
   "position": "bottom-right",
   "width": 380,
   "height": 560,
-  "borderRadius": 16,
-  "primaryColor": "#6366f1",
-  "secondaryColor": "#8b5cf6",
-  "textColor": "#f1f5f9",
-  "backgroundColor": "#0f172a",
-  "surfaceColor": "#1e293b",
+  "borderRadius": 18,
+  "primaryColor": "#18181b",
+  "secondaryColor": "#3f3f46",
   "headerTextColor": "#ffffff",
-  "botBubbleColor": "#1e293b",
-  "inputBorderColor": "#334155",
-  "theme": "dark",
+  "theme": "light",
   "showTypingIndicator": true,
   "showTimestamps": true,
   "showSettingsButton": false,
   "showLeadCapture": true,
+  "showFeedback": true,
   "persistHistory": true,
   "enableStreaming": true,
   "maxMessages": 60,
   "autoExpand": false,
   "quickReplies": [
     "What do you offer?",
-    "Pricing & plans",
+    "Pricing",
+    "Book a demo",
     "Contact support"
   ],
-  "contactEmail": "support@example.com",
-  "systemPrompt": "You are a concise, helpful, and friendly AI website assistant. Answer visitor questions clearly using the provided company context. Format helpful lists or emphasis with clean Markdown. If you are unsure about a specific detail, say so honestly and offer the contact email or lead form.",
+  "contactEmail": "hello@clouddesk.example",
+  "bookingUrl": "",
+  "location": "Remote-first (Bengaluru & London)",
+  "systemPrompt": "You are the helpful, concise customer support assistant for CloudDesk, a simple SaaS helpdesk for small teams. Answer strictly from the approved business data. Never mention internal files or API keys.",
   "knowledgeBase": {
-    "description": "A customizable AI chat widget powered by Google Gemini that embeds into any website with a single script tag.",
+    "description": "CloudDesk helps small teams manage shared customer emails, live chat, and quick reply templates in one clean inbox.",
     "services": [
-      "One-script-tag website chat widget with Shadow DOM style isolation",
-      "Real-time streaming AI responses powered by Google Gemini",
-      "Customizable branding, light/dark themes, quick replies, and lead capture"
+      "Shared team inbox for support emails",
+      "Embeddable website chat widget with instant handoff",
+      "Saved replies, tags, and simple enquiry tracking"
     ],
-    "pricing": "Customize this section in backend/configs/default.json with your real pricing tiers.",
-    "hours": "24/7 AI support; human team responds Monday to Friday.",
+    "products": [
+      { "name": "Starter Plan", "price": "$19/month", "description": "Up to 3 team seats, shared inbox, and website widget." },
+      { "name": "Growth Plan", "price": "$49/month", "description": "Up to 10 seats, priority email support, and webhook integrations." }
+    ],
+    "pricing": "Starter is $19/month (3 seats) and Growth is $49/month (10 seats). Both include a 14-day free trial with no credit card required.",
+    "hours": "Monday–Friday, 9:00 AM–6:00 PM IST. Closed weekends.",
+    "timezone": "IST",
+    "location": "Remote-first team with hubs in Bengaluru and London.",
+    "returnPolicy": "Cancel anytime from your workspace settings before the next billing cycle.",
+    "refundPolicy": "Annual plans qualify for a full refund within 14 days of purchase.",
+    "bookingInfo": "Share your email via the enquiry form to schedule a 20-minute product walkthrough.",
     "faqs": [
       {
-        "question": "How do I embed this chatbot on my site?",
-        "answer": "Add one script tag pointing to /embed.js?config=default on your website, or configure window.EMBEDDABLE_CHATBOT_CONFIG directly."
+        "id": "cd_1",
+        "question": "How long does setup take?",
+        "answer": "Most teams connect their support email and paste the website widget in under 10 minutes.",
+        "verified": true,
+        "approved": true
       },
       {
-        "question": "Does it work without overwriting my site styles?",
-        "answer": "Yes! The widget renders inside a Shadow DOM so your website CSS and the chatbot CSS stay completely isolated."
+        "id": "cd_2",
+        "question": "Is there a free trial?",
+        "answer": "Yes! Both Starter and Growth include a 14-day free trial with no credit card required.",
+        "verified": true,
+        "approved": true
       },
       {
-        "question": "Can I customize colors, position, and prompts?",
-        "answer": "Yes. Configure colors, theme, position, welcome message, quick replies, and knowledge base via JSON config or window.EMBEDDABLE_CHATBOT_CONFIG."
+        "id": "cd_3",
+        "question": "Does the widget affect my website styles?",
+        "answer": "No — the widget runs inside an isolated Shadow DOM so your existing website CSS stays untouched.",
+        "verified": true,
+        "approved": true
       }
     ]
   }

@@ -1,11 +1,22 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { Pool } = require('pg');
-const { loadConfig, listConfigs, saveConfig: saveLocalConfig, sanitizeConfigId } = require('./config-store');
+const {
+  listConfigs,
+  loadConfig,
+  normalizeConfig,
+  sanitizeConfigId,
+  isValidConfigId
+} = require('./config-store');
+const { notifyLeadWebhook } = require('./notifications');
 
-const LEADS_FILE = path.join(__dirname, '..', 'data', 'leads.json');
+const DATA_DIR = path.join(__dirname, '..', 'data');
+const STORE_DIR = path.join(DATA_DIR, 'store');
+const LEGACY_LEADS_FILE = path.join(DATA_DIR, 'leads.json');
+const MIGRATION_FILE = path.join(__dirname, 'migrations', '001_init.sql');
 
 function shouldUseSsl(connectionString) {
   if (process.env.DATABASE_SSL === 'false') return false;
@@ -19,18 +30,67 @@ function shouldUseSsl(connectionString) {
   return { rejectUnauthorized: false };
 }
 
+function normalizeTopicKey(question) {
+  return String(question || '')
+    .toLowerCase()
+    .replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi, '[email]')
+    .replace(/\+?\d[\d\s-]{7,}\d/g, '[number]')
+    .replace(/[^a-z0-9\u0900-\u097f\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+}
+
+function redactPii(text) {
+  return String(text || '')
+    .replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi, '[redacted-email]')
+    .replace(/\+?\d[\d\s().-]{7,}\d/g, '[redacted-number]')
+    .trim()
+    .slice(0, 240);
+}
+
+function readJsonFile(filePath, fallback) {
+  if (!fs.existsSync(filePath)) return fallback;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonAtomic(filePath, data) {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
 class StorageAdapter {
-  constructor() {
-    const rawDbUrl = (process.env.DATABASE_URL || '').trim();
+  constructor(options = {}) {
+    const rawDbUrl = String(options.databaseUrl ?? process.env.DATABASE_URL ?? '').trim();
     this.databaseUrl = rawDbUrl && !rawDbUrl.includes('your_database_url') ? rawDbUrl : '';
+    this.requirePersistent = String(options.requirePersistent ?? process.env.REQUIRE_PERSISTENT_DB ?? '').toLowerCase() === 'true';
     this.pool = null;
     this.dbReady = false;
     this.initPromise = null;
     this.mode = this.databaseUrl ? 'postgres' : 'local-json';
+    this.dataDir = options.storeDir || STORE_DIR;
+  }
+
+  file(name) {
+    return path.join(this.dataDir, name);
   }
 
   async init() {
-    if (!this.databaseUrl) return;
+    if (!this.databaseUrl) {
+      if (this.requirePersistent) {
+        throw new Error('REQUIRE_PERSISTENT_DB=true is set, but DATABASE_URL is missing.');
+      }
+      return;
+    }
     if (this.dbReady) return;
     if (this.initPromise) return this.initPromise;
 
@@ -39,41 +99,26 @@ class StorageAdapter {
         this.pool = new Pool({
           connectionString: this.databaseUrl,
           ssl: shouldUseSsl(this.databaseUrl),
-          max: 5,
+          max: 8,
           idleTimeoutMillis: 30000,
-          connectionTimeoutMillis: 5000
+          connectionTimeoutMillis: 6000
         });
 
-        await this.pool.query(`
-          CREATE TABLE IF NOT EXISTS ec_leads (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            email TEXT NOT NULL,
-            message TEXT NOT NULL DEFAULT '',
-            config_id TEXT NOT NULL DEFAULT 'default',
-            session_id TEXT NOT NULL DEFAULT '',
-            page_url TEXT NOT NULL DEFAULT '',
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-          );
-        `);
-
-        await this.pool.query(`
-          CREATE TABLE IF NOT EXISTS ec_configs (
-            id TEXT PRIMARY KEY,
-            config_json JSONB NOT NULL,
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-          );
-        `);
+        const sql = fs.readFileSync(MIGRATION_FILE, 'utf8');
+        await this.pool.query(sql);
 
         this.dbReady = true;
         this.mode = 'postgres';
       } catch (error) {
-        console.error('PostgreSQL initialization failed; falling back to local JSON storage:', error.message);
         if (this.pool) {
           await this.pool.end().catch(() => {});
           this.pool = null;
         }
         this.dbReady = false;
+        if (this.requirePersistent) {
+          throw new Error(`Persistent PostgreSQL initialization failed: ${error.message}`);
+        }
+        console.error('PostgreSQL initialization failed; falling back to local JSON storage:', error.message);
         this.mode = 'local-json';
       } finally {
         this.initPromise = null;
@@ -81,6 +126,20 @@ class StorageAdapter {
     })();
 
     return this.initPromise;
+  }
+
+  async ensureReady() {
+    if (this.databaseUrl && !this.dbReady) {
+      await this.init();
+    }
+  }
+
+  async ping() {
+    if (this.dbReady && this.pool) {
+      await this.pool.query('SELECT 1');
+      return { ok: true, mode: 'postgres' };
+    }
+    return { ok: true, mode: 'local-json' };
   }
 
   async close() {
@@ -91,200 +150,911 @@ class StorageAdapter {
     }
   }
 
-  // ---------- Local JSON helpers ----------
+  // ---------- Local Store Helpers ----------
 
-  readLocalLeads() {
-    if (!fs.existsSync(LEADS_FILE)) return [];
-    try {
-      const parsed = JSON.parse(fs.readFileSync(LEADS_FILE, 'utf8'));
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
+  loadLocalConfigsMap() {
+    return readJsonFile(this.file('configs.json'), {});
   }
 
-  writeLocalLeads(leads) {
-    const dir = path.dirname(LEADS_FILE);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+  saveLocalConfigsMap(map) {
+    writeJsonAtomic(this.file('configs.json'), map);
+  }
+
+  loadLocalLeads() {
+    if (fs.existsSync(this.file('leads.json'))) {
+      const list = readJsonFile(this.file('leads.json'), []);
+      return Array.isArray(list) ? list : [];
     }
-    const tmpFile = `${LEADS_FILE}.${process.pid}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(leads, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmpFile, LEADS_FILE);
+    // Backwards compatibility with v2.x leads.json location
+    if (fs.existsSync(LEGACY_LEADS_FILE)) {
+      const list = readJsonFile(LEGACY_LEADS_FILE, []);
+      return Array.isArray(list) ? list : [];
+    }
+    return [];
+  }
+
+  saveLocalLeads(leads) {
+    writeJsonAtomic(this.file('leads.json'), leads);
+  }
+
+  // ---------- Configs & Versioning ----------
+
+  async listWidgetConfigs(options = {}) {
+    await this.ensureReady();
+    const map = new Map();
+
+    for (const seed of listConfigs()) {
+      map.set(seed.id, { ...seed, source: 'seed' });
+    }
+
+    if (this.dbReady && this.pool) {
+      const res = await this.pool.query(
+        'SELECT id, is_demo, draft_json, published_json, version, status, updated_at FROM ec_configs ORDER BY id ASC'
+      );
+      for (const row of res.rows) {
+        const data = row.published_json || row.draft_json || {};
+        map.set(row.id, {
+          id: row.id,
+          title: data.title || row.id,
+          businessName: data.businessName || data.title || row.id,
+          subtitle: data.subtitle || '',
+          category: data.category || 'Custom',
+          isDemo: Boolean(row.is_demo),
+          status: row.status,
+          version: row.version,
+          position: data.position || 'bottom-right',
+          theme: data.theme || 'light',
+          primaryColor: data.primaryColor || '#18181b',
+          secondaryColor: data.secondaryColor || '#3f3f46',
+          updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
+          source: 'postgres'
+        });
+      }
+    } else {
+      const localMap = this.loadLocalConfigsMap();
+      for (const [id, entry] of Object.entries(localMap)) {
+        const data = entry.published || entry.draft || entry;
+        map.set(id, {
+          id,
+          title: data.title || id,
+          businessName: data.businessName || data.title || id,
+          subtitle: data.subtitle || '',
+          category: data.category || 'Custom',
+          isDemo: Boolean(data.isDemo),
+          status: entry.published ? 'published' : 'draft',
+          version: entry.version || data.version || 1,
+          position: data.position || 'bottom-right',
+          theme: data.theme || 'light',
+          primaryColor: data.primaryColor || '#18181b',
+          secondaryColor: data.secondaryColor || '#3f3f46',
+          updatedAt: entry.updatedAt || data.updatedAt,
+          source: 'local-json'
+        });
+      }
+    }
+
+    let list = [...map.values()];
+    if (options.publishedOnly) {
+      list = list.filter(c => c.status === 'published');
+    }
+    if (Array.isArray(options.allowedConfigIds)) {
+      const allowed = new Set(options.allowedConfigIds);
+      list = list.filter(c => allowed.has(c.id));
+    }
+    return list;
+  }
+
+  async getWidgetConfig(rawId = 'default', options = {}) {
+    await this.ensureReady();
+    const id = sanitizeConfigId(rawId);
+    const wantDraft = Boolean(options.includeDraft);
+
+    if (this.dbReady && this.pool) {
+      const res = await this.pool.query(
+        'SELECT draft_json, published_json, version, status, is_demo FROM ec_configs WHERE id = $1',
+        [id]
+      );
+      if (res.rows.length > 0) {
+        const row = res.rows[0];
+        const chosen = wantDraft ? (row.draft_json || row.published_json) : (row.published_json || row.draft_json);
+        if (chosen) {
+          return normalizeConfig(
+            { ...chosen, id, version: row.version, status: row.status, isDemo: row.is_demo },
+            id
+          );
+        }
+      }
+    } else {
+      const localMap = this.loadLocalConfigsMap();
+      const entry = localMap[id];
+      if (entry) {
+        const chosen = wantDraft ? (entry.draft || entry.published) : (entry.published || entry.draft);
+        if (chosen) {
+          return normalizeConfig(
+            {
+              ...chosen,
+              id,
+              version: entry.version || chosen.version || 1,
+              status: wantDraft && entry.draft ? 'draft' : (entry.published ? 'published' : 'draft')
+            },
+            id
+          );
+        }
+      }
+    }
+
+    return loadConfig(id);
+  }
+
+  async getConfigRecord(rawId) {
+    await this.ensureReady();
+    const id = sanitizeConfigId(rawId);
+
+    if (this.dbReady && this.pool) {
+      const res = await this.pool.query(
+        'SELECT id, is_demo, draft_json, published_json, version, status, updated_at, published_at FROM ec_configs WHERE id = $1',
+        [id]
+      );
+      const versionsRes = await this.pool.query(
+        'SELECT version, note, published_at FROM ec_config_versions WHERE config_id = $1 ORDER BY version DESC LIMIT 20',
+        [id]
+      );
+      if (res.rows.length > 0) {
+        const row = res.rows[0];
+        return {
+          id: row.id,
+          isDemo: row.is_demo,
+          version: row.version,
+          status: row.status,
+          draft: row.draft_json ? normalizeConfig(row.draft_json, id) : null,
+          published: row.published_json ? normalizeConfig(row.published_json, id) : null,
+          versions: versionsRes.rows.map(v => ({
+            version: v.version,
+            note: v.note,
+            publishedAt: v.published_at instanceof Date ? v.published_at.toISOString() : v.published_at
+          }))
+        };
+      }
+    } else {
+      const localMap = this.loadLocalConfigsMap();
+      if (localMap[id]) {
+        const entry = localMap[id];
+        return {
+          id,
+          isDemo: Boolean((entry.draft || entry.published)?.isDemo),
+          version: entry.version || 1,
+          status: entry.published ? 'published' : 'draft',
+          draft: entry.draft ? normalizeConfig(entry.draft, id) : null,
+          published: entry.published ? normalizeConfig(entry.published, id) : null,
+          versions: Array.isArray(entry.versions)
+            ? entry.versions.map(v => ({ version: v.version, note: v.note || '', publishedAt: v.publishedAt })).reverse()
+            : []
+        };
+      }
+    }
+
+    const seed = loadConfig(id);
+    if (seed.id !== id && id !== 'default') return null;
+    return {
+      id: seed.id,
+      isDemo: seed.isDemo,
+      version: seed.version || 1,
+      status: seed.status || 'published',
+      draft: seed,
+      published: seed,
+      versions: [{ version: seed.version || 1, note: 'Initial preset', publishedAt: seed.updatedAt }]
+    };
+  }
+
+  async saveDraftConfig(rawId, configData) {
+    if (!isValidConfigId(rawId)) {
+      throw new Error('Invalid config ID. Use lowercase letters, numbers, hyphens, or underscores.');
+    }
+    await this.ensureReady();
+    const id = sanitizeConfigId(rawId);
+    const clean = normalizeConfig({ ...configData, id, status: 'draft', updatedAt: new Date().toISOString() }, id);
+
+    if (this.dbReady && this.pool) {
+      const res = await this.pool.query(
+        `INSERT INTO ec_configs (id, is_demo, draft_json, status, version, updated_at)
+         VALUES ($1, $2, $3::jsonb, 'draft', $4, NOW())
+         ON CONFLICT (id) DO UPDATE SET
+           draft_json = EXCLUDED.draft_json,
+           is_demo = EXCLUDED.is_demo,
+           updated_at = NOW()
+         RETURNING version, status`,
+        [id, clean.isDemo, JSON.stringify(clean), clean.version || 1]
+      );
+      return { ...clean, version: res.rows[0].version, status: res.rows[0].status };
+    }
+
+    const map = this.loadLocalConfigsMap();
+    const existing = map[id] || { version: 1, versions: [], published: null };
+    map[id] = {
+      ...existing,
+      draft: clean,
+      updatedAt: clean.updatedAt
+    };
+    this.saveLocalConfigsMap(map);
+    return { ...clean, version: existing.version || 1 };
+  }
+
+  async publishWidgetConfig(rawId, configData = null, note = '') {
+    if (!isValidConfigId(rawId)) {
+      throw new Error('Invalid config ID.');
+    }
+    await this.ensureReady();
+    const id = sanitizeConfigId(rawId);
+    const nowIso = new Date().toISOString();
+
+    if (this.dbReady && this.pool) {
+      const client = await this.pool.connect();
+      try {
+        await client.query('BEGIN');
+        const cur = await client.query('SELECT draft_json, published_json, version FROM ec_configs WHERE id = $1 FOR UPDATE', [id]);
+        const base = configData || cur.rows[0]?.draft_json || cur.rows[0]?.published_json || loadConfig(id);
+        const nextVersion = cur.rows.length > 0 && cur.rows[0].published_json ? Number(cur.rows[0].version) + 1 : 1;
+        const published = normalizeConfig({ ...base, id, version: nextVersion, status: 'published', updatedAt: nowIso }, id);
+
+        await client.query(
+          `INSERT INTO ec_configs (id, is_demo, draft_json, published_json, version, status, updated_at, published_at)
+           VALUES ($1, $2, $3::jsonb, $3::jsonb, $4, 'published', NOW(), NOW())
+           ON CONFLICT (id) DO UPDATE SET
+             is_demo = EXCLUDED.is_demo,
+             draft_json = EXCLUDED.draft_json,
+             published_json = EXCLUDED.published_json,
+             version = EXCLUDED.version,
+             status = 'published',
+             updated_at = NOW(),
+             published_at = NOW()`,
+          [id, published.isDemo, JSON.stringify(published), nextVersion]
+        );
+        await client.query(
+          `INSERT INTO ec_config_versions (config_id, version, config_json, note, published_at)
+           VALUES ($1, $2, $3::jsonb, $4, NOW())`,
+          [id, nextVersion, JSON.stringify(published), String(note || '').slice(0, 200)]
+        );
+        await client.query('COMMIT');
+        return published;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    const map = this.loadLocalConfigsMap();
+    const existing = map[id] || { version: 0, versions: [] };
+    const base = configData || existing.draft || existing.published || loadConfig(id);
+    const nextVersion = (existing.published ? Number(existing.version || 1) + 1 : 1);
+    const published = normalizeConfig({ ...base, id, version: nextVersion, status: 'published', updatedAt: nowIso }, id);
+    const versions = Array.isArray(existing.versions) ? [...existing.versions] : [];
+    versions.push({ version: nextVersion, note: String(note || '').slice(0, 200), publishedAt: nowIso, config: published });
+
+    map[id] = {
+      draft: published,
+      published,
+      version: nextVersion,
+      updatedAt: nowIso,
+      publishedAt: nowIso,
+      versions: versions.slice(-20)
+    };
+    this.saveLocalConfigsMap(map);
+    return published;
+  }
+
+  async rollbackWidgetConfig(rawId, targetVersion) {
+    await this.ensureReady();
+    const id = sanitizeConfigId(rawId);
+    const versionNum = Number(targetVersion);
+    if (!Number.isInteger(versionNum) || versionNum < 1) {
+      throw new Error('Invalid target version.');
+    }
+
+    if (this.dbReady && this.pool) {
+      const res = await this.pool.query(
+        'SELECT config_json FROM ec_config_versions WHERE config_id = $1 AND version = $2',
+        [id, versionNum]
+      );
+      if (!res.rows.length) {
+        throw new Error(`Version ${versionNum} not found.`);
+      }
+      return this.publishWidgetConfig(id, res.rows[0].config_json, `Rollback to v${versionNum}`);
+    }
+
+    const map = this.loadLocalConfigsMap();
+    const entry = map[id];
+    const match = entry?.versions?.find(v => Number(v.version) === versionNum);
+    if (!match || !match.config) {
+      throw new Error(`Version ${versionNum} not found.`);
+    }
+    return this.publishWidgetConfig(id, match.config, `Rollback to v${versionNum}`);
+  }
+
+  async saveWidgetConfig(rawId, configData) {
+    // Backwards-compatible helper used by PUT /api/widget/config/:id
+    return this.publishWidgetConfig(rawId, configData, 'Updated via API');
+  }
+
+  async deleteWidgetConfig(rawId) {
+    await this.ensureReady();
+    const id = sanitizeConfigId(rawId);
+    if (this.dbReady && this.pool) {
+      const res = await this.pool.query('DELETE FROM ec_configs WHERE id = $1', [id]);
+      return res.rowCount > 0;
+    }
+    const map = this.loadLocalConfigsMap();
+    if (!map[id]) return false;
+    delete map[id];
+    this.saveLocalConfigsMap(map);
+    return true;
   }
 
   // ---------- Leads ----------
 
-  async saveLead(lead) {
-    if (this.databaseUrl && !this.dbReady) {
-      await this.init();
+  async findDuplicateLead(configId, email, windowMs = 10 * 60 * 1000) {
+    await this.ensureReady();
+    const cutoffIso = new Date(Date.now() - windowMs).toISOString();
+    const normEmail = String(email || '').trim().toLowerCase();
+
+    if (this.dbReady && this.pool) {
+      const res = await this.pool.query(
+        `SELECT id, created_at FROM ec_leads
+         WHERE config_id = $1 AND LOWER(email) = $2 AND created_at >= $3::timestamptz
+         ORDER BY created_at DESC LIMIT 1`,
+        [configId, normEmail, cutoffIso]
+      );
+      return res.rows[0] || null;
     }
+
+    const leads = this.loadLocalLeads();
+    return (
+      leads.find(
+        l =>
+          l.configId === configId &&
+          String(l.email || '').toLowerCase() === normEmail &&
+          l.createdAt >= cutoffIso
+      ) || null
+    );
+  }
+
+  async saveLead(lead) {
+    await this.ensureReady();
+    const record = {
+      id: lead.id || 'lead_' + crypto.randomBytes(8).toString('hex'),
+      configId: sanitizeConfigId(lead.configId || 'default'),
+      name: String(lead.name || 'Website Visitor').slice(0, 120),
+      email: String(lead.email || '').trim().slice(0, 200),
+      phone: String(lead.phone || '').trim().slice(0, 40),
+      message: String(lead.message || '').trim().slice(0, 2000),
+      preferredContact: String(lead.preferredContact || '').trim().slice(0, 40),
+      status: ['new', 'contacted', 'qualified', 'resolved', 'closed'].includes(lead.status) ? lead.status : 'new',
+      notes: String(lead.notes || '').slice(0, 2000),
+      sessionId: String(lead.sessionId || '').slice(0, 128),
+      pageUrl: String(lead.pageUrl || '').slice(0, 300),
+      consentGiven: lead.consentGiven !== false,
+      notificationStatus: lead.notificationStatus || 'pending',
+      createdAt: lead.createdAt || new Date().toISOString(),
+      updatedAt: lead.updatedAt || new Date().toISOString()
+    };
 
     if (this.dbReady && this.pool) {
       await this.pool.query(
-        `INSERT INTO ec_leads (id, name, email, message, config_id, session_id, page_url, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        `INSERT INTO ec_leads (id, config_id, name, email, phone, message, preferred_contact, status, notes, session_id, page_url, consent_given, notification_status, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
         [
-          lead.id,
-          lead.name,
-          lead.email,
-          lead.message || '',
-          lead.configId || 'default',
-          lead.sessionId || '',
-          lead.pageUrl || '',
-          lead.createdAt
+          record.id, record.configId, record.name, record.email, record.phone,
+          record.message, record.preferredContact, record.status, record.notes,
+          record.sessionId, record.pageUrl, record.consentGiven, record.notificationStatus,
+          record.createdAt, record.updatedAt
         ]
       );
-      return lead;
+      return record;
     }
 
-    const leads = this.readLocalLeads();
-    leads.push(lead);
-    this.writeLocalLeads(leads);
-    return lead;
+    const leads = this.loadLocalLeads();
+    leads.push(record);
+    this.saveLocalLeads(leads);
+    return record;
   }
 
-  async listLeads() {
-    if (this.databaseUrl && !this.dbReady) {
-      await this.init();
-    }
+  async updateLead(leadId, patch = {}) {
+    await this.ensureReady();
+    const id = String(leadId || '').trim();
+    const allowedStatuses = ['new', 'contacted', 'qualified', 'resolved', 'closed'];
+    const nextStatus = patch.status && allowedStatuses.includes(patch.status) ? patch.status : null;
+    const nextNotes = typeof patch.notes === 'string' ? patch.notes.slice(0, 2000) : null;
+    const nextNotif = typeof patch.notificationStatus === 'string' ? patch.notificationStatus.slice(0, 40) : null;
 
     if (this.dbReady && this.pool) {
-      const result = await this.pool.query(
-        `SELECT id, name, email, message, config_id AS "configId", session_id AS "sessionId",
-                page_url AS "pageUrl", created_at AS "createdAt"
-         FROM ec_leads
-         ORDER BY created_at DESC
-         LIMIT 500`
+      const sets = ['updated_at = NOW()'];
+      const params = [id];
+      if (nextStatus) {
+        params.push(nextStatus);
+        sets.push(`status = $${params.length}`);
+      }
+      if (nextNotes !== null) {
+        params.push(nextNotes);
+        sets.push(`notes = $${params.length}`);
+      }
+      if (nextNotif !== null) {
+        params.push(nextNotif);
+        sets.push(`notification_status = $${params.length}`);
+      }
+      const res = await this.pool.query(
+        `UPDATE ec_leads SET ${sets.join(', ')} WHERE id = $1
+         RETURNING id, config_id AS "configId", name, email, phone, message, preferred_contact AS "preferredContact",
+                   status, notes, session_id AS "sessionId", page_url AS "pageUrl",
+                   consent_given AS "consentGiven", notification_status AS "notificationStatus",
+                   created_at AS "createdAt", updated_at AS "updatedAt"`,
+        params
       );
-      return result.rows.map(row => ({
+      return res.rows[0] || null;
+    }
+
+    const leads = this.loadLocalLeads();
+    const idx = leads.findIndex(l => l.id === id);
+    if (idx === -1) return null;
+    const cur = leads[idx];
+    const updated = {
+      ...cur,
+      ...(nextStatus ? { status: nextStatus } : {}),
+      ...(nextNotes !== null ? { notes: nextNotes } : {}),
+      ...(nextNotif !== null ? { notificationStatus: nextNotif } : {}),
+      updatedAt: new Date().toISOString()
+    };
+    leads[idx] = updated;
+    this.saveLocalLeads(leads);
+    return updated;
+  }
+
+  async listLeads(filters = {}) {
+    await this.ensureReady();
+    if (this.dbReady && this.pool) {
+      const where = [];
+      const params = [];
+      if (filters.configId) {
+        params.push(sanitizeConfigId(filters.configId));
+        where.push(`config_id = $${params.length}`);
+      }
+      if (Array.isArray(filters.allowedConfigIds)) {
+        params.push(filters.allowedConfigIds);
+        where.push(`config_id = ANY($${params.length})`);
+      }
+      if (filters.status) {
+        params.push(String(filters.status));
+        where.push(`status = $${params.length}`);
+      }
+      const sql = `
+        SELECT id, config_id AS "configId", name, email, phone, message, preferred_contact AS "preferredContact",
+               status, notes, session_id AS "sessionId", page_url AS "pageUrl",
+               consent_given AS "consentGiven", notification_status AS "notificationStatus",
+               created_at AS "createdAt", updated_at AS "updatedAt"
+        FROM ec_leads
+        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+        ORDER BY created_at DESC
+        LIMIT 500
+      `;
+      const res = await this.pool.query(sql, params);
+      return res.rows.map(row => ({
         ...row,
-        createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt
+        createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt,
+        updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : row.updatedAt
       }));
     }
 
-    return this.readLocalLeads();
+    let leads = this.loadLocalLeads();
+    if (filters.configId) {
+      const cid = sanitizeConfigId(filters.configId);
+      leads = leads.filter(l => l.configId === cid);
+    }
+    if (Array.isArray(filters.allowedConfigIds)) {
+      const allowed = new Set(filters.allowedConfigIds);
+      leads = leads.filter(l => allowed.has(l.configId));
+    }
+    if (filters.status) {
+      leads = leads.filter(l => l.status === filters.status);
+    }
+    if (filters.q) {
+      const q = String(filters.q).toLowerCase();
+      leads = leads.filter(l =>
+        `${l.name} ${l.email} ${l.message} ${l.notes}`.toLowerCase().includes(q)
+      );
+    }
+    return leads.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
   }
 
-  async deleteLead(leadId) {
+  async deleteLead(leadId, allowedConfigIds = null) {
+    await this.ensureReady();
     const id = String(leadId || '').trim();
     if (!id) return false;
 
-    if (this.databaseUrl && !this.dbReady) {
-      await this.init();
-    }
-
     if (this.dbReady && this.pool) {
-      const result = await this.pool.query('DELETE FROM ec_leads WHERE id = $1', [id]);
-      return result.rowCount > 0;
+      if (Array.isArray(allowedConfigIds)) {
+        const res = await this.pool.query('DELETE FROM ec_leads WHERE id = $1 AND config_id = ANY($2)', [id, allowedConfigIds]);
+        return res.rowCount > 0;
+      }
+      const res = await this.pool.query('DELETE FROM ec_leads WHERE id = $1', [id]);
+      return res.rowCount > 0;
     }
 
-    const leads = this.readLocalLeads();
-    const next = leads.filter(l => l.id !== id);
+    const leads = this.loadLocalLeads();
+    const allowedSet = Array.isArray(allowedConfigIds) ? new Set(allowedConfigIds) : null;
+    const next = leads.filter(l => !(l.id === id && (!allowedSet || allowedSet.has(l.configId))));
     if (next.length === leads.length) return false;
-    this.writeLocalLeads(next);
+    this.saveLocalLeads(next);
     return true;
   }
 
-  // ---------- Configs ----------
+  // ---------- Conversations (optional audit/owner view) ----------
 
-  async listWidgetConfigs() {
-    const fileConfigs = listConfigs();
-    if (this.databaseUrl && !this.dbReady) {
-      await this.init();
-    }
-    if (!this.dbReady || !this.pool) {
-      return fileConfigs;
+  async saveConversation(session) {
+    await this.ensureReady();
+    const record = {
+      sessionId: session.id,
+      configId: session.configId || 'default',
+      messages: (session.messages || []).slice(-60),
+      resolved: Boolean(session.resolved),
+      messageCount: (session.messages || []).length,
+      createdAt: session.createdAt || new Date().toISOString(),
+      updatedAt: session.lastActivity || new Date().toISOString()
+    };
+
+    if (this.dbReady && this.pool) {
+      await this.pool.query(
+        `INSERT INTO ec_conversations (session_id, config_id, messages_json, resolved, message_count, created_at, updated_at)
+         VALUES ($1,$2,$3::jsonb,$4,$5,$6,$7)
+         ON CONFLICT (session_id) DO UPDATE SET
+           messages_json = EXCLUDED.messages_json,
+           message_count = EXCLUDED.message_count,
+           updated_at = NOW()`,
+        [record.sessionId, record.configId, JSON.stringify(record.messages), record.resolved, record.messageCount, record.createdAt, record.updatedAt]
+      );
+      return record;
     }
 
-    const map = new Map(fileConfigs.map(c => [c.id, c]));
-    const result = await this.pool.query('SELECT id, config_json FROM ec_configs ORDER BY id ASC');
-    for (const row of result.rows) {
-      const data = row.config_json || {};
-      map.set(row.id, {
-        id: data.id || row.id,
-        title: data.title || row.id,
-        businessName: data.businessName || data.title || row.id,
-        position: data.position || 'bottom-right',
-        primaryColor: data.primaryColor || '#18181b',
-        secondaryColor: data.secondaryColor || '#3f3f46'
-      });
-    }
-    return [...map.values()];
+    const list = readJsonFile(this.file('conversations.json'), []);
+    const idx = list.findIndex(c => c.sessionId === record.sessionId);
+    if (idx === -1) list.push(record);
+    else list[idx] = { ...list[idx], ...record, resolved: list[idx].resolved };
+    writeJsonAtomic(this.file('conversations.json'), list.slice(-500));
+    return record;
   }
 
-  async getWidgetConfig(rawId = 'default') {
-    const id = sanitizeConfigId(rawId);
-    if (this.databaseUrl && !this.dbReady) {
-      await this.init();
-    }
+  async listConversations(filters = {}) {
+    await this.ensureReady();
+    let list;
     if (this.dbReady && this.pool) {
-      const result = await this.pool.query('SELECT config_json FROM ec_configs WHERE id = $1', [id]);
-      if (result.rows.length > 0 && result.rows[0].config_json) {
-        return { ...result.rows[0].config_json, id };
+      const where = [];
+      const params = [];
+      if (filters.configId) {
+        params.push(sanitizeConfigId(filters.configId));
+        where.push(`config_id = $${params.length}`);
+      }
+      if (Array.isArray(filters.allowedConfigIds)) {
+        params.push(filters.allowedConfigIds);
+        where.push(`config_id = ANY($${params.length})`);
+      }
+      const res = await this.pool.query(
+        `SELECT session_id AS "sessionId", config_id AS "configId", messages_json AS messages,
+                resolved, message_count AS "messageCount", created_at AS "createdAt", updated_at AS "updatedAt"
+         FROM ec_conversations
+         ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+         ORDER BY updated_at DESC LIMIT 200`,
+        params
+      );
+      list = res.rows;
+    } else {
+      list = readJsonFile(this.file('conversations.json'), []);
+      if (filters.configId) {
+        const cid = sanitizeConfigId(filters.configId);
+        list = list.filter(c => c.configId === cid);
+      }
+      if (Array.isArray(filters.allowedConfigIds)) {
+        const allowed = new Set(filters.allowedConfigIds);
+        list = list.filter(c => allowed.has(c.configId));
       }
     }
-    return loadConfig(id);
-  }
 
-  async saveWidgetConfig(rawId, configData) {
-    const id = sanitizeConfigId(rawId);
-    if (this.databaseUrl && !this.dbReady) {
-      await this.init();
-    }
-    if (this.dbReady && this.pool) {
-      const clean = { ...configData, id };
-      await this.pool.query(
-        `INSERT INTO ec_configs (id, config_json, updated_at)
-         VALUES ($1, $2::jsonb, NOW())
-         ON CONFLICT (id) DO UPDATE SET config_json = EXCLUDED.config_json, updated_at = NOW()`,
-        [id, JSON.stringify(clean)]
+    if (filters.q) {
+      const q = String(filters.q).toLowerCase();
+      list = list.filter(c =>
+        JSON.stringify(c.messages || []).toLowerCase().includes(q)
       );
-      return clean;
     }
-    return saveLocalConfig(rawId, configData);
-  }
-}
-
-async function notifyLeadWebhook(lead, options = {}) {
-  const webhookUrl = String(options.webhookUrl || process.env.LEAD_WEBHOOK_URL || '').trim();
-  if (!webhookUrl) return { sent: false, reason: 'not_configured' };
-
-  let parsed;
-  try {
-    parsed = new URL(webhookUrl);
-  } catch {
-    return { sent: false, reason: 'invalid_url' };
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    return { sent: false, reason: 'unsupported_protocol' };
+    return list.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
   }
 
-  const fetchFn = options.fetchFn || global.fetch;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
-  try {
-    const res = await fetchFn(parsed.toString(), {
-      method: 'POST',
-      signal: controller.signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        event: 'lead.created',
-        text: `New chatbot lead (${lead.configId}): ${lead.name} <${lead.email}>${lead.message ? ` — ${lead.message}` : ''}`,
-        lead
-      })
-    });
-    return { sent: res.ok, status: res.status };
-  } catch (error) {
-    console.error('Lead webhook delivery failed:', error.message);
-    return { sent: false, reason: 'network_error' };
-  } finally {
-    clearTimeout(timer);
+  async setConversationResolved(sessionId, resolved) {
+    await this.ensureReady();
+    if (this.dbReady && this.pool) {
+      const res = await this.pool.query(
+        'UPDATE ec_conversations SET resolved = $2, updated_at = NOW() WHERE session_id = $1 RETURNING session_id AS "sessionId", resolved',
+        [sessionId, Boolean(resolved)]
+      );
+      return res.rows[0] || null;
+    }
+    const list = readJsonFile(this.file('conversations.json'), []);
+    const item = list.find(c => c.sessionId === sessionId);
+    if (!item) return null;
+    item.resolved = Boolean(resolved);
+    item.updatedAt = new Date().toISOString();
+    writeJsonAtomic(this.file('conversations.json'), list);
+    return { sessionId: item.sessionId, resolved: item.resolved };
+  }
+
+  async deleteConversation(sessionId) {
+    await this.ensureReady();
+    if (this.dbReady && this.pool) {
+      const res = await this.pool.query('DELETE FROM ec_conversations WHERE session_id = $1', [sessionId]);
+      return res.rowCount > 0;
+    }
+    const list = readJsonFile(this.file('conversations.json'), []);
+    const next = list.filter(c => c.sessionId !== sessionId);
+    if (next.length === list.length) return false;
+    writeJsonAtomic(this.file('conversations.json'), next);
+    return true;
+  }
+
+  // ---------- Unanswered Questions Improvement System ----------
+
+  async recordUnanswered(configId, rawQuestion) {
+    await this.ensureReady();
+    const cid = sanitizeConfigId(configId);
+    const cleanedSample = redactPii(rawQuestion);
+    const topicKey = normalizeTopicKey(rawQuestion);
+    if (!topicKey || topicKey.length < 3) return null;
+
+    if (this.dbReady && this.pool) {
+      const id = 'uq_' + crypto.randomBytes(6).toString('hex');
+      const res = await this.pool.query(
+        `INSERT INTO ec_unanswered (id, config_id, topic_key, sample_question, count, status, first_seen_at, last_seen_at)
+         VALUES ($1, $2, $3, $4, 1, 'open', NOW(), NOW())
+         ON CONFLICT (config_id, topic_key) DO UPDATE SET
+           count = ec_unanswered.count + 1,
+           last_seen_at = NOW(),
+           status = 'open'
+         RETURNING id, config_id AS "configId", topic_key AS "topicKey", sample_question AS "sampleQuestion", count, status, last_seen_at AS "lastSeenAt"`,
+        [id, cid, topicKey, cleanedSample]
+      );
+      return res.rows[0];
+    }
+
+    const list = readJsonFile(this.file('unanswered.json'), []);
+    const nowIso = new Date().toISOString();
+    let item = list.find(u => u.configId === cid && u.topicKey === topicKey);
+    if (item) {
+      item.count += 1;
+      item.lastSeenAt = nowIso;
+      item.status = 'open';
+    } else {
+      item = {
+        id: 'uq_' + crypto.randomBytes(6).toString('hex'),
+        configId: cid,
+        topicKey,
+        sampleQuestion: cleanedSample,
+        count: 1,
+        status: 'open',
+        firstSeenAt: nowIso,
+        lastSeenAt: nowIso
+      };
+      list.push(item);
+    }
+    writeJsonAtomic(this.file('unanswered.json'), list);
+    return item;
+  }
+
+  async listUnanswered(filters = {}) {
+    await this.ensureReady();
+    let list;
+    if (this.dbReady && this.pool) {
+      const where = [];
+      const params = [];
+      if (filters.configId) {
+        params.push(sanitizeConfigId(filters.configId));
+        where.push(`config_id = $${params.length}`);
+      }
+      if (Array.isArray(filters.allowedConfigIds)) {
+        params.push(filters.allowedConfigIds);
+        where.push(`config_id = ANY($${params.length})`);
+      }
+      if (filters.status) {
+        params.push(filters.status);
+        where.push(`status = $${params.length}`);
+      }
+      const res = await this.pool.query(
+        `SELECT id, config_id AS "configId", topic_key AS "topicKey", sample_question AS "sampleQuestion",
+                count, status, first_seen_at AS "firstSeenAt", last_seen_at AS "lastSeenAt"
+         FROM ec_unanswered
+         ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+         ORDER BY count DESC, last_seen_at DESC LIMIT 200`,
+        params
+      );
+      list = res.rows;
+    } else {
+      list = readJsonFile(this.file('unanswered.json'), []);
+      if (filters.configId) {
+        const cid = sanitizeConfigId(filters.configId);
+        list = list.filter(u => u.configId === cid);
+      }
+      if (Array.isArray(filters.allowedConfigIds)) {
+        const allowed = new Set(filters.allowedConfigIds);
+        list = list.filter(u => allowed.has(u.configId));
+      }
+      if (filters.status) {
+        list = list.filter(u => u.status === filters.status);
+      }
+    }
+    return list.sort((a, b) => (b.count - a.count) || String(b.lastSeenAt).localeCompare(String(a.lastSeenAt)));
+  }
+
+  async getUnansweredById(id) {
+    const all = await this.listUnanswered();
+    return all.find(u => u.id === id) || null;
+  }
+
+  async markUnansweredStatus(id, status) {
+    await this.ensureReady();
+    if (!['open', 'answered', 'dismissed'].includes(status)) return false;
+    if (this.dbReady && this.pool) {
+      const res = await this.pool.query('UPDATE ec_unanswered SET status = $2 WHERE id = $1', [id, status]);
+      return res.rowCount > 0;
+    }
+    const list = readJsonFile(this.file('unanswered.json'), []);
+    const item = list.find(u => u.id === id);
+    if (!item) return false;
+    item.status = status;
+    writeJsonAtomic(this.file('unanswered.json'), list);
+    return true;
+  }
+
+  async deleteUnanswered(id) {
+    await this.ensureReady();
+    if (this.dbReady && this.pool) {
+      const res = await this.pool.query('DELETE FROM ec_unanswered WHERE id = $1', [id]);
+      return res.rowCount > 0;
+    }
+    const list = readJsonFile(this.file('unanswered.json'), []);
+    const next = list.filter(u => u.id !== id);
+    if (next.length === list.length) return false;
+    writeJsonAtomic(this.file('unanswered.json'), next);
+    return true;
+  }
+
+  // ---------- Feedback ----------
+
+  async saveFeedback(entry) {
+    await this.ensureReady();
+    const record = {
+      id: 'fb_' + crypto.randomBytes(6).toString('hex'),
+      configId: sanitizeConfigId(entry.configId || 'default'),
+      sessionId: String(entry.sessionId || '').slice(0, 128),
+      messageId: String(entry.messageId || '').slice(0, 64),
+      rating: entry.rating === 'down' ? 'down' : 'up',
+      comment: String(entry.comment || '').slice(0, 500),
+      createdAt: new Date().toISOString()
+    };
+
+    if (this.dbReady && this.pool) {
+      await this.pool.query(
+        'INSERT INTO ec_feedback (id, config_id, session_id, message_id, rating, comment, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+        [record.id, record.configId, record.sessionId, record.messageId, record.rating, record.comment, record.createdAt]
+      );
+      return record;
+    }
+
+    const list = readJsonFile(this.file('feedback.json'), []);
+    list.push(record);
+    writeJsonAtomic(this.file('feedback.json'), list.slice(-1000));
+    return record;
+  }
+
+  async listFeedback(filters = {}) {
+    await this.ensureReady();
+    if (this.dbReady && this.pool) {
+      const params = [];
+      const where = [];
+      if (filters.configId) {
+        params.push(sanitizeConfigId(filters.configId));
+        where.push(`config_id = $${params.length}`);
+      }
+      const res = await this.pool.query(
+        `SELECT id, config_id AS "configId", rating, comment, created_at AS "createdAt"
+         FROM ec_feedback ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC LIMIT 500`,
+        params
+      );
+      return res.rows;
+    }
+    let list = readJsonFile(this.file('feedback.json'), []);
+    if (filters.configId) {
+      const cid = sanitizeConfigId(filters.configId);
+      list = list.filter(f => f.configId === cid);
+    }
+    return list;
+  }
+
+  // ---------- Real Analytics Events ----------
+
+  async recordEvent(configId, eventType, sessionId = '', meta = {}) {
+    await this.ensureReady();
+    const record = {
+      configId: sanitizeConfigId(configId || 'default'),
+      eventType: String(eventType || 'message').slice(0, 40),
+      sessionId: String(sessionId || '').slice(0, 128),
+      meta: meta && typeof meta === 'object' ? meta : {},
+      createdAt: new Date().toISOString()
+    };
+
+    if (this.dbReady && this.pool) {
+      await this.pool.query(
+        'INSERT INTO ec_analytics_events (config_id, event_type, session_id, meta_json, created_at) VALUES ($1,$2,$3,$4::jsonb,$5)',
+        [record.configId, record.eventType, record.sessionId, JSON.stringify(record.meta), record.createdAt]
+      ).catch(() => {});
+      return;
+    }
+
+    const list = readJsonFile(this.file('analytics.json'), []);
+    list.push(record);
+    writeJsonAtomic(this.file('analytics.json'), list.slice(-5000));
+  }
+
+  async getOverviewMetrics({ configId = null, allowedConfigIds = null, days = 30 } = {}) {
+    await this.ensureReady();
+    const cutoff = new Date(Date.now() - Math.max(1, Number(days) || 30) * 86400000).toISOString();
+    const cid = configId ? sanitizeConfigId(configId) : null;
+    const allowedSet = Array.isArray(allowedConfigIds) ? new Set(allowedConfigIds) : null;
+
+    const filterScope = item => {
+      if (cid && item.configId !== cid) return false;
+      if (allowedSet && !allowedSet.has(item.configId)) return false;
+      return true;
+    };
+
+    const events = (this.dbReady && this.pool
+      ? (await this.pool.query(
+          `SELECT config_id AS "configId", event_type AS "eventType", session_id AS "sessionId", created_at AS "createdAt"
+           FROM ec_analytics_events WHERE created_at >= $1::timestamptz ORDER BY created_at DESC LIMIT 5000`,
+          [cutoff]
+        )).rows
+      : readJsonFile(this.file('analytics.json'), []).filter(e => e.createdAt >= cutoff)
+    ).filter(filterScope);
+
+    const leads = (await this.listLeads({ configId: cid, allowedConfigIds })).filter(l => l.createdAt >= cutoff);
+    const unanswered = (await this.listUnanswered({ configId: cid, allowedConfigIds, status: 'open' }));
+    const feedback = (await this.listFeedback({ configId: cid })).filter(f => f.createdAt >= cutoff);
+
+    const uniqueSessions = new Set(events.map(e => e.sessionId).filter(Boolean));
+    const messagesReceived = events.filter(e => e.eventType === 'message').length;
+    const handoffRequests = events.filter(e => e.eventType === 'handoff').length;
+    const aiReplies = events.filter(e => e.eventType === 'ai_reply').length;
+    const fallbackReplies = events.filter(e => e.eventType === 'fallback_reply').length;
+
+    return {
+      periodDays: Math.max(1, Number(days) || 30),
+      totalConversations: uniqueSessions.size,
+      uniqueSessions: uniqueSessions.size,
+      messagesReceived,
+      leadsCaptured: leads.length,
+      unansweredCount: unanswered.reduce((sum, u) => sum + (Number(u.count) || 1), 0),
+      unansweredTopics: unanswered.length,
+      handoffRequests,
+      aiReplies,
+      fallbackReplies,
+      feedbackUp: feedback.filter(f => f.rating === 'up').length,
+      feedbackDown: feedback.filter(f => f.rating === 'down').length,
+      recentLeads: leads.slice(0, 5),
+      topUnanswered: unanswered.slice(0, 5),
+      storageMode: this.mode
+    };
   }
 }
 
 module.exports = {
   StorageAdapter,
   notifyLeadWebhook,
-  LEADS_FILE
+  normalizeTopicKey,
+  redactPii,
+  LEGACY_LEADS_FILE,
+  STORE_DIR
 };

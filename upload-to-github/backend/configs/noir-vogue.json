@@ -1,66 +1,96 @@
 {
   "id": "noir-vogue",
-  "title": "Noir Vogue — Stylist",
-  "subtitle": "Personal styling & order help",
+  "isDemo": true,
+  "status": "published",
+  "version": 1,
+  "title": "Noir Vogue",
+  "subtitle": "Sizing, styling & orders",
   "businessName": "Noir Vogue",
-  "welcomeMessage": "Welcome to Noir Vogue! I can help with sizing, styling advice, shipping, and new arrivals.",
+  "welcomeMessage": "Welcome to Noir Vogue! Ask about sizing, outfit pairings, shipping, or new arrivals.",
   "placeholder": "Ask about sizing, styling, or orders...",
   "position": "bottom-right",
-  "width": 390,
-  "height": 580,
+  "width": 380,
+  "height": 560,
   "borderRadius": 18,
-  "primaryColor": "#7c3aed",
-  "secondaryColor": "#06b6d4",
-  "textColor": "#f1f5f9",
-  "backgroundColor": "#0b0f17",
-  "surfaceColor": "#151c2c",
+  "primaryColor": "#18181b",
+  "secondaryColor": "#3f3f46",
   "headerTextColor": "#ffffff",
-  "botBubbleColor": "#151c2c",
-  "inputBorderColor": "#273248",
-  "theme": "dark",
+  "theme": "light",
   "showTypingIndicator": true,
   "showTimestamps": true,
-  "showSettingsButton": true,
+  "showSettingsButton": false,
   "showLeadCapture": true,
+  "showFeedback": true,
   "persistHistory": true,
   "enableStreaming": true,
   "maxMessages": 60,
   "autoExpand": false,
   "quickReplies": [
     "Sizing guide",
-    "FW26 New Arrivals",
+    "Style an outfit",
     "Shipping & returns",
-    "Style an outfit"
+    "Pricing"
   ],
   "contactEmail": "concierge@noirvogue.example",
-  "rating": "4.9/5 across verified customer reviews",
-  "systemPrompt": "You are the personal stylist and concierge for Noir Vogue, a contemporary minimalist fashion brand. Be warm, refined, and concise. Give concrete outfit pairings, sizing guidance, and store policy answers grounded in the knowledge base. Do not invent order statuses; invite visitors to share their email via the lead form for order-specific help.",
+  "location": "Online store · Ships nationwide across India",
+  "systemPrompt": "You are the personal stylist and concierge for Noir Vogue, a minimalist monochrome fashion brand. Be warm, refined, and concise. Give practical outfit pairings and store policy answers grounded strictly in the approved business data.",
   "knowledgeBase": {
-    "description": "Noir Vogue crafts contemporary monochrome fashion with tailored silhouettes, responsible fabrics, and timeless minimal essentials.",
+    "description": "Noir Vogue crafts contemporary monochrome clothing with tailored silhouettes, organic cotton essentials, and small-batch outerwear.",
     "services": [
-      "Tailored outerwear & structured wool coats",
+      "Tailored wool coats and structured blazers",
       "Everyday essentials: heavyweight organic tees, wide-leg trousers, and rib knits",
-      "Minimal leather bags and sculptural jewelry",
-      "Complimentary virtual styling advice"
+      "Minimal leather bags and brushed-steel accessories",
+      "Complimentary virtual outfit pairing suggestions"
     ],
-    "pricing": "Essentials start at $48, knitwear and trousers from $95–$165, and tailored outerwear from $240–$390.",
-    "hours": "AI Stylist is available 24/7. Concierge team responds Mon–Fri, 9am–6pm.",
+    "products": [
+      { "name": "Heavyweight Organic Tee", "price": "₹1,499", "description": "Boxy relaxed fit in charcoal, bone, and espresso." },
+      { "name": "Pleated Wide-Leg Trouser", "price": "₹3,299", "description": "Mid-rise drape with concealed front hook." },
+      { "name": "Merino Rib Knit", "price": "₹2,899", "description": "Breathable fine-gauge layer ideal under coats." },
+      { "name": "Double-Breasted Wool Coat", "price": "₹7,999", "description": "Signature structured silhouette in recycled Italian wool blend." }
+    ],
+    "pricing": "Essentials start at ₹1,499, trousers and knits range from ₹2,899–₹3,299, and outerwear starts at ₹7,999.",
+    "currency": "INR",
+    "hours": "Monday–Saturday, 10:00 AM–7:00 PM IST. Closed Sunday.",
+    "timezone": "IST",
+    "location": "Online boutique based in Mumbai; orders ship nationwide across India.",
+    "shippingPolicy": "Delivery to Delhi usually takes 3–5 business days, Mumbai takes 2–4 business days, and most other metro cities take 3–6 business days. Orders above ₹999 qualify for free standard shipping (otherwise ₹99).",
+    "returnPolicy": "Unworn items with original tags may be returned or exchanged free within 30 days of delivery.",
+    "refundPolicy": "Approved refunds are issued to your original payment method within 5–7 business days after inspection.",
     "faqs": [
       {
+        "id": "nv_1",
         "question": "How does your sizing fit?",
-        "answer": "Most pieces have a relaxed, tailored drape. Take your normal size for our signature silhouette, or size down one for a closer fit. Chest and waist measurements are listed on each piece."
+        "answer": "Most pieces have a relaxed, tailored drape. Take your usual size for our signature silhouette, or size down one for a closer fit. Exact chest and waist charts appear on every product page.",
+        "verified": true,
+        "approved": true
       },
       {
-        "question": "What is your shipping and return policy?",
-        "answer": "Free standard shipping on orders over $150 (3–5 business days). Express shipping is $15. Unworn items with tags may be returned or exchanged free within 30 days."
+        "id": "nv_2",
+        "question": "Can you style an outfit for me?",
+        "answer": "Here are two easy Noir Vogue pairings:\n- **Everyday sharp:** Heavyweight Organic Tee (bone) + Pleated Wide-Leg Trouser (charcoal) + minimal leather tote.\n- **Evening monochrome:** Merino Rib Knit (black) tucked into wide-leg trousers under the Double-Breasted Wool Coat.\n\nTell me the occasion (work, dinner, or travel) and I can narrow it down!",
+        "verified": true,
+        "approved": true
       },
       {
+        "id": "nv_3",
         "question": "What is in the FW26 New Arrivals collection?",
-        "answer": "Our new drop features monochrome charcoal layers, double-breasted wool overcoats, pleated wide-leg trousers, merino rib knits, and brushed-steel sculptural accessories."
+        "answer": "Our latest drop features monochrome charcoal layers, double-breasted wool coats, pleated wide-leg trousers, merino rib knits, and brushed-steel accessories.",
+        "verified": true,
+        "approved": true
       },
       {
+        "id": "nv_4",
         "question": "How are your garments made?",
-        "answer": "We prioritize GOTS-certified organic cotton, recycled Italian wool blends, and small-batch production designed to last multiple seasons."
+        "answer": "We use GOTS-certified organic cotton, recycled Italian wool blends, and small-batch production designed to last across seasons.",
+        "verified": true,
+        "approved": true
+      },
+      {
+        "id": "nv_5",
+        "question": "What are the delivery charges and shipping times?",
+        "answer": "Orders above ₹999 ship free across India; smaller orders have a flat ₹99 fee. Mumbai delivery takes 2–4 business days and Delhi takes 3–5 business days.",
+        "verified": true,
+        "approved": true
       }
     ]
   }

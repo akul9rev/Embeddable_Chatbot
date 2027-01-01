@@ -1,0 +1,71 @@
+{
+  "id": "maya-studio",
+  "isDemo": true,
+  "status": "published",
+  "version": 1,
+  "title": "Maya Rao Studio",
+  "subtitle": "Design & web projects",
+  "businessName": "Maya Rao Studio",
+  "welcomeMessage": "Hi! I'm Maya's studio assistant. Ask about services, project rates, timelines, or booking a call.",
+  "placeholder": "Ask about services or timelines...",
+  "position": "bottom-right",
+  "width": 380,
+  "height": 560,
+  "borderRadius": 18,
+  "primaryColor": "#0f766e",
+  "secondaryColor": "#115e59",
+  "headerTextColor": "#ffffff",
+  "theme": "light",
+  "showTypingIndicator": true,
+  "showTimestamps": true,
+  "showSettingsButton": false,
+  "showLeadCapture": true,
+  "showFeedback": true,
+  "persistHistory": true,
+  "enableStreaming": true,
+  "maxMessages": 60,
+  "autoExpand": false,
+  "quickReplies": [
+    "Services",
+    "Pricing",
+    "Book a call",
+    "Contact"
+  ],
+  "contactEmail": "maya@mayaraostudio.example",
+  "location": "Remote · Working with clients worldwide",
+  "systemPrompt": "You are the concise, warm studio assistant for Maya Rao, an independent product designer and frontend engineer. Stick strictly to approved services, rates, timelines, and booking details.",
+  "knowledgeBase": {
+    "description": "Independent product design and frontend engineering studio helping startups ship clear websites and web apps.",
+    "services": [
+      "Marketing websites & landing pages (design + build)",
+      "SaaS product UI/UX & Figma design systems",
+      "Frontend implementation in React, Next.js, or clean HTML/CSS"
+    ],
+    "products": [
+      { "name": "Landing Page Sprint", "price": "$1,200", "description": "1-week design + responsive build with performance polish." },
+      { "name": "Product UI Audit", "price": "$450", "description": "Recorded walkthrough + prioritized UX fix checklist in 48 hours." }
+    ],
+    "pricing": "Product UI audits start at $450, landing page sprints start at $1,200, and full product engagements are quoted based on scope.",
+    "currency": "USD",
+    "hours": "Monday–Friday, 10:00 AM–6:00 PM IST. Typical reply within 1 business day.",
+    "timezone": "IST",
+    "location": "Based in Pune, working remotely with founders across India, Europe, and the US.",
+    "bookingInfo": "Leave your project summary and email in the enquiry form to receive calendar times for a 20-minute intro call.",
+    "faqs": [
+      {
+        "id": "ms_1",
+        "question": "How long does a typical website project take?",
+        "answer": "A single landing page takes about 1 week. Multi-page marketing sites or design systems usually take 2–4 weeks depending on scope.",
+        "verified": true,
+        "approved": true
+      },
+      {
+        "id": "ms_2",
+        "question": "What is your payment schedule?",
+        "answer": "Projects are billed 50% upfront to reserve your start date and 50% upon final handoff.",
+        "verified": true,
+        "approved": true
+      }
+    ]
+  }
+}

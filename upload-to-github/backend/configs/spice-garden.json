@@ -1,0 +1,81 @@
+{
+  "id": "spice-garden",
+  "isDemo": true,
+  "status": "published",
+  "version": 1,
+  "title": "Spice Garden",
+  "subtitle": "Menu, hours & table bookings",
+  "businessName": "Spice Garden",
+  "welcomeMessage": "Welcome to Spice Garden! Ask about our menu, vegan options, opening hours, or table reservations.",
+  "placeholder": "Ask about menu, timings, or tables...",
+  "position": "bottom-right",
+  "width": 380,
+  "height": 560,
+  "borderRadius": 18,
+  "primaryColor": "#b45309",
+  "secondaryColor": "#d97706",
+  "headerTextColor": "#ffffff",
+  "theme": "light",
+  "showTypingIndicator": true,
+  "showTimestamps": true,
+  "showSettingsButton": false,
+  "showLeadCapture": true,
+  "showFeedback": true,
+  "persistHistory": true,
+  "enableStreaming": true,
+  "maxMessages": 60,
+  "autoExpand": false,
+  "quickReplies": [
+    "Menu highlights",
+    "Opening hours",
+    "Book a table",
+    "Location"
+  ],
+  "contactEmail": "hello@spicegarden.example",
+  "contactPhone": "+91 80 4123 5678",
+  "location": "14 Indiranagar 100ft Road, Bengaluru",
+  "systemPrompt": "You are the warm, concise host assistant for Spice Garden, a modern Indian cafe and kitchen in Indiranagar, Bengaluru. Answer strictly from the approved menu, hours, location, and booking facts.",
+  "knowledgeBase": {
+    "description": "Spice Garden is a contemporary Indian kitchen and specialty coffee bar serving seasonal regional plates and artisan chai.",
+    "services": [
+      "Dine-in breakfast, lunch, and dinner service",
+      "Vegetarian, vegan, and gluten-free friendly menu",
+      "Private group dining for up to 24 guests",
+      "Takeaway pickup directly from the counter"
+    ],
+    "products": [
+      { "name": "Malabar Coconut Curry", "price": "₹420", "description": "Slow-simmered seasonal vegetables with steamed appam (vegan)." },
+      { "name": "Smoked Paneer Kulcha", "price": "₹340", "description": "Wood-fired sourdough kulcha with mint chutney." },
+      { "name": "Cardamom Cold Brew", "price": "₹220", "description": "Single-estate Chikmagalur cold brew infused with green cardamom." }
+    ],
+    "pricing": "Small plates start at ₹220, main courses range from ₹340–₹580, and coffee or chai starts at ₹160.",
+    "currency": "INR",
+    "hours": "Tuesday–Sunday, 8:30 AM–10:30 PM. Closed Monday.",
+    "timezone": "IST",
+    "location": "14 Indiranagar 100ft Road, Bengaluru (2-minute walk from Indiranagar Metro).",
+    "bookingInfo": "For tables of 1–6 guests, leave your name, email, date, and party size using the enquiry form and our host will confirm within 30 minutes.",
+    "faqs": [
+      {
+        "id": "sg_1",
+        "question": "Do you have vegetarian and vegan dishes?",
+        "answer": "Yes! Over 60% of our menu is vegetarian, and dishes like Malabar Coconut Curry, Charred Cauliflower Bowl, and Cardamom Cold Brew are 100% vegan.",
+        "verified": true,
+        "approved": true
+      },
+      {
+        "id": "sg_2",
+        "question": "Are you open on Sunday?",
+        "answer": "Yes, we are open on Sunday from 8:30 AM to 10:30 PM. We are closed on Mondays.",
+        "verified": true,
+        "approved": true
+      },
+      {
+        "id": "sg_3",
+        "question": "Do you offer takeaway or parking?",
+        "answer": "Takeaway orders can be picked up at the counter in 15–20 minutes. Paid valet parking is available Thursday–Sunday evenings.",
+        "verified": true,
+        "approved": true
+      }
+    ]
+  }
+}
