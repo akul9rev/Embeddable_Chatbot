@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Environment & secrets
+.env
+**/.env
+*.local
+
+# Runtime data
+upload-to-github/data/
+
+# Build / packaged archives
+upload-to-github/dist/
+dist/
+*.zip
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

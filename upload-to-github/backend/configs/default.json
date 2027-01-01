@@ -1,0 +1,60 @@
+{
+  "id": "default",
+  "title": "Chat Assistant",
+  "subtitle": "Typically replies in seconds",
+  "businessName": "Your Company",
+  "welcomeMessage": "Hi there! How can I help you today?",
+  "placeholder": "Type your message...",
+  "position": "bottom-right",
+  "width": 380,
+  "height": 560,
+  "borderRadius": 16,
+  "primaryColor": "#6366f1",
+  "secondaryColor": "#8b5cf6",
+  "textColor": "#f1f5f9",
+  "backgroundColor": "#0f172a",
+  "surfaceColor": "#1e293b",
+  "headerTextColor": "#ffffff",
+  "botBubbleColor": "#1e293b",
+  "inputBorderColor": "#334155",
+  "theme": "dark",
+  "showTypingIndicator": true,
+  "showTimestamps": true,
+  "showSettingsButton": false,
+  "showLeadCapture": true,
+  "persistHistory": true,
+  "enableStreaming": true,
+  "maxMessages": 60,
+  "autoExpand": false,
+  "quickReplies": [
+    "What do you offer?",
+    "Pricing & plans",
+    "Contact support"
+  ],
+  "contactEmail": "support@example.com",
+  "systemPrompt": "You are a concise, helpful, and friendly AI website assistant. Answer visitor questions clearly using the provided company context. Format helpful lists or emphasis with clean Markdown. If you are unsure about a specific detail, say so honestly and offer the contact email or lead form.",
+  "knowledgeBase": {
+    "description": "A customizable AI chat widget powered by Google Gemini that embeds into any website with a single script tag.",
+    "services": [
+      "One-script-tag website chat widget with Shadow DOM style isolation",
+      "Real-time streaming AI responses powered by Google Gemini",
+      "Customizable branding, light/dark themes, quick replies, and lead capture"
+    ],
+    "pricing": "Customize this section in backend/configs/default.json with your real pricing tiers.",
+    "hours": "24/7 AI support; human team responds Monday to Friday.",
+    "faqs": [
+      {
+        "question": "How do I embed this chatbot on my site?",
+        "answer": "Add one script tag pointing to /embed.js?config=default on your website, or configure window.EMBEDDABLE_CHATBOT_CONFIG directly."
+      },
+      {
+        "question": "Does it work without overwriting my site styles?",
+        "answer": "Yes! The widget renders inside a Shadow DOM so your website CSS and the chatbot CSS stay completely isolated."
+      },
+      {
+        "question": "Can I customize colors, position, and prompts?",
+        "answer": "Yes. Configure colors, theme, position, welcome message, quick replies, and knowledge base via JSON config or window.EMBEDDABLE_CHATBOT_CONFIG."
+      }
+    ]
+  }
+}

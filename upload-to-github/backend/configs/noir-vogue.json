@@ -1,0 +1,67 @@
+{
+  "id": "noir-vogue",
+  "title": "Noir Vogue — Stylist",
+  "subtitle": "Personal styling & order help",
+  "businessName": "Noir Vogue",
+  "welcomeMessage": "Welcome to Noir Vogue! I can help with sizing, styling advice, shipping, and new arrivals.",
+  "placeholder": "Ask about sizing, styling, or orders...",
+  "position": "bottom-right",
+  "width": 390,
+  "height": 580,
+  "borderRadius": 18,
+  "primaryColor": "#7c3aed",
+  "secondaryColor": "#06b6d4",
+  "textColor": "#f1f5f9",
+  "backgroundColor": "#0b0f17",
+  "surfaceColor": "#151c2c",
+  "headerTextColor": "#ffffff",
+  "botBubbleColor": "#151c2c",
+  "inputBorderColor": "#273248",
+  "theme": "dark",
+  "showTypingIndicator": true,
+  "showTimestamps": true,
+  "showSettingsButton": true,
+  "showLeadCapture": true,
+  "persistHistory": true,
+  "enableStreaming": true,
+  "maxMessages": 60,
+  "autoExpand": false,
+  "quickReplies": [
+    "Sizing guide",
+    "FW26 New Arrivals",
+    "Shipping & returns",
+    "Style an outfit"
+  ],
+  "contactEmail": "concierge@noirvogue.example",
+  "rating": "4.9/5 across verified customer reviews",
+  "systemPrompt": "You are the personal stylist and concierge for Noir Vogue, a contemporary minimalist fashion brand. Be warm, refined, and concise. Give concrete outfit pairings, sizing guidance, and store policy answers grounded in the knowledge base. Do not invent order statuses; invite visitors to share their email via the lead form for order-specific help.",
+  "knowledgeBase": {
+    "description": "Noir Vogue crafts contemporary monochrome fashion with tailored silhouettes, responsible fabrics, and timeless minimal essentials.",
+    "services": [
+      "Tailored outerwear & structured wool coats",
+      "Everyday essentials: heavyweight organic tees, wide-leg trousers, and rib knits",
+      "Minimal leather bags and sculptural jewelry",
+      "Complimentary virtual styling advice"
+    ],
+    "pricing": "Essentials start at $48, knitwear and trousers from $95–$165, and tailored outerwear from $240–$390.",
+    "hours": "AI Stylist is available 24/7. Concierge team responds Mon–Fri, 9am–6pm.",
+    "faqs": [
+      {
+        "question": "How does your sizing fit?",
+        "answer": "Most pieces have a relaxed, tailored drape. Take your normal size for our signature silhouette, or size down one for a closer fit. Chest and waist measurements are listed on each piece."
+      },
+      {
+        "question": "What is your shipping and return policy?",
+        "answer": "Free standard shipping on orders over $150 (3–5 business days). Express shipping is $15. Unworn items with tags may be returned or exchanged free within 30 days."
+      },
+      {
+        "question": "What is in the FW26 New Arrivals collection?",
+        "answer": "Our new drop features monochrome charcoal layers, double-breasted wool overcoats, pleated wide-leg trousers, merino rib knits, and brushed-steel sculptural accessories."
+      },
+      {
+        "question": "How are your garments made?",
+        "answer": "We prioritize GOTS-certified organic cotton, recycled Italian wool blends, and small-batch production designed to last multiple seasons."
+      }
+    ]
+  }
+}

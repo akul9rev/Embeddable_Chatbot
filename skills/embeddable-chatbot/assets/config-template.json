@@ -1,0 +1,46 @@
+{
+  "id": "brand-slug",
+  "title": "Brand — AI Assistant",
+  "subtitle": "Typically replies in seconds",
+  "businessName": "Brand Name",
+  "welcomeMessage": "Hi! Welcome to Brand Name. How can I help you today?",
+  "placeholder": "Ask us anything...",
+  "position": "bottom-right",
+  "width": 390,
+  "height": 580,
+  "borderRadius": 18,
+  "primaryColor": "#6366f1",
+  "secondaryColor": "#06b6d4",
+  "headerTextColor": "#ffffff",
+  "theme": "dark",
+  "showTypingIndicator": true,
+  "showTimestamps": true,
+  "showSettingsButton": false,
+  "showLeadCapture": true,
+  "persistHistory": true,
+  "enableStreaming": true,
+  "maxMessages": 60,
+  "autoExpand": false,
+  "quickReplies": [
+    "What do you offer?",
+    "Pricing",
+    "Contact support"
+  ],
+  "contactEmail": "support@example.com",
+  "rating": "",
+  "systemPrompt": "You are a concise, helpful, friendly AI assistant for Brand Name. Ground every answer in the company context provided. Never fabricate prices or policies. If unsure, offer the contact email or lead form.",
+  "knowledgeBase": {
+    "description": "Replace with a concise summary of what Brand Name does.",
+    "services": [
+      "Primary product or service"
+    ],
+    "pricing": "Replace with verified pricing summary.",
+    "hours": "24/7 AI support; team replies Mon–Fri.",
+    "faqs": [
+      {
+        "question": "How do I get started?",
+        "answer": "Replace with verified onboarding instructions."
+      }
+    ]
+  }
+}

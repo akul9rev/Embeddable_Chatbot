@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: embeddable-chatbot
+    runtime: node
+    plan: free
+    rootDir: upload-to-github
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-flash-latest
+      - key: ALLOWED_ORIGINS
+        value: "*"
+      - key: ADMIN_API_KEY
+        generateValue: true
