@@ -41,3 +41,33 @@ Branch: `feat/v3.0-platform` (branched from `main` @ `9ff44bf`, v2.1 baseline sn
 - **Implemented & unit-tested with mocked providers/DB (unverified live — credentials/daemon absent):** Google Gemini, Cloudflare Workers AI, Groq, PostgreSQL/Supabase live connection & relational tables, Docker Desktop build (CLI present, daemon not running).
 - **Installed optionally, weights not preloaded:** `@huggingface/transformers` (`Xenova/multilingual-e5-small`, `q8`); run `npm run preload:model` locally to benchmark Smart semantic retrieval.
 - **Deferred / Planned:** Direct Google Sheets OAuth, Shopify OAuth, WooCommerce REST sync, binary `.xlsx` parsing, OCR for scanned PDFs, MySQL/MongoDB/Firebase connectors.
+
+## Architecture, Scalability & Grounding Hardening (`feat/v3.0-platform`)
+
+- [x] **`c46076b` (10 P0/P1 findings from `56254c1` inspection):** Removed stale `_entityIndexCache` record caching; unified `queryMergedConnectors()` priority ordering (`priority DESC, updatedAt DESC`) across local + remote sources with SKU/name deduplication and remote filter probing; hardened `response-validator.js` against collective (`both cost $499`), bare-price (`priced at 499`), and pronoun stock lies (`It is in stock.`); fixed availability count (`How many lamps are in stock/available?`); expanded nonexistent variant guards & missing-model comparisons; added catalog-driven SKU matching (`A-101`, `123456`, `lamp_black_01`, `PROD12345`); added dashboard rule reset/remove UI & publish-before-connector-save ordering; fixed multi-connector comparison source attribution.
+- [x] **Inverted Catalog Index & DB Pushdown (`backend/connectors/catalog-index.js`, `json-connector.js`, `postgres-connector.js`, `schema-discovery.js`):** O(1) SKU, O(log n) sorted-price binary search range narrowing, brand/token postings (invalidated by file `mtimeMs+size`, never caches mutable arrays); Postgres `SET LOCAL statement_timeout`, optional keyset cursor pagination (`afterCursor`/`cursorColumn`), opt-out `includeTotalCount: false` (skips `COUNT(*) OVER()`), and read-only `suggestRecommendedIndexes()`.
+- [x] **Hybrid RAG Upgrades (`docs-connector.js`, `knowledge-index.js`, `hybrid-retriever.js`):** Parent-child contextual chunking with version metadata & chunk hash deduplication; incremental per-document vector caching; contextual sentence compression for cloud prompts; bounded 1-pass corrective retrieval; concurrent in-flight request deduplication.
+- [x] **Grounded Evidence, Injection Defense & Observability (`evidence-builder.js`, `context-builder.js`, `latency-metrics.js`, `ai-orchestrator.js`, `/api/admin/ai/status`):** Provenance-tagged evidence records, `<untrusted_data>` prompt-injection delimiter sanitization, and bounded ring-buffer p50/p95/p99 stage-level latency metrics (`planMs`, `toolMs`, `retrievalMs`, `modelMs`, `validationMs`, `totalMs`).
+- [x] **Independent Held-Out Eval & Updated Docs (`scripts/eval-heldout.js`, `skills/embeddable-chatbot/SKILL.md`):** Fresh unseen businesses (travel, books, hardware, SaaS docs) + `CatalogIndex` scaling benchmark (`100` to `100,000` rows); `SKILL.md` updated from v2.0 Gemini-only to v3.0 BYOK multi-provider architecture.
+
+### Deliberately Deferred Techniques (Justified)
+- **HNSW / pgvector / dedicated vector DB:** Unnecessary at current single-business KB/doc sizes (BM25 + linear cosine over q8 vectors is sub-millisecond). Revisit only above ~50k–100k document chunks.
+- **Change Data Capture (CDC):** Adds operational complexity (WAL/Debezium); reading fresh rows on demand + `mtimeMs`/version invalidation avoids stale prices cleanly today.
+- **Multi-agent frameworks, GraphRAG, fine-tuning, compulsory Ollama/local LLMs:** Out of scope for lightweight BYOK embeddable product vision and would hurt setup simplicity and hosting cost.
+- **Cross-encoder reranking:** Optional future step; RRF + BM25 phrase/title boosts + contextual compression already achieve 4/4 Recall@2 & 4/4 Precision@1 on held-out SaaS docs.
+- **Shared multi-replica UsageTracker / rate-limiter storage:** Still local JSON/in-memory; recommended before multi-instance horizontal deployment.
+
+### Latest Verified Metrics (Node v26.9.0, 8 CPUs, 16.9 GB RAM)
+- `npm run check`: **54/54** JS files passed
+- `npm test` (10 suites, 34 describe blocks): **99/99 passed** (`0` failed)
+- `npm run eval:heldout`: Structured **14/14 (100.0%)**, refusals **3/3**, Recall@2 **4/4**, Precision@1 **4/4**, latency `p50=0.4ms / p95=21.02ms`
+- `CatalogIndex` synthetic scaling (SKU + brand/price range):
+  - `100` rows: build `0.77ms`, p50 `0ms`, p95 `0.01ms`, RSS `57.3 MB`
+  - `1,000` rows: build `3.69ms`, p50 `0.01ms`, p95 `0.03ms`, RSS `59.9 MB`
+  - `10,000` rows: build `33.19ms`, p50 `0.07ms`, p95 `0.18ms`, RSS `81.4 MB`
+  - `100,000` rows: build `302.2ms`, p50 `0.55ms`, p95 `0.72ms`, RSS `215.7 MB`
+- `npm run eval:full`: **214/214 (100.0%)**
+- `npm run eval`: **108/108 (100.0%)**
+- `npm run eval:agent`: **24/24 (100.0%)**
+- Widget bundle: untouched (`15.3 KB gzip / 13.1 KB brotli`)
+- **Still unverified live (external credentials/runtime absent):** Live Cloudflare/Gemini/Groq API calls, live PostgreSQL/Supabase server (including 1M–10M row DB pushdown benchmarks), Docker container build/run (daemon stopped), optional Smart ONNX embedding weights download (`npm run preload:model`).

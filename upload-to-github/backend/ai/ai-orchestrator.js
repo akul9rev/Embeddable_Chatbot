@@ -24,6 +24,9 @@ const { KnowledgeIndex } = require('../intelligence/knowledge-index');
 const { buildAgentContext, buildConnectorToolDefinitions } = require('./context-builder');
 const { validateModelResponse } = require('./response-validator');
 const { composeMultiSourceSupplement } = require('../understanding/multi-source');
+const { compressPassage } = require('../intelligence/hybrid-retriever');
+const { buildEvidenceRecords } = require('./evidence-builder');
+const { LatencyMetrics } = require('./latency-metrics');
 
 const EXACT_DETERMINISTIC_INTENTS = new Set([
   'orders',
@@ -59,6 +62,11 @@ class AiOrchestrator {
     this.usageTracker = usageTracker;
     this.embeddingService = embeddingService;
     this.hybridRetriever = hybridRetriever;
+    this.latency = new LatencyMetrics(500);
+  }
+
+  getLatencySummary() {
+    return this.latency.getSummary();
   }
 
   /**
@@ -78,9 +86,12 @@ class AiOrchestrator {
     signal
   }) {
     const startMs = Date.now();
+    const timings = { planMs: 0, toolMs: 0, retrievalMs: 0, modelMs: 0, validationMs: 0 };
     const configId = config?.id || 'default';
+    const planStart = Date.now();
     const state = getSafeState(session, configId, verifiedCustomerId);
     const plan = buildQueryPlan(message, state);
+    timings.planMs = Date.now() - planStart;
 
     const agentContext = {
       verifiedCustomerId,
@@ -93,10 +104,18 @@ class AiOrchestrator {
       if (typeof onChunk === 'function' && text) onChunk(text);
     };
 
+    const finish = payload => {
+      const totalMs = Date.now() - startMs;
+      this.latency.record({ ...timings, totalMs, engine: payload.engine || 'lite' });
+      return { ...payload, latencyMs: totalMs, timings };
+    };
+
     // ------------------------------------------------------------------
     // 1. Check exact deterministic structured answer FIRST (cost saver!)
     // ------------------------------------------------------------------
+    const toolStart = Date.now();
     const toolHit = await routeWithDeterministicAgent(message, connectors, agentContext);
+    timings.toolMs = Date.now() - toolStart;
     const activeCloud = this.registry.getActiveProvider();
 
     if (toolHit && toolHit.handled) {
@@ -120,7 +139,7 @@ class AiOrchestrator {
           record: toolHit.records?.length === 1 ? toolHit.records[0] : (state?.selectedProduct || null)
         });
         emitTextIfStreaming(supplemented.text);
-        return {
+        return finish({
           response: supplemented.text,
           cards: toolHit.cards || [],
           isAI: false,
@@ -131,10 +150,10 @@ class AiOrchestrator {
           intent: toolHit.intent,
           authRequired: Boolean(toolHit.authRequired),
           sources: [...(toolHit.sources || []), ...supplemented.sources],
+          evidence: toolHit.isSensitive ? [] : buildEvidenceRecords(toolHit.records || [], { sourceId: toolHit.toolUsed || 'connector' }),
           offerLead: false,
-          avoidedCloudCall: true,
-          latencyMs: Date.now() - startMs
-        };
+          avoidedCloudCall: true
+        });
       }
     }
 
@@ -148,7 +167,7 @@ class AiOrchestrator {
           this.usageTracker.recordLocalAvoided(configId);
         }
         emitTextIfStreaming(fb.answer);
-        return {
+        return finish({
           response: fb.answer,
           cards: [],
           isAI: false,
@@ -159,16 +178,17 @@ class AiOrchestrator {
           intent: fb.intent,
           sources: fb.sources || [],
           offerLead: Boolean(fb.offerLead),
-          avoidedCloudCall: true,
-          latencyMs: Date.now() - startMs
-        };
+          avoidedCloudCall: true
+        });
       }
     }
 
     // ------------------------------------------------------------------
     // 3. Retrieve relevant approved KB / docs via Hybrid Retriever (BM25 + optional E5)
     // ------------------------------------------------------------------
+    const retStart = Date.now();
     const retrieval = await this.hybridRetriever.retrieve(message, config, KnowledgeIndex, { topK: 4 });
+    timings.retrievalMs = Date.now() - retStart;
     const topHit = retrieval.hits[0] || null;
 
     // ------------------------------------------------------------------
@@ -182,7 +202,10 @@ class AiOrchestrator {
         history: [...priorHistory, { role: 'user', content: message }],
         evidence: {
           structuredRecords: toolHit?.records || [],
-          retrievedChunks: retrieval.hits.map(h => ({ sourceLabel: h.doc.sourceLabel, text: `${h.doc.title}: ${h.doc.text}` })),
+          retrievedChunks: retrieval.hits.map(h => ({
+            sourceLabel: h.doc.sourceLabel,
+            text: compressPassage(`${h.doc.title}: ${h.doc.text}`, message, 420)
+          })),
           stateSummary: summarizeStateForPrompt(state)
         }
       });
@@ -203,6 +226,7 @@ class AiOrchestrator {
         try {
           const collectedEvidence = [...(toolHit?.records || [])];
           const bufferedChunks = [];
+          const mStart = Date.now();
           const result = await provider.generate({
             messages,
             systemInstruction,
@@ -220,14 +244,17 @@ class AiOrchestrator {
               if (chunk) bufferedChunks.push(chunk);
             }
           });
+          timings.modelMs += Date.now() - mStart;
 
           const candidateText = String(result.text || bufferedChunks.join('')).trim();
           const knowledgeText = retrieval.hits.map(h => h.doc.text || '').join(' ');
+          const vStart = Date.now();
           const check = validateModelResponse(candidateText, {
             configId,
             evidenceRecords: collectedEvidence,
             knowledgeText
           });
+          timings.validationMs += Date.now() - vStart;
           if (check.ok) {
             this.registry.recordSuccess(provider.name);
             this.usageTracker.recordCloudCall({
@@ -245,7 +272,7 @@ class AiOrchestrator {
                 onChunk(check.text);
               }
             }
-            return {
+            return finish({
               response: check.text,
               cards: toolHit?.cards || [],
               isAI: true,
@@ -256,10 +283,10 @@ class AiOrchestrator {
               matched: true,
               intent: plan.intent,
               sources: result.sources || [],
+              evidence: buildEvidenceRecords(collectedEvidence, { sourceId: provider.name }),
               offerLead: false,
-              avoidedCloudCall: false,
-              latencyMs: Date.now() - startMs
-            };
+              avoidedCloudCall: false
+            });
           }
           // Invalid, leaked, or factually mismatched output — discard buffer cleanly & fall through!
           this.registry.recordFailure(provider.name);
@@ -280,7 +307,7 @@ class AiOrchestrator {
     if (topHit && topHit.confidence.level === 'high' && topHit.doc.kind === 'faq' && topHit.doc.answer) {
       if (this.registry.primaryName !== 'local') this.usageTracker.recordLocalAvoided(configId);
       emitTextIfStreaming(topHit.doc.answer);
-      return {
+      return finish({
         response: topHit.doc.answer,
         cards: [],
         isAI: false,
@@ -292,9 +319,8 @@ class AiOrchestrator {
         intent: 'faq',
         sources: [{ label: topHit.doc.sourceLabel, type: 'faq' }],
         offerLead: false,
-        cached: retrieval.cached,
-        latencyMs: Date.now() - startMs
-      };
+        cached: retrieval.cached
+      });
     }
 
     // ------------------------------------------------------------------
@@ -315,7 +341,7 @@ class AiOrchestrator {
     }
 
     emitTextIfStreaming(finalAnswer);
-    return {
+    return finish({
       response: finalAnswer,
       cards: [],
       isAI: false,
@@ -327,9 +353,8 @@ class AiOrchestrator {
       intent: fb.intent || plan.intent,
       sources,
       offerLead: Boolean(fb.offerLead),
-      cached: retrieval.cached,
-      latencyMs: Date.now() - startMs
-    };
+      cached: retrieval.cached
+    });
   }
 }
 

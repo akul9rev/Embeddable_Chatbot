@@ -1229,7 +1229,8 @@ app.get('/api/admin/ai/status', authenticateAdmin, (req, res) => {
     ...providerRegistry.getPublicStatus(),
     localIntelligence: embeddingService.getStatus(),
     retrieval: hybridRetriever.getStats(),
-    usage: usageTracker.getSummary()
+    usage: usageTracker.getSummary(),
+    latency: orchestrator.getLatencySummary()
   });
 });
 

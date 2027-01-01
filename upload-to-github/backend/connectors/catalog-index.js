@@ -1,0 +1,191 @@
+'use strict';
+
+/**
+ * Lightweight In-Memory Inverted & Sorted-Price Index for static/file-backed
+ * local catalogs (JSON / CSV).
+ *
+ * Separates stable lookup structures (SKU, category, brand, token postings,
+ * sorted price array for binary-search range narrowing) from mutable remote
+ * sources — NEVER used to cache live REST/PostgreSQL prices or stock!
+ *
+ * Automatically invalidated whenever the backing source fingerprint
+ * (e.g. file mtime+size or inline text hash) changes.
+ */
+
+const { tokenizeSimple } = require('./base-connector');
+
+function normalizeToken(tok) {
+  const s = String(tok || '').toLowerCase();
+  if (s.length <= 3) return s;
+  if (s.endsWith('ies')) return s.slice(0, -3) + 'y';
+  if (s.endsWith('es') && /(ches|shes|xes|sses)$/.test(s)) return s.slice(0, -2);
+  if (s.endsWith('s') && !s.endsWith('ss')) return s.slice(0, -1);
+  return s;
+}
+
+function lowerBound(arr, target) {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid].price < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function upperBound(arr, target) {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid].price <= target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+class CatalogIndex {
+  constructor(fingerprint = '') {
+    this.fingerprint = fingerprint;
+    this.records = [];
+    this.bySku = new Map(); // skuLower -> rowIdx
+    this.byCategory = new Map(); // catLower -> number[]
+    this.byBrand = new Map(); // brandLower -> number[]
+    this.postings = new Map(); // token -> number[]
+    this.sortedPrices = []; // { price: number, idx: number }[]
+    this.buildMs = 0;
+  }
+
+  build(records = [], fingerprint = '') {
+    const start = Date.now();
+    this.fingerprint = fingerprint;
+    this.records = records;
+    this.bySku.clear();
+    this.byCategory.clear();
+    this.byBrand.clear();
+    this.postings.clear();
+    this.sortedPrices = [];
+
+    const addPosting = (map, key, idx) => {
+      if (!key) return;
+      let list = map.get(key);
+      if (!list) { list = []; map.set(key, list); }
+      list.push(idx);
+    };
+
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
+      if (!r || typeof r !== 'object') continue;
+
+      const sku = String(r.sku || '').trim().toLowerCase();
+      if (sku) this.bySku.set(sku, i);
+
+      const cat = String(r.category || '').trim().toLowerCase();
+      if (cat) {
+        addPosting(this.byCategory, cat, i);
+        const sCat = normalizeToken(cat);
+        if (sCat !== cat) addPosting(this.byCategory, sCat, i);
+      }
+
+      const brand = String(r.brand || '').trim().toLowerCase();
+      if (brand) addPosting(this.byBrand, brand, i);
+
+      const price = typeof r.price === 'number' ? r.price : Number(String(r.price ?? '').replace(/[^0-9.]/g, ''));
+      if (Number.isFinite(price) && String(r.price ?? '') !== '') {
+        this.sortedPrices.push({ price, idx: i });
+      }
+
+      const text = `${r.name || r.dish || r.title || ''} ${cat} ${brand} ${sku}`;
+      const seen = new Set();
+      for (const tok of tokenizeSimple(text)) {
+        const norm = normalizeToken(tok);
+        if (tok.length >= 2 && !seen.has(tok)) {
+          seen.add(tok);
+          addPosting(this.postings, tok, i);
+        }
+        if (norm.length >= 2 && !seen.has(norm)) {
+          seen.add(norm);
+          addPosting(this.postings, norm, i);
+        }
+      }
+    }
+
+    this.sortedPrices.sort((a, b) => a.price - b.price);
+    this.buildMs = Date.now() - start;
+    return this;
+  }
+
+  /**
+   * Returns a narrowed candidate record subset using SKU / price range /
+   * brand / category postings. Falls back cleanly to null (caller scans full
+   * array) when no selective index filter applies or when query tokens may
+   * need substring matching.
+   */
+  narrowCandidates(params = {}) {
+    if (!this.records.length) return [];
+
+    // 1. O(1) exact SKU lookup
+    if (params.sku) {
+      const idx = this.bySku.get(String(params.sku).trim().toLowerCase());
+      return idx !== undefined ? [this.records[idx]] : [];
+    }
+
+    const sets = [];
+
+    // 2. O(log n) sorted price-range narrowing
+    const hasMin = params.minPrice !== null && params.minPrice !== undefined && params.minPrice !== '' && Number.isFinite(Number(params.minPrice));
+    const hasMax = params.maxPrice !== null && params.maxPrice !== undefined && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice));
+    if ((hasMin || hasMax) && this.sortedPrices.length > 0) {
+      const lo = hasMin
+        ? (params.minPriceInclusive === false ? upperBound(this.sortedPrices, Number(params.minPrice)) : lowerBound(this.sortedPrices, Number(params.minPrice)))
+        : 0;
+      const hi = hasMax
+        ? (params.maxPriceInclusive === false ? lowerBound(this.sortedPrices, Number(params.maxPrice)) : upperBound(this.sortedPrices, Number(params.maxPrice)))
+        : this.sortedPrices.length;
+      const span = hi - lo;
+      // Only materialize range slice when it meaningfully shrinks the dataset
+      if (span <= this.records.length * 0.65) {
+        const rangeIndices = [];
+        for (let i = lo; i < hi; i++) rangeIndices.push(this.sortedPrices[i].idx);
+        sets.push(rangeIndices);
+      }
+    }
+
+    // 3. Exact brand lookup (only when exact match exists)
+    if (params.brand) {
+      const list = this.byBrand.get(String(params.brand).trim().toLowerCase());
+      if (list && list.length <= this.records.length * 0.65) {
+        sets.push(list);
+      }
+    }
+
+    // 4. Token posting intersection for selective query words
+    if (params.query) {
+      const tokens = tokenizeSimple(params.query).filter(t => t.length >= 3);
+      for (const tok of tokens) {
+        const norm = normalizeToken(tok);
+        const p = this.postings.get(tok) || this.postings.get(norm);
+        if (p && p.length > 0 && p.length <= this.records.length * 0.5) {
+          sets.push(p);
+          break;
+        }
+      }
+    }
+
+    if (!sets.length) return null; // caller does normal scan
+
+    // Pick smallest candidate set first, intersect with any remaining sets
+    sets.sort((a, b) => a.length - b.length);
+    let current = sets[0];
+    for (let s = 1; s < sets.length; s++) {
+      const allow = new Set(sets[s]);
+      current = current.filter(i => allow.has(i));
+      if (!current.length) return [];
+    }
+
+    return current.map(i => this.records[i]);
+  }
+}
+
+module.exports = { CatalogIndex, lowerBound, upperBound };

@@ -16,7 +16,10 @@ class KnowledgeIndex {
     this.documents = [];
     this.bm25 = new BM25Index();
     this.vectors = []; // parallel Float32Array[] when smart mode ready
+    this.docVecCache = new Map(); // docHash -> Float32Array (incremental re-embedding!)
     this.vectorHash = '';
+    this.version = 0;
+    this.updatedAt = null;
     this.lastBuildMs = 0;
   }
 
@@ -83,11 +86,16 @@ class KnowledgeIndex {
     if (hash === this.contentHash) return false;
 
     const start = Date.now();
-    this.documents = docs;
-    this.bm25.addDocuments(docs);
+    this.documents = docs.map(d => ({
+      ...d,
+      docHash: crypto.createHash('sha256').update(`${d.title || ''}\n${d.text || ''}`).digest('hex').slice(0, 16)
+    }));
+    this.bm25.addDocuments(this.documents);
     this.contentHash = hash;
     this.vectors = [];
     this.vectorHash = '';
+    this.version += 1;
+    this.updatedAt = new Date().toISOString();
     this.lastBuildMs = Date.now() - start;
     return true;
   }
@@ -98,10 +106,38 @@ class KnowledgeIndex {
     const ready = await this.embeddingService.ensureLoaded({ allowDownload: false });
     if (!ready) return false;
 
-    const texts = this.documents.map(d => `${d.title}. ${d.text}`);
-    const vecs = await this.embeddingService.embed(texts, 'passage');
-    if (!vecs || vecs.length !== this.documents.length) return false;
-    this.vectors = vecs;
+    // Incremental indexing: reuse cached vectors for unchanged documents!
+    const missing = [];
+    const missingIdx = [];
+    const out = new Array(this.documents.length);
+    for (let i = 0; i < this.documents.length; i++) {
+      const d = this.documents[i];
+      const cached = this.docVecCache.get(d.docHash);
+      if (cached) {
+        out[i] = cached;
+      } else {
+        missing.push(`${d.title}. ${d.text}`);
+        missingIdx.push(i);
+      }
+    }
+
+    if (missing.length > 0) {
+      const vecs = await this.embeddingService.embed(missing, 'passage');
+      if (!vecs || vecs.length !== missing.length) return false;
+      for (let j = 0; j < missingIdx.length; j++) {
+        const idx = missingIdx[j];
+        out[idx] = vecs[j];
+        this.docVecCache.set(this.documents[idx].docHash, vecs[j]);
+      }
+    }
+
+    // Prune stale hashes from deleted documents
+    const activeHashes = new Set(this.documents.map(d => d.docHash));
+    for (const k of [...this.docVecCache.keys()]) {
+      if (!activeHashes.has(k)) this.docVecCache.delete(k);
+    }
+
+    this.vectors = out;
     this.vectorHash = this.contentHash;
     return true;
   }

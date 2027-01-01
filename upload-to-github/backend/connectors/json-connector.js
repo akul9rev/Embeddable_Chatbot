@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { BaseConnector, tokenizeSimple, projectRecord } = require('./base-connector');
+const { CatalogIndex } = require('./catalog-index');
 
 const ALLOWED_DATA_ROOT = path.resolve(__dirname, '..', '..', 'data');
 
@@ -300,19 +301,35 @@ function filterRecords(records, params = {}, connector, context = {}) {
 class JsonConnector extends BaseConnector {
   constructor(def = {}) {
     super({ ...def, type: 'json' });
+    this._fileCache = null; // { fingerprint, records, index } — file-backed ONLY, invalidated on mtime+size!
+  }
+
+  _loadFileWithIndex() {
+    const safePath = resolveSafeLocalPath(this.settings.filePath);
+    if (!fs.existsSync(safePath)) throw new Error('JSON dataset file not found.');
+    const stat = fs.statSync(safePath);
+    const fingerprint = `${safePath}::${stat.mtimeMs}::${stat.size}`;
+    if (this._fileCache && this._fileCache.fingerprint === fingerprint) {
+      return this._fileCache;
+    }
+    const parsed = JSON.parse(fs.readFileSync(safePath, 'utf8'));
+    let records;
+    if (Array.isArray(parsed)) records = parsed;
+    else if (parsed && typeof parsed === 'object' && this.settings.rootKey && Array.isArray(parsed[this.settings.rootKey])) {
+      records = parsed[this.settings.rootKey];
+    } else {
+      throw new Error('JSON dataset must be an array of records.');
+    }
+    const index = records.length >= 200 ? new CatalogIndex(fingerprint).build(records, fingerprint) : null;
+    this._fileCache = { fingerprint, records, index };
+    return this._fileCache;
   }
 
   loadRecords() {
+    // Always return live in-memory settings.records without stale caching!
     if (Array.isArray(this.settings.records)) return this.settings.records;
     if (this.settings.filePath) {
-      const safePath = resolveSafeLocalPath(this.settings.filePath);
-      if (!fs.existsSync(safePath)) throw new Error('JSON dataset file not found.');
-      const parsed = JSON.parse(fs.readFileSync(safePath, 'utf8'));
-      if (Array.isArray(parsed)) return parsed;
-      if (parsed && typeof parsed === 'object' && this.settings.rootKey && Array.isArray(parsed[this.settings.rootKey])) {
-        return parsed[this.settings.rootKey];
-      }
-      throw new Error('JSON dataset must be an array of records.');
+      return this._loadFileWithIndex().records;
     }
     return [];
   }
@@ -331,7 +348,17 @@ class JsonConnector extends BaseConnector {
     const access = this.assertCustomerAccess(context);
     if (!access.ok) return access;
 
-    const rows = this.loadRecords();
+    let rows;
+    if (Array.isArray(this.settings.records)) {
+      rows = this.settings.records;
+    } else if (this.settings.filePath) {
+      const loaded = this._loadFileWithIndex();
+      // Narrow using inverted/sorted-price index on larger file-backed catalogs
+      const narrowed = loaded.index ? loaded.index.narrowCandidates(params) : null;
+      rows = narrowed !== null ? narrowed : loaded.records;
+    } else {
+      rows = [];
+    }
     const { records, totalMatched } = filterRecords(rows, params, this, context);
     return {
       ok: true,

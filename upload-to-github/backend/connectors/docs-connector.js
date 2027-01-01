@@ -2,11 +2,13 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { BaseConnector, tokenizeSimple } = require('./base-connector');
 const { resolveSafeLocalPath } = require('./json-connector');
 
 const CHUNK_SIZE = 700;
 const CHUNK_OVERLAP = 120;
+const MAX_PARENT_CHARS = 1600;
 
 const DOC_STOP_WORDS = new Set([
   'the', 'is', 'at', 'which', 'on', 'a', 'an', 'and', 'or', 'to', 'of', 'in',
@@ -15,29 +17,52 @@ const DOC_STOP_WORDS = new Set([
   'that', 'from', 'by', 'as', 'be', 'will', 'work', 'works'
 ]);
 
-function splitIntoChunks(text, sourceLabel = 'Document') {
+function splitIntoChunks(text, sourceLabel = 'Document', { version = '1' } = {}) {
   const raw = String(text || '').replace(/\r\n/g, '\n').trim();
   if (!raw) return [];
 
-  // Prefer section splits on Markdown headings so passages stay coherent
+  // Parent-child contextual chunking: split on Markdown headings for coherent
+  // parent sections, slice oversized sections into overlapping child chunks,
+  // and deduplicate identical normalized chunks.
   const sections = raw.split(/\n(?=#{1,3}\s+)/);
   const chunks = [];
+  const seenHashes = new Set();
 
-  for (const sec of sections) {
+  for (let secIdx = 0; secIdx < sections.length; secIdx += 1) {
+    const sec = sections[secIdx];
     const headingMatch = sec.match(/^#{1,3}\s+([^\n]+)/);
     const heading = headingMatch ? headingMatch[1].trim() : '';
     const cleaned = sec.replace(/\s+/g, ' ').trim();
     if (!cleaned) continue;
 
+    const parentId = `${sourceLabel}::sec_${secIdx}`;
+    const parentText = cleaned.slice(0, MAX_PARENT_CHARS);
+
+    const pushUnique = (sliceText, chunkIdx) => {
+      const normHash = crypto.createHash('sha256').update(sliceText.toLowerCase()).digest('hex').slice(0, 16);
+      if (seenHashes.has(normHash)) return;
+      seenHashes.add(normHash);
+      chunks.push({
+        text: sliceText,
+        heading,
+        source: sourceLabel,
+        parentId,
+        parentText,
+        chunkIndex: chunkIdx,
+        version: String(version)
+      });
+    };
+
     if (cleaned.length <= CHUNK_SIZE) {
-      chunks.push({ text: cleaned, heading, source: sourceLabel });
+      pushUnique(cleaned, 0);
       continue;
     }
 
     let start = 0;
+    let cIdx = 0;
     while (start < cleaned.length && chunks.length < 200) {
       const slice = cleaned.slice(start, start + CHUNK_SIZE).trim();
-      if (slice) chunks.push({ text: slice, heading, source: sourceLabel });
+      if (slice) pushUnique(slice, cIdx++);
       if (start + CHUNK_SIZE >= cleaned.length) break;
       start += CHUNK_SIZE - CHUNK_OVERLAP;
     }

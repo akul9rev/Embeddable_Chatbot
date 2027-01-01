@@ -198,9 +198,37 @@ async function discoverPostgresSchema({ connectionString, connectionStringEnv, s
   }
 }
 
+function suggestRecommendedIndexes(schema = {}) {
+  const recommendations = [];
+  const tables = Array.isArray(schema.tables) ? schema.tables : [];
+  for (const t of tables) {
+    if (t.kind === 'view') continue;
+    const approx = Number(t.approxRows) || 0;
+    if (approx > 0 && approx < 1000) continue;
+    const safeTable = String(t.name || '').replace(/[^a-zA-Z0-9_]/g, '');
+    if (!safeTable) continue;
+    for (const m of t.mappings || []) {
+      if (m.visibility !== 'public') continue;
+      const safeCol = String(m.sourceField || '').replace(/[^a-zA-Z0-9_]/g, '');
+      if (!safeCol) continue;
+      if (['sku', 'selling_price', 'category', 'brand', 'available_stock'].includes(m.semanticRole)) {
+        recommendations.push({
+          table: safeTable,
+          column: safeCol,
+          role: m.semanticRole,
+          reason: `Speeds up frequent ${m.semanticRole.replace(/_/g, ' ')} filtering and sorting on ~${approx || 'large'} rows.`,
+          suggestedSql: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_${safeTable}_${safeCol} ON "${safeTable}" ("${safeCol}");`
+        });
+      }
+    }
+  }
+  return recommendations;
+}
+
 module.exports = {
   inferSchemaFromRecords,
   discoverPostgresSchema,
+  suggestRecommendedIndexes,
   MAX_TABLES,
   MAX_COLUMNS_PER_TABLE
 };

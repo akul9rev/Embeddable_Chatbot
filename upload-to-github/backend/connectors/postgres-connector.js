@@ -44,6 +44,8 @@ class PostgresConnector extends BaseConnector {
     this.sizeColumn = String(this.settings.sizeColumn || '').trim();
     this.dateColumn = String(this.settings.dateColumn || '').trim();
     this.orderIdColumn = String(this.settings.orderIdColumn || '').trim();
+    this.cursorColumn = String(this.settings.cursorColumn || '').trim();
+    this.statementTimeoutMs = Math.min(15000, Math.max(500, Number(this.settings.statementTimeoutMs) || 3000));
     this.rejectUnauthorized = this.settings.rejectUnauthorized !== false;
     this.pool = null;
   }
@@ -166,15 +168,26 @@ class PostgresConnector extends BaseConnector {
       }
     }
 
+    // Optional keyset pagination cursor (avoids slow OFFSET on 1M–10M+ row tables)
+    if (params.afterCursor !== undefined && params.afterCursor !== null && params.afterCursor !== '' && this.cursorColumn) {
+      const cCol = assertSafeIdentifier(this.cursorColumn, this.allowedFields, 'cursorColumn');
+      where.push(`${quoteIdent(cCol)} > ${pushParam(params.afterCursor)}`);
+    }
+
     let orderBySql = '';
     if ((params.sortBy === 'price_asc' || params.sortBy === 'price_desc') && this.priceColumn) {
       const col = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
       orderBySql = ` ORDER BY ${quoteIdent(col)} ${params.sortBy === 'price_asc' ? 'ASC' : 'DESC'}`;
+    } else if (this.cursorColumn && params.afterCursor !== undefined) {
+      const cCol = assertSafeIdentifier(this.cursorColumn, this.allowedFields, 'cursorColumn');
+      orderBySql = ` ORDER BY ${quoteIdent(cCol)} ASC`;
     }
 
     const limit = Math.min(200, Math.max(1, Number(params.limit) || 6));
     const limitPh = pushParam(limit);
-    const sql = `SELECT ${sqlCols}, COUNT(*) OVER() AS _ec_total_matched FROM ${quoteIdent(table)}${where.length ? ' WHERE ' + where.join(' AND ') : ''}${orderBySql} LIMIT ${limitPh}`;
+    const includeTotal = params.includeTotalCount !== false;
+    const countExpr = includeTotal ? ', COUNT(*) OVER() AS _ec_total_matched' : '';
+    const sql = `SELECT ${sqlCols}${countExpr} FROM ${quoteIdent(table)}${where.length ? ' WHERE ' + where.join(' AND ') : ''}${orderBySql} LIMIT ${limitPh}`;
     return { sql, values };
   }
 
@@ -200,6 +213,7 @@ class PostgresConnector extends BaseConnector {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN READ ONLY');
+      await client.query(`SET LOCAL statement_timeout = '${Math.trunc(this.statementTimeoutMs)}ms'`);
       const result = await client.query(sql, values);
       await client.query('COMMIT');
       return result.rows;
