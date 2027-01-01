@@ -1,8 +1,10 @@
 'use strict';
 
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const { BaseConnector } = require('./base-connector');
 const { filterRecords, resolveSafeLocalPath } = require('./json-connector');
+const { CatalogIndex, getCachedCatalog, setCachedCatalog } = require('./catalog-index');
 
 function parseCsvRow(line) {
   const cols = [];
@@ -55,18 +57,42 @@ function parseCsvToRecords(csvText) {
 class CsvConnector extends BaseConnector {
   constructor(def = {}) {
     super({ ...def, type: 'csv' });
+    this._cache = null; // { fingerprint, records, index } — invalidated on content hash or file mtime+size!
   }
 
-  loadRecords() {
+  _loadWithIndex() {
     if (typeof this.settings.csvText === 'string') {
-      return parseCsvToRecords(this.settings.csvText);
+      const fp = `csv:${this.settings.csvText.length}:${crypto.createHash('sha256').update(this.settings.csvText).digest('hex').slice(0, 20)}`;
+      const cached = getCachedCatalog(fp);
+      if (cached) return { fingerprint: fp, ...cached };
+      const records = parseCsvToRecords(this.settings.csvText);
+      const index = records.length >= 20 ? new CatalogIndex(fp).build(records, fp) : null;
+      return { fingerprint: fp, ...setCachedCatalog(fp, records, index) };
     }
     if (this.settings.filePath) {
       const safePath = resolveSafeLocalPath(this.settings.filePath);
       if (!fs.existsSync(safePath)) throw new Error('CSV dataset file not found.');
-      return parseCsvToRecords(fs.readFileSync(safePath, 'utf8'));
+      const stat = fs.statSync(safePath);
+      const fp = `csvfile:${safePath}::${stat.mtimeMs}::${stat.size}`;
+      const cached = getCachedCatalog(fp);
+      if (cached) return { fingerprint: fp, ...cached };
+      const records = parseCsvToRecords(fs.readFileSync(safePath, 'utf8'));
+      const index = records.length >= 20 ? new CatalogIndex(fp).build(records, fp) : null;
+      return { fingerprint: fp, ...setCachedCatalog(fp, records, index) };
     }
-    return [];
+    return { fingerprint: '', records: [], index: null };
+  }
+
+  getIndex() {
+    try {
+      return this._loadWithIndex().index;
+    } catch {
+      return null;
+    }
+  }
+
+  loadRecords() {
+    return this._loadWithIndex().records;
   }
 
   async testConnection() {
@@ -87,7 +113,9 @@ class CsvConnector extends BaseConnector {
     const access = this.assertCustomerAccess(context);
     if (!access.ok) return access;
 
-    const rows = this.loadRecords();
+    const { records: allRows, index } = this._loadWithIndex();
+    const narrowed = index ? index.narrowCandidates(params) : null;
+    const rows = narrowed !== null ? narrowed : allRows;
     const { records, totalMatched } = filterRecords(rows, params, this, context);
     return {
       ok: true,

@@ -251,7 +251,9 @@ class AiOrchestrator {
           timings.modelMs += Date.now() - mStart;
 
           const candidateText = String(result.text || bufferedChunks.join('')).trim();
-          const knowledgeText = retrieval.hits.map(h => h.doc.text || '').join(' ');
+          const kb = config?.knowledgeBase || {};
+          const policyText = [kb.shippingPolicy, kb.returnPolicy, kb.refundPolicy, kb.discountPolicy, kb.hours, kb.pricing, kb.bookingInfo].filter(Boolean).join(' ');
+          const knowledgeText = [policyText, ...retrieval.hits.map(h => h.doc.text || '')].filter(Boolean).join(' ');
           const vStart = Date.now();
           const check = validateModelResponse(candidateText, {
             configId,

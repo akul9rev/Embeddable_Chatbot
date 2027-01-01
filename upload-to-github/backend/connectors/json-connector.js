@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { BaseConnector, tokenizeSimple, projectRecord } = require('./base-connector');
-const { CatalogIndex } = require('./catalog-index');
+const { CatalogIndex, getCachedCatalog, setCachedCatalog } = require('./catalog-index');
 
 const ALLOWED_DATA_ROOT = path.resolve(__dirname, '..', '..', 'data');
 
@@ -112,12 +112,19 @@ function extractProductTypeTokens(text) {
     .filter(t => t.length >= 3 && !/^\d+(?:\.\d+)?k?$/i.test(t) && !NOISE_WORDS.has(t));
 }
 
+function getRecordAvailabilityStatus(r) {
+  if (!r || typeof r !== 'object') return 'unknown';
+  const statusStr = String(r.status || r.availability || '').toLowerCase();
+  if (/\bpre[- ]?order\b/i.test(statusStr)) return 'preorder';
+  if (typeof r.inStock === 'boolean') return r.inStock ? 'in_stock' : 'out_of_stock';
+  if (typeof r.available === 'boolean') return r.available ? 'in_stock' : 'out_of_stock';
+  if (typeof r.stock === 'number' && Number.isFinite(r.stock)) return r.stock > 0 ? 'in_stock' : 'out_of_stock';
+  if (typeof r.quantity === 'number' && Number.isFinite(r.quantity)) return r.quantity > 0 ? 'in_stock' : 'out_of_stock';
+  return 'unknown';
+}
+
 function isInStockRecord(r) {
-  if (typeof r.inStock === 'boolean') return r.inStock;
-  if (typeof r.available === 'boolean') return r.available;
-  if (typeof r.stock === 'number') return r.stock > 0;
-  if (typeof r.quantity === 'number') return r.quantity > 0;
-  return true;
+  return getRecordAvailabilityStatus(r) === 'in_stock' || getRecordAvailabilityStatus(r) === 'unknown';
 }
 
 function filterRecords(records, params = {}, connector, context = {}) {
@@ -233,9 +240,12 @@ function filterRecords(records, params = {}, connector, context = {}) {
     rows = rows.filter(r => matchesPriceBounds(r.price, { minPrice: params.minPrice, minPriceInclusive: params.minPriceInclusive !== false }));
   }
 
-  // Inventory / availability filter
-  if (params.inStockOnly) {
-    rows = rows.filter(isInStockRecord);
+  // Explicit availabilityStatus filter: 'in_stock' | 'out_of_stock' | 'preorder' | 'unknown' | 'any'
+  const availStatus = params.availabilityStatus && params.availabilityStatus !== 'any'
+    ? String(params.availabilityStatus).toLowerCase()
+    : (params.inStockOnly ? 'in_stock' : 'any');
+  if (availStatus !== 'any') {
+    rows = rows.filter(r => getRecordAvailabilityStatus(r) === availStatus);
   }
 
   // Strict semantic keyword matching — NEVER silently drop unmatched product terms!
@@ -308,10 +318,9 @@ class JsonConnector extends BaseConnector {
     const safePath = resolveSafeLocalPath(this.settings.filePath);
     if (!fs.existsSync(safePath)) throw new Error('JSON dataset file not found.');
     const stat = fs.statSync(safePath);
-    const fingerprint = `${safePath}::${stat.mtimeMs}::${stat.size}`;
-    if (this._fileCache && this._fileCache.fingerprint === fingerprint) {
-      return this._fileCache;
-    }
+    const fingerprint = `jsonfile:${safePath}::${stat.mtimeMs}::${stat.size}`;
+    const cached = getCachedCatalog(fingerprint);
+    if (cached) return { fingerprint, ...cached };
     const parsed = JSON.parse(fs.readFileSync(safePath, 'utf8'));
     let records;
     if (Array.isArray(parsed)) records = parsed;
@@ -320,9 +329,17 @@ class JsonConnector extends BaseConnector {
     } else {
       throw new Error('JSON dataset must be an array of records.');
     }
-    const index = records.length >= 200 ? new CatalogIndex(fingerprint).build(records, fingerprint) : null;
-    this._fileCache = { fingerprint, records, index };
-    return this._fileCache;
+    const index = records.length >= 20 ? new CatalogIndex(fingerprint).build(records, fingerprint) : null;
+    return { fingerprint, ...setCachedCatalog(fingerprint, records, index) };
+  }
+
+  getIndex() {
+    // Never return a cached index for dynamic in-memory `settings.records` arrays!
+    if (Array.isArray(this.settings.records)) return null;
+    if (this.settings.filePath) {
+      try { return this._loadFileWithIndex().index; } catch { return null; }
+    }
+    return null;
   }
 
   loadRecords() {
@@ -381,6 +398,7 @@ module.exports = {
   matchesPriceBounds,
   singularize,
   extractProductTypeTokens,
+  getRecordAvailabilityStatus,
   KNOWN_CATEGORY_ALIASES,
   ALLOWED_DATA_ROOT
 };

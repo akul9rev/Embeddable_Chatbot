@@ -1413,21 +1413,20 @@
     document.getElementById('wiz-publish-btn').addEventListener('click', async () => {
       try {
         const cfg = finalizeWizConfig();
-        // Publish & validate config FIRST so a rejected config never leaves an orphaned spreadsheet connector!
-        await api(`/api/admin/configs/${encodeURIComponent(cfg.id)}/publish`, { method: 'POST', body: JSON.stringify({ config: cfg, note: 'Published via Simple Onboarding Wizard' }) });
-        if (wizSheetCsv) {
-          await api('/api/understanding/spreadsheet', {
-            method: 'POST',
-            body: JSON.stringify({
-              configId: cfg.id,
+        // Single atomic request: validates spreadsheet + rules BEFORE mutating config, rolls back on failure!
+        const payload = {
+          config: cfg,
+          note: 'Published via Simple Onboarding Wizard',
+          ...(wizSheetCsv ? {
+            spreadsheet: {
               sourceName: cfg.businessName || cfg.id,
               csvText: wizSheetCsv,
               mappings: wizSheetMappings,
-              rules: wizSheetRules,
-              saveAsConnector: true
-            })
-          });
-        }
+              rules: wizSheetRules
+            }
+          } : {})
+        };
+        await api(`/api/admin/configs/${encodeURIComponent(cfg.id)}/publish`, { method: 'POST', body: JSON.stringify(payload) });
         resetWizDraftState();
         const sumRes = await api('/api/understanding/summary', { method: 'POST', body: JSON.stringify({ configId: cfg.id }) });
         const cl = (sumRes.summary?.checklist || []).map(c => `<span class="badge ${c.status === 'connected' ? 'ok' : (c.status === 'missing' ? 'warn' : '')}" style="margin:2px;">${esc(c.label)}: ${esc(c.status)}</span>`).join('');

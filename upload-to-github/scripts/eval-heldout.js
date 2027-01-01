@@ -19,7 +19,8 @@
 const os = require('node:os');
 const { performance } = require('node:perf_hooks');
 const { routeWithDeterministicAgent } = require('../backend/agent/tool-router');
-const { CatalogIndex } = require('../backend/connectors/catalog-index');
+const { CatalogIndex, clearSharedCatalogCache } = require('../backend/connectors/catalog-index');
+const { CsvConnector } = require('../backend/connectors/csv-connector');
 const { HybridRetriever } = require('../backend/intelligence/hybrid-retriever');
 const { KnowledgeIndex } = require('../backend/intelligence/knowledge-index');
 const { percentile } = require('../backend/ai/latency-metrics');
@@ -98,16 +99,28 @@ async function runHeldOutEval() {
     }
   }
 
-  // Hybrid retrieval Recall@2 / Precision@1 on unseen SaaS docs
+  // Hybrid retrieval Recall@2 / Precision@1 across 16 diverse unseen docs (SaaS, travel, clinic, real estate)
   const retriever = new HybridRetriever(null);
   const saasCfg = {
-    id: 'heldout-saas',
+    id: 'heldout-multi-domain',
     knowledgeBase: {
       faqs: [
         { id: 'f1', question: 'How do I rotate API tokens?', answer: 'Open Workspace Security and click Rotate Token.' },
         { id: 'f2', question: 'Do you offer annual billing discounts?', answer: 'Annual plans include a 20% discount.' },
         { id: 'f3', question: 'Where is customer data hosted?', answer: 'EU Frankfurt or US East regions.' },
-        { id: 'f4', question: 'How do I configure SAML SSO?', answer: 'Upload your IdP metadata XML under Enterprise Auth.' }
+        { id: 'f4', question: 'How do I configure SAML SSO?', answer: 'Upload your IdP metadata XML under Enterprise Auth.' },
+        { id: 'f5', question: 'What is your baggage allowance for flights?', answer: 'Economy allows 15 kg checked baggage and 7 kg cabin.' },
+        { id: 'f6', question: 'Can I cancel my hotel booking free?', answer: 'Free cancellation up to 48 hours before check-in.' },
+        { id: 'f7', question: 'Do you provide airport pickup transfers?', answer: 'Yes, private sedan pickup is available for ₹1,800.' },
+        { id: 'f8', question: 'Are travel visas included in tour packages?', answer: 'Visa fees are billed separately unless noted.' },
+        { id: 'f9', question: 'Do you accept dental insurance plans?', answer: 'We accept major PPO plans and submit claims directly.' },
+        { id: 'f10', question: 'How early should I arrive for an MRI scan?', answer: 'Please arrive 20 minutes before your scheduled slot.' },
+        { id: 'f11', question: 'Are pediatric vaccinations available on Saturdays?', answer: 'Yes, Saturdays from 9 AM to 1 PM by appointment.' },
+        { id: 'f12', question: 'How can I request my lab report PDF?', answer: 'Reports are emailed within 24 hours via the patient portal.' },
+        { id: 'f13', question: 'What is the security deposit for 2BHK apartments?', answer: 'Two months of base rent, refundable upon move-out.' },
+        { id: 'f14', question: 'Are pets permitted in Skyview Residency?', answer: 'Small pets under 15 kg are allowed with society registration.' },
+        { id: 'f15', question: 'How is monthly maintenance calculated?', answer: 'Maintenance is ₹4.50 per sq ft per month.' },
+        { id: 'f16', question: 'Can I schedule a virtual property tour?', answer: 'Yes, live video walkthroughs run Monday through Saturday.' }
       ]
     }
   };
@@ -115,7 +128,19 @@ async function runHeldOutEval() {
     { q: 'rotate api token', expectId: 'f1' },
     { q: 'annual discount billing', expectId: 'f2' },
     { q: 'data residency frankfurt', expectId: 'f3' },
-    { q: 'saml single sign on xml', expectId: 'f4' }
+    { q: 'saml single sign on xml', expectId: 'f4' },
+    { q: 'baggage allowance checked cabin', expectId: 'f5' },
+    { q: 'cancel hotel booking', expectId: 'f6' },
+    { q: 'airport pickup transfer', expectId: 'f7' },
+    { q: 'visa included tour package', expectId: 'f8' },
+    { q: 'dental insurance ppo', expectId: 'f9' },
+    { q: 'arrive early mri scan', expectId: 'f10' },
+    { q: 'pediatric vaccination saturday', expectId: 'f11' },
+    { q: 'lab report pdf email', expectId: 'f12' },
+    { q: 'security deposit 2bhk apartment', expectId: 'f13' },
+    { q: 'pets allowed skyview residency', expectId: 'f14' },
+    { q: 'monthly maintenance per sq ft', expectId: 'f15' },
+    { q: 'virtual video property tour', expectId: 'f16' }
   ];
   let recallHits = 0;
   let precision1Hits = 0;
@@ -171,6 +196,35 @@ async function runHeldOutEval() {
   for (const s of scaleRows) {
     console.log(`  ${String(s.size).padStart(7)} rows | build ${String(s.buildMs).padStart(7)}ms | p50 ${String(s.p50Ms).padStart(5)}ms | p95 ${String(s.p95Ms).padStart(5)}ms | RSS ${s.rssMb} MB`);
   }
+
+  // Real 9,999-row CsvConnector end-to-end router benchmark WITH CatalogIndex instrumentation!
+  clearSharedCatalogCache();
+  const csvLines = ['sku,name,category,price,stock'];
+  for (let i = 0; i < 9999; i++) {
+    csvLines.push(`BULK-${i},Lamp Model ${i},lamps,${500 + (i % 600)},${i % 5}`);
+  }
+  const bulkCsv = new CsvConnector({
+    id: 'bulk-9999',
+    name: 'Bulk 9999 CSV',
+    capability: 'products',
+    priority: 10,
+    settings: { csvText: csvLines.join('\n') }
+  });
+  const warmIdx = bulkCsv.getIndex();
+  const e2eQs = [
+    ['Exact product lookup', 'How much is Lamp Model 9998?'],
+    ['SKU lookup', 'Price of BULK-9997?'],
+    ['Price filter', 'Show lamps under ₹550'],
+    ['Out-of-stock count', 'How many lamps are out of stock?'],
+    ['In-stock count', 'How many lamps are in stock?']
+  ];
+  console.log('\n=== Full Router Benchmark (9,999-row CSV, CatalogIndex active) ===');
+  for (const [label, q] of e2eQs) {
+    const t0 = performance.now();
+    await routeWithDeterministicAgent(q, [bulkCsv], {});
+    console.log(`  ${label.padEnd(22)} ${(performance.now() - t0).toFixed(2).padStart(6)}ms`);
+  }
+  console.log(`  Index stats: tokenLookupCalls=${warmIdx.stats.tokenLookupCalls}, narrowCalls=${warmIdx.stats.narrowCalls}, skuHits=${warmIdx.stats.skuHits}`);
 
   if (passed !== cases.length || recallHits !== ragCases.length) {
     process.exit(1);

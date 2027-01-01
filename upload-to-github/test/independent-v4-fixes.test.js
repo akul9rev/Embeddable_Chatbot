@@ -313,8 +313,7 @@ describe('P1-8 & P1-10: Dashboard rule isolation & atomic publish order', () => 
     const publishHandlerStart = html.indexOf("document.getElementById('wiz-publish-btn').addEventListener");
     assert.ok(publishHandlerStart > 0);
     const snippet = html.slice(publishHandlerStart, publishHandlerStart + 900);
-    const publishCallPos = snippet.indexOf('/publish');
-    const sheetSavePos = snippet.indexOf('/api/understanding/spreadsheet');
-    assert.ok(publishCallPos > 0 && sheetSavePos > 0 && publishCallPos < sheetSavePos, 'Expected /publish to execute before saving spreadsheet connector');
+    assert.match(snippet, /spreadsheet:/, 'Expected atomic publish payload to include spreadsheet');
+    assert.match(snippet, /\/publish/, 'Expected single atomic /publish call');
   });
 });

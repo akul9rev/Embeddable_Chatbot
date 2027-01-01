@@ -150,10 +150,20 @@ class PostgresConnector extends BaseConnector {
       }
     }
 
-    if (params.inStockOnly) {
+    // Availability status filter ('in_stock' | 'out_of_stock' | 'preorder' | 'any')
+    const availStatus = params.availabilityStatus && params.availabilityStatus !== 'any'
+      ? String(params.availabilityStatus).toLowerCase()
+      : (params.inStockOnly ? 'in_stock' : 'any');
+    if (availStatus === 'in_stock') {
       if (!this.stockColumn) throw new Error('UNSUPPORTED_FILTER: inStockOnly');
       const col = assertSafeIdentifier(this.stockColumn, this.allowedFields, 'stockColumn');
       where.push(`${quoteIdent(col)} > 0`);
+    } else if (availStatus === 'out_of_stock') {
+      if (!this.stockColumn) throw new Error('UNSUPPORTED_FILTER: out_of_stock');
+      const col = assertSafeIdentifier(this.stockColumn, this.allowedFields, 'stockColumn');
+      where.push(`${quoteIdent(col)} <= 0`);
+    } else if (availStatus === 'preorder') {
+      throw new Error('UNSUPPORTED_FILTER: preorder');
     }
 
     if (params.query && this.searchableColumns.length > 0) {
@@ -168,23 +178,39 @@ class PostgresConnector extends BaseConnector {
       }
     }
 
-    // Optional keyset pagination cursor (avoids slow OFFSET on 1M–10M+ row tables).
-    // Refuse incompatible sortBy values that would break cursor ordering guarantees.
-    const hasCursor = params.afterCursor !== undefined && params.afterCursor !== null && params.afterCursor !== '' && Boolean(this.cursorColumn);
-    if (hasCursor && (params.sortBy === 'price_asc' || params.sortBy === 'price_desc') && this.priceColumn !== this.cursorColumn) {
-      throw new Error('UNSUPPORTED_FILTER: afterCursor cannot be combined with sortBy on a different column');
-    }
-    if (hasCursor) {
-      const cCol = assertSafeIdentifier(this.cursorColumn, this.allowedFields, 'cursorColumn');
-      where.push(`${quoteIdent(cCol)} > ${pushParam(params.afterCursor)}`);
-    }
+    // Direction-aware keyset pagination with unique tie-breaker column!
+    //   - `sortBy: 'price_asc'`  -> `("price", "id") > ($1, $2) ORDER BY "price" ASC, "id" ASC`
+    //   - `sortBy: 'price_desc'` -> `("price", "id") < ($1, $2) ORDER BY "price" DESC, "id" DESC`
+    //   - scalar `afterCursor`   -> `"cursorCol" > $1 ORDER BY "cursorCol" ASC`
+    const isPriceSort = (params.sortBy === 'price_asc' || params.sortBy === 'price_desc') && Boolean(this.priceColumn);
+    const sortDir = params.sortBy === 'price_desc' ? 'DESC' : 'ASC';
+    const cmpOp = sortDir === 'DESC' ? '<' : '>';
+    const rawCursor = params.afterCursor;
+    const hasCursor = rawCursor !== undefined && rawCursor !== null && rawCursor !== '' && Boolean(this.cursorColumn);
 
     let orderBySql = '';
-    if ((params.sortBy === 'price_asc' || params.sortBy === 'price_desc') && this.priceColumn) {
-      const col = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
-      orderBySql = ` ORDER BY ${quoteIdent(col)} ${params.sortBy === 'price_asc' ? 'ASC' : 'DESC'}`;
+    if (isPriceSort) {
+      const pCol = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
+      if (hasCursor) {
+        const idCol = assertSafeIdentifier(this.cursorColumn, this.allowedFields, 'cursorColumn');
+        if (typeof rawCursor === 'object' && rawCursor.value !== undefined && rawCursor.tieBreaker !== undefined) {
+          const vPh = pushParam(rawCursor.value);
+          const tPh = pushParam(rawCursor.tieBreaker);
+          where.push(`(${quoteIdent(pCol)}, ${quoteIdent(idCol)}) ${cmpOp} (${vPh}, ${tPh})`);
+        } else {
+          // Scalar cursor on a non-unique price column cannot safely distinguish duplicate prices
+          throw new Error('UNSUPPORTED_FILTER: afterCursor on price sort requires { value, tieBreaker }');
+        }
+        orderBySql = ` ORDER BY ${quoteIdent(pCol)} ${sortDir}, ${quoteIdent(idCol)} ${sortDir}`;
+      } else {
+        orderBySql = this.cursorColumn
+          ? ` ORDER BY ${quoteIdent(pCol)} ${sortDir}, ${quoteIdent(assertSafeIdentifier(this.cursorColumn, this.allowedFields, 'cursorColumn'))} ${sortDir}`
+          : ` ORDER BY ${quoteIdent(pCol)} ${sortDir}`;
+      }
     } else if (hasCursor) {
       const cCol = assertSafeIdentifier(this.cursorColumn, this.allowedFields, 'cursorColumn');
+      const scalarVal = typeof rawCursor === 'object' ? rawCursor.tieBreaker ?? rawCursor.value : rawCursor;
+      where.push(`${quoteIdent(cCol)} > ${pushParam(scalarVal)}`);
       orderBySql = ` ORDER BY ${quoteIdent(cCol)} ASC`;
     }
 

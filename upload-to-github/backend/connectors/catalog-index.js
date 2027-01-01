@@ -54,7 +54,9 @@ class CatalogIndex {
     this.byBrand = new Map(); // brandLower -> number[]
     this.postings = new Map(); // token -> number[]
     this.sortedPrices = []; // { price: number, idx: number }[]
+    this.sortedNames = []; // { idx, name, nameLow, len }[] sorted longest-first
     this.buildMs = 0;
+    this.stats = { skuHits: 0, narrowCalls: 0, tokenLookupCalls: 0 };
   }
 
   build(records = [], fingerprint = '') {
@@ -66,6 +68,7 @@ class CatalogIndex {
     this.byBrand.clear();
     this.postings.clear();
     this.sortedPrices = [];
+    this.sortedNames = [];
 
     const addPosting = (map, key, idx) => {
       if (!key) return;
@@ -93,6 +96,11 @@ class CatalogIndex {
       const brand = String(r.brand || '').trim().toLowerCase();
       if (brand) addPosting(this.byBrand, brand, i);
 
+      const nameStr = String(r.name || r.dish || r.title || '').trim();
+      if (nameStr.length >= 3) {
+        this.sortedNames.push({ idx: i, name: nameStr, nameLow: nameStr.toLowerCase(), len: nameStr.length });
+      }
+
       const rawPrice = r.price;
       const priceStr = rawPrice === null || rawPrice === undefined ? '' : String(rawPrice).replace(/[^0-9.]/g, '');
       const price = typeof rawPrice === 'number'
@@ -118,21 +126,62 @@ class CatalogIndex {
     }
 
     this.sortedPrices.sort((a, b) => a.price - b.price);
+    this.sortedNames.sort((a, b) => b.len - a.len);
     this.buildMs = Date.now() - start;
     return this;
   }
 
   /**
+   * Returns candidate records whose name/SKU/brand matches at least one rare
+   * informative token from the user's message — drops 9,999-row linear name
+   * scans down to a handful of candidates in sub-millisecond time!
+   */
+  findCandidatesForText(text) {
+    this.stats.tokenLookupCalls += 1;
+    if (!this.records.length) return [];
+    const tokens = tokenizeSimple(text)
+      .filter(t => t.length >= 2)
+      .map(t => [t, normalizeToken(t)])
+      .flat();
+    const uniqueToks = [...new Set(tokens)];
+    if (!uniqueToks.length) return [];
+
+    // Collect posting lists sorted smallest-first; stop once we have strong rare hits
+    const postingLists = [];
+    for (const tok of uniqueToks) {
+      const list = this.postings.get(tok);
+      if (list && list.length > 0) postingLists.push({ tok, list });
+    }
+    if (!postingLists.length) return [];
+
+    // Pick tokens that actually narrow the catalog (intersecting multi-token rare hits
+    // when available, or union of rare tokens for comparisons like "Lamp 1 and Lamp 9998"!)
+    const rareIds = new Set();
+    for (const { list } of postingLists) {
+      // Skip ubiquitous stopwords / generic category words that match > 50% of catalog
+      if (list.length > Math.max(25, this.records.length * 0.5)) continue;
+      for (const idx of list) rareIds.add(idx);
+    }
+    if (rareIds.size > 0) {
+      return [...rareIds].map(i => this.records[i]);
+    }
+    // Fallback: smallest posting list when every token was common (e.g. short catalog)
+    postingLists.sort((a, b) => a.list.length - b.list.length);
+    return postingLists[0].list.slice(0, 200).map(i => this.records[i]);
+  }
+
+  /**
    * Returns a narrowed candidate record subset using SKU / price range /
-   * brand / category postings. Falls back cleanly to null (caller scans full
-   * array) when no selective index filter applies or when query tokens may
-   * need substring matching.
+   * brand postings. Falls back cleanly to null (caller scans full array) when
+   * no selective index filter applies.
    */
   narrowCandidates(params = {}) {
+    this.stats.narrowCalls += 1;
     if (!this.records.length) return [];
 
     // 1. O(1) exact SKU lookup
     if (params.sku) {
+      this.stats.skuHits += 1;
       const idx = this.bySku.get(String(params.sku).trim().toLowerCase());
       return idx !== undefined ? [this.records[idx]] : [];
     }
@@ -185,4 +234,36 @@ class CatalogIndex {
   }
 }
 
-module.exports = { CatalogIndex, lowerBound, upperBound };
+const _sharedIndexCache = new Map(); // fingerprint -> { records, index } (bounded, static/file-backed ONLY!)
+const MAX_SHARED_INDEXES = 32;
+
+function getCachedCatalog(fingerprint) {
+  const entry = _sharedIndexCache.get(fingerprint);
+  if (!entry) return null;
+  // Refresh LRU order
+  _sharedIndexCache.delete(fingerprint);
+  _sharedIndexCache.set(fingerprint, entry);
+  return entry;
+}
+
+function setCachedCatalog(fingerprint, records, index) {
+  if (_sharedIndexCache.has(fingerprint)) _sharedIndexCache.delete(fingerprint);
+  while (_sharedIndexCache.size >= MAX_SHARED_INDEXES) {
+    _sharedIndexCache.delete(_sharedIndexCache.keys().next().value);
+  }
+  _sharedIndexCache.set(fingerprint, { records, index });
+  return { records, index };
+}
+
+function clearSharedCatalogCache() {
+  _sharedIndexCache.clear();
+}
+
+module.exports = {
+  CatalogIndex,
+  lowerBound,
+  upperBound,
+  getCachedCatalog,
+  setCachedCatalog,
+  clearSharedCatalogCache
+};

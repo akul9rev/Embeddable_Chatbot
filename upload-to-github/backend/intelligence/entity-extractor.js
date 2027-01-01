@@ -318,7 +318,9 @@ function extractEntities(text) {
     asksCheaper: /\b(anything\s+cheaper|cheaper\s+option|lower\s+price|thoda\s+sasta|aur\s+sasta|sasta\s+dikhao|less\s+expensive)\b/i.test(normalized),
     asksInStockOnly: /\b(?:in\s+stock\s+only|only\s+in\s+stock|only\s+available|available\s+only|available\s+products?\s+only|available\s+now|currently\s+available|ready\s+to\s+ship|exclude\s+sold\s+out|sirf\s+available|cheapest\s+in\s+stock|most\s+expensive\s+in\s+stock|show\s+(?:me\s+)?(?:only\s+)?(?:in\s+stock|available))\b/i.test(normalized)
       || (/\b(?:in\s+stock|available)\s+(?:jackets?|coats?|tees?|trousers?|knits?|bags?|shoes?|items?|products?|lamps?|dishes?|books?|desks?|chairs?|monitors?|laptops?)\b/i.test(normalized) && !/^(?:is|are)\s+/i.test(normalized)),
-    asksStock: /\b(in\s+stock|out\s+of\s+stock|stock|inventory|available|availability|stock\s+mein|milega|mil\s+jayega|उपलब्ध)\b/i.test(normalized),
+    asksOutOfStockOnly: (/\b(?:out\s+of\s+stock|sold\s+out|unavailable|zero\s+stock|not\s+in\s+stock|not\s+available|stock\s+khatam)\b/i.test(normalized) && !/^(?:is|are)\s+/i.test(normalized)),
+    asksPreorderOnly: /\bpre[- ]?order(?:able|s)?\b/i.test(normalized) && !/^(?:is|are)\s+/i.test(normalized),
+    asksStock: /\b(in\s+stock|out\s+of\s+stock|sold\s+out|stock|inventory|available|availability|stock\s+mein|milega|mil\s+jayega|उपलब्ध)\b/i.test(normalized),
     asksPrice: /\b(how\s+much|price|cost|pricing|rate|kitn[aei]\s+ka|kya\s+price|daam|kimat|कीमत|कितने)\b/i.test(normalized),
     asksColor: /\b(colou?r|colou?rs|rang|shade|shades)\b/i.test(normalized) || Boolean(extractColor(normalized)),
     asksSize: /\b(sizes?|sizing|fit)\b/i.test(normalized) || Boolean(extractSize(normalized)),

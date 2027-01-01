@@ -732,9 +732,10 @@ app.put('/api/admin/configs/:configId', authenticateAdmin, requireConfigScope(re
 
 app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfigScope(req => req.params.configId), async (req, res) => {
   try {
+    const configId = sanitizeConfigId(req.params.configId);
     const candidate = req.body?.config || null;
     if (candidate) {
-      const normalized = normalizeConfig({ ...candidate, id: req.params.configId }, req.params.configId);
+      const normalized = normalizeConfig({ ...candidate, id: configId }, configId);
       if (!normalized.isDemo && isPlaceholderEmail(normalized.contactEmail)) {
         return res.status(400).json({
           success: false,
@@ -742,12 +743,100 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
         });
       }
     }
-    const published = await storage.publishWidgetConfig(req.params.configId, candidate, req.body?.note || 'Published from dashboard');
+
+    // Optional atomic spreadsheet bundle: validate & normalize BEFORE touching config or connectors!
+    const sheet = req.body?.spreadsheet && typeof req.body.spreadsheet === 'object' ? req.body.spreadsheet : null;
+    let preparedSheet = null;
+    if (sheet && (sheet.csvText || sheet.content)) {
+      const analysis = analyzeSpreadsheetCsv(sheet.csvText || sheet.content || '', {
+        sourceName: sheet.sourceName || 'Spreadsheet Catalog'
+      });
+      const userMappings = Array.isArray(sheet.mappings) && sheet.mappings.length ? sheet.mappings : analysis.mappings;
+      const val = validateFieldMappings(userMappings);
+      if (!val.ok) {
+        return res.status(400).json({ success: false, error: val.errors.join(' '), validation: val });
+      }
+      const baseNorm = normalizeSpreadsheetRecords(analysis.allRecords, userMappings, analysis.currency);
+      const ruled = applyBusinessRulesToRecords(
+        analysis.allRecords,
+        baseNorm.normalizedRows,
+        baseNorm.allowedFields,
+        Array.isArray(sheet.rules) ? sheet.rules : []
+      );
+      const capability = analysis.detectedBusinessType.primary === 'restaurant' ? 'menu'
+        : analysis.detectedBusinessType.primary === 'education' ? 'courses'
+          : 'products';
+      const sourceName = String(sheet.sourceName || 'Spreadsheet Catalog').slice(0, 80);
+      const sourceSlug = sourceName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 36) || 'sheet';
+      const sourceKey = `${configId}:${sourceSlug}`;
+      const existingDefs = connectorRegistry.loadAllDefs(configId);
+      const existingMatch = existingDefs.find(d => !d.isDemoSeed && (d.sourceKey === sourceKey || String(d.name || '').toLowerCase() === sourceName.toLowerCase())) || null;
+      preparedSheet = {
+        connectorId: existingMatch ? existingMatch.id : `sheet_${configId}_${sourceSlug}`,
+        sourceName,
+        sourceKey,
+        capability,
+        priority: Number.isFinite(Number(sheet.priority)) ? Number(sheet.priority) : 10,
+        nextVersion: existingMatch ? (Number(existingMatch.version) || 1) + 1 : 1,
+        normalizedRows: ruled.rows,
+        allowedFields: ruled.allowedFields,
+        appliedRules: ruled.appliedRules,
+        ruleWarnings: ruled.warnings
+      };
+    }
+
+    const prevRecord = await storage.getConfigRecord(configId);
+    const published = await storage.publishWidgetConfig(configId, candidate, req.body?.note || 'Published from dashboard');
+
+    let savedConnector = null;
+    if (preparedSheet) {
+      try {
+        if (preparedSheet.appliedRules.length > 0) {
+          const existingProf = (await profileStore.getAsync(configId)) || profileStore.createDefaultProfile(configId);
+          await profileStore.saveAsync(configId, { ...existingProf, rules: preparedSheet.appliedRules }, 'Saved spreadsheet rules');
+        }
+        savedConnector = await connectorRegistry.saveConnectorAsync({
+          id: preparedSheet.connectorId,
+          configId,
+          name: preparedSheet.sourceName,
+          sourceKey: preparedSheet.sourceKey,
+          type: 'json',
+          capability: preparedSheet.capability,
+          priority: preparedSheet.priority,
+          version: preparedSheet.nextVersion,
+          description: `Imported spreadsheet v${preparedSheet.nextVersion} (${preparedSheet.normalizedRows.length} rows, approved public columns only).`,
+          allowedFields: preparedSheet.allowedFields,
+          settings: { records: preparedSheet.normalizedRows }
+        });
+        hybridRetriever.queryCache.invalidatePrefix(`${configId}::`);
+        for (const s of chatSessions.values()) {
+          if (s.configId === configId) {
+            s.conversationState = null;
+            s.lastQueryState = null;
+          }
+        }
+      } catch (connErr) {
+        try {
+          if (prevRecord?.published) {
+            await storage.rollbackWidgetConfig(configId, prevRecord.version);
+          } else if (prevRecord?.draft) {
+            await storage.saveWidgetConfig(configId, prevRecord.draft);
+          } else {
+            await storage.deleteWidgetConfig(configId);
+          }
+        } catch {}
+        return res.status(500).json({ success: false, error: `Publish rolled back because data import failed: ${connErr.message}` });
+      }
+    }
+
     res.json({
       success: true,
       configId: published.id,
       version: published.version,
       published,
+      savedConnector,
+      appliedRules: preparedSheet?.appliedRules || [],
+      ruleWarnings: preparedSheet?.ruleWarnings || [],
       warnings: getConfigWarnings(published)
     });
   } catch (error) {

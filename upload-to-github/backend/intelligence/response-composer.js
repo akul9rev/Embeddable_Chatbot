@@ -124,7 +124,9 @@ function composeEmptyReply(plan, intentLabel = 'items') {
   if (plan.minPrice != null && plan.maxPrice != null) constraints.push(`between ₹${plan.minPrice.toLocaleString('en-IN')} and ₹${plan.maxPrice.toLocaleString('en-IN')}`);
   else if (plan.maxPrice != null) constraints.push(`under ₹${plan.maxPrice.toLocaleString('en-IN')}`);
   else if (plan.minPrice != null) constraints.push(`above ₹${plan.minPrice.toLocaleString('en-IN')}`);
-  if (plan.inStockOnly) constraints.push('currently in stock');
+  if (plan.availabilityStatus === 'out_of_stock') constraints.push('currently out of stock');
+  else if (plan.availabilityStatus === 'preorder') constraints.push('on preorder');
+  else if (plan.inStockOnly || plan.availabilityStatus === 'in_stock') constraints.push('currently in stock');
   const suffix = constraints.length ? ` ${constraints.join(' ')}` : '';
 
   if (isHinglishOrHindi(plan.language)) {
@@ -134,7 +136,10 @@ function composeEmptyReply(plan, intentLabel = 'items') {
 }
 
 function composeCountReply(totalCount, plan) {
-  const label = [plan.inStockOnly ? 'in-stock' : '', plan.dietary || '', plan.category || 'items'].filter(Boolean).join(' ');
+  const statusLbl = plan.availabilityStatus === 'out_of_stock'
+    ? 'out-of-stock'
+    : (plan.availabilityStatus === 'preorder' ? 'preorder' : (plan.inStockOnly || plan.availabilityStatus === 'in_stock' ? 'in-stock' : ''));
+  const label = [statusLbl, plan.dietary || '', plan.category || 'items'].filter(Boolean).join(' ');
   if (isHinglishOrHindi(plan.language)) {
     return `Abhi **${totalCount}** ${label} available ${totalCount === 1 ? 'hai' : 'hain'}.`;
   }
@@ -258,9 +263,12 @@ function composeRecordsReply(records = [], plan, options = {}) {
     ? ` under ₹${plan.maxPrice.toLocaleString('en-IN')}`
     : (plan.minPrice != null ? ` above ₹${plan.minPrice.toLocaleString('en-IN')}` : '');
 
+  const availNote = plan.availabilityStatus === 'out_of_stock'
+    ? 'out-of-stock '
+    : (plan.availabilityStatus === 'preorder' ? 'preorder ' : '');
   const header = isHinglishOrHindi(lang)
-    ? `Yeh ${label}${budgetNote} mile:`
-    : `Here are the matching ${label}${budgetNote}:`;
+    ? `Yeh ${availNote}${label}${budgetNote} mile:`
+    : `Here are the matching ${availNote}${label}${budgetNote}:`;
 
   return {
     text: `${header}\n\n${lines.join('\n')}`,

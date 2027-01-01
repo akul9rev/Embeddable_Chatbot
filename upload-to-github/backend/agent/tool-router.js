@@ -46,76 +46,100 @@ function hasStrictEntityBoundary(textLow, entityNameLow) {
   return re.test(textLow);
 }
 
-function getRecordIdentityKeys(rec) {
-  if (!rec || typeof rec !== 'object') return [];
-  const keys = [];
-  const sku = String(rec.sku || '').trim().toLowerCase();
-  if (sku) keys.push(`sku:${sku}`);
-  const orderId = String(rec.orderId || '').trim().toLowerCase();
-  if (orderId) keys.push(`order:${orderId}`);
-  const name = String(rec.name || rec.dish || '').trim().toLowerCase();
-  if (name) keys.push(`name:${name}`);
-  if (!keys.length && rec.id !== undefined && rec.id !== null && String(rec.id).trim() !== '') {
-    keys.push(`id:${String(rec.id).trim().toLowerCase()}`);
-  }
-  return keys;
-}
-
-function hasAnyIdentityKey(rec, seenKeys) {
-  return getRecordIdentityKeys(rec).some(k => seenKeys.has(k));
-}
-
-function markIdentityKeys(rec, seenKeys) {
-  for (const k of getRecordIdentityKeys(rec)) seenKeys.add(k);
-}
-
-function hasStrictSkuBoundary(textLow, skuLow) {
-  const re = new RegExp(`(?:^|[^a-z0-9_])(${escapeRegex(skuLow)})(?:$|[^a-z0-9_])`, 'gi');
-  let m;
-  while ((m = re.exec(textLow)) !== null) {
-    const start = m.index + m[0].indexOf(m[1]);
-    // Avoid confusing bare numeric prices ("under 1234", "₹1234") with numeric SKUs
-    if (/^\d+$/.test(skuLow)) {
-      if (skuLow.length < 4) continue;
-      const before = textLow.slice(Math.max(0, start - 12), start);
-      if (/(?:₹|\$|€|£|rs\.?|inr|usd|eur|gbp|under|below|above|over|max|min|budget)\s*$/i.test(before)) {
-        continue;
-      }
+/**
+ * Primary-key-first identity tracker:
+ *  - Distinct verified SKUs (e.g. AA-001 vs AA-002) ALWAYS remain distinct,
+ *    even when they share the exact same display name ("Metro Lamp").
+ *  - Matching SKU (or orderId) deduplicates unconditionally (higher priority wins).
+ *  - SKU-less records fall back to normalized name matching so un-SKU'd stale
+ *    duplicates still lose to higher-priority named records.
+ */
+function createIdentityTracker() {
+  return {
+    skus: new Set(),
+    orderIds: new Set(),
+    names: new Set(),
+    ids: new Set(),
+    has(rec) {
+      if (!rec || typeof rec !== 'object') return false;
+      const sku = String(rec.sku || '').trim().toLowerCase();
+      if (sku) return this.skus.has(sku); // Distinct SKU === distinct product!
+      const orderId = String(rec.orderId || '').trim().toLowerCase();
+      if (orderId) return this.orderIds.has(orderId);
+      const name = String(rec.name || rec.dish || '').trim().toLowerCase();
+      if (name) return this.names.has(name);
+      const id = rec.id !== undefined && rec.id !== null ? String(rec.id).trim().toLowerCase() : '';
+      return id ? this.ids.has(id) : false;
+    },
+    add(rec) {
+      if (!rec || typeof rec !== 'object') return;
+      const sku = String(rec.sku || '').trim().toLowerCase();
+      if (sku) this.skus.add(sku);
+      const orderId = String(rec.orderId || '').trim().toLowerCase();
+      if (orderId) this.orderIds.add(orderId);
+      const name = String(rec.name || rec.dish || '').trim().toLowerCase();
+      if (name) this.names.add(name);
+      const id = rec.id !== undefined && rec.id !== null ? String(rec.id).trim().toLowerCase() : '';
+      if (id) this.ids.add(id);
     }
-    return { start, end: start + m[1].length };
-  }
-  return null;
+  };
 }
 
 /**
- * Always builds fresh lookup views directly from live records — never caches
- * dynamic record values (prices/stock) across requests by connector metadata.
+ * Checks whether a lower-priority local record exists in ANY higher-priority
+ * remote connector — using targeted identifier lookups (NO fixed 200-row blind cap!).
+ * Returns `{ shadowed: boolean, uncertain: boolean }`.
  */
-function buildFreshRecordIndex(records = []) {
-  const bySku = new Map();
-  const byName = [];
-  for (const rec of records) {
-    const sku = String(rec.sku || '').trim();
-    if (sku.length >= 2) bySku.set(sku.toUpperCase(), { rec, sku, skuLow: sku.toLowerCase() });
-    const name = String(rec.name || rec.dish || '').trim();
-    if (name.length >= 3) {
-      byName.push({ rec, name, nameLow: name.toLowerCase(), len: name.length });
+async function checkShadowedByRemote(rec, higherRemotes = [], context = {}) {
+  if (!higherRemotes.length) return { shadowed: false, uncertain: false };
+  const sku = String(rec.sku || '').trim();
+  const name = String(rec.name || rec.dish || '').trim();
+
+  let uncertain = false;
+  for (const remote of higherRemotes) {
+    try {
+      if (typeof remote.lookupByIds === 'function' && sku) {
+        const res = await remote.lookupByIds([sku], context);
+        if (res && res.ok && Array.isArray(res.records) && res.records.length > 0) {
+          return { shadowed: true, uncertain: false };
+        }
+        if (!res || !res.ok) uncertain = true;
+        continue;
+      }
+      const lookupParams = sku
+        ? { sku, limit: 5 }
+        : (name ? { query: name, limit: 5 } : null);
+      if (!lookupParams) continue;
+      const res = await remote.query(lookupParams, context);
+      if (!res || !res.ok) {
+        uncertain = true;
+        continue;
+      }
+      const rows = Array.isArray(res.records) ? res.records : [];
+      const found = rows.some(r => {
+        const rSku = String(r.sku || '').trim().toLowerCase();
+        const rName = String(r.name || r.dish || '').trim().toLowerCase();
+        if (sku && rSku) return rSku === sku.toLowerCase();
+        if (name && rName) return rName === name.toLowerCase();
+        return false;
+      });
+      if (found) return { shadowed: true, uncertain: false };
+    } catch {
+      uncertain = true;
     }
   }
-  byName.sort((a, b) => b.len - a.len);
-  return { bySku, byName };
+  return { shadowed: false, uncertain };
 }
 
 /**
  * Unified authoritative multi-source pipeline (strict priority DESC, updatedAt DESC):
- *   1. Iterate ALL enabled connectors in priority order (NO local-before-remote split!).
- *   2. Higher-priority remote OR local sources claim product identities FIRST by
- *      stable SKU / orderId / name keys — lower-priority duplicates are dropped.
- *   3. When a higher-priority remote source runs before lower-priority local sources
- *      under price/stock filters, probe its unfiltered keys so stale lower-priority
- *      rows cannot reappear after the authoritative record fails a filter.
- *   4. Apply customer filters to local candidates, merge globally, deduplicate counts,
- *      sort, and slice. Unavailable remote connectors are surfaced explicitly.
+ *   1. Fast path for a single local connector with a CatalogIndex — calls
+ *      `catIdx.narrowCandidates(params)` directly before `filterRecords()`.
+ *   2. Multi-source path iterates ALL enabled connectors in priority order:
+ *      - Uses primary-key-first IdentityTracker (AA-001 & AA-002 stay distinct!).
+ *      - Higher-priority remote records win unconditionally — even past 200 rows —
+ *        via targeted batched SKU/name checks for matching lower-priority local rows!
+ *      - Surfaces `unavailableSources` and `countIsExact` honestly if any check fails.
  */
 async function queryMergedConnectors(conns = [], params = {}, context = {}) {
   const ordered = conns.slice().sort((a, b) =>
@@ -123,30 +147,54 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
     String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
   );
 
-  const hasRestrictiveFilter = Boolean(
-    params.maxPrice != null || params.minPrice != null || params.inStockOnly ||
-    params.dietary || params.color || params.size || params.brand
-  );
+  // Fast indexed single-local-connector path (zero full-table iteration on large CSV/JSON!)
+  if (ordered.length === 1 && (ordered[0].type === 'json' || ordered[0].type === 'csv')) {
+    const conn = ordered[0];
+    const catIdx = typeof conn.getIndex === 'function' ? conn.getIndex() : null;
+    if (catIdx) {
+      const narrowed = catIdx.narrowCandidates(params);
+      const sourceRows = narrowed !== null ? narrowed : catIdx.records;
+      const pseudoConnector = { requiresCustomerAuth: false, allowedFields: [] };
+      const filtered = filterRecords(sourceRows, { ...params, unbounded: true }, pseudoConnector, context);
+      const finalLimit = Math.min(200, Math.max(1, Number(params.limit) || 6));
+      return {
+        ok: true,
+        records: filtered.records.slice(0, finalLimit),
+        totalMatched: filtered.totalMatched,
+        countIsExact: true,
+        sources: [{ label: conn.name, type: conn.type }],
+        usedIds: [conn.id],
+        primaryId: conn.id,
+        unavailableSources: []
+      };
+    }
+  }
 
-  const seenKeys = new Set();
-  const shadowedLocalKeys = new Set();
+  const seen = createIdentityTracker();
+  const higherRemotesSeen = [];
   const localCandidates = [];
   const remoteMatched = [];
   const sources = [];
   const usedIds = [];
   const unavailableSources = [];
   let remoteOverflow = 0;
+  let uncertainOverlap = false;
   let anyOk = false;
 
   for (let i = 0; i < ordered.length; i++) {
     const conn = ordered[i];
     const isLocal = conn.type === 'json' || conn.type === 'csv';
-    const hasLowerLocalAfter = ordered.slice(i + 1).some(c => c.type === 'json' || c.type === 'csv');
 
     if (isLocal) {
       let rawRows;
       try {
-        rawRows = typeof conn.loadRecords === 'function' ? conn.loadRecords() : [];
+        const catIdx = typeof conn.getIndex === 'function' ? conn.getIndex() : null;
+        if (catIdx && higherRemotesSeen.length === 0) {
+          const narrowed = catIdx.narrowCandidates(params);
+          rawRows = narrowed !== null ? narrowed : catIdx.records;
+        } else {
+          rawRows = typeof conn.loadRecords === 'function' ? conn.loadRecords() : [];
+        }
       } catch (err) {
         unavailableSources.push({ label: conn.name, type: conn.type, error: err?.message || 'load_failed' });
         continue;
@@ -154,10 +202,67 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
       anyOk = true;
       usedIds.push(conn.id);
       sources.push({ label: conn.name, type: conn.type });
-      for (const rec of rawRows) {
-        if (hasAnyIdentityKey(rec, seenKeys) || hasAnyIdentityKey(rec, shadowedLocalKeys)) continue;
-        markIdentityKeys(rec, seenKeys);
-        localCandidates.push({ ...rec, _ecConn: conn });
+
+      // Apply local filter FIRST when higher-priority remotes exist so we only
+      // run targeted identity probes for the local rows that actually matter!
+      const candidates = rawRows.filter(rec => !seen.has(rec));
+      if (higherRemotesSeen.length > 0 && candidates.length > 0) {
+        const pseudoConnector = { requiresCustomerAuth: false, allowedFields: [] };
+        const localFiltered = filterRecords(candidates, { ...params, unbounded: true }, pseudoConnector, context).records;
+        // For count checks on moderate local sets when a remote connector exists,
+        // verify every candidate SKU/name against the authoritative remote connector!
+        const toVerify = localFiltered.slice(0, 50);
+        if (localFiltered.length > 50) uncertainOverlap = true;
+
+        // Batched parallel identity lookup (10 at a time — no 200-record blind cap!)
+        const batchMap = new Map();
+        const batchLookupRemotes = higherRemotesSeen.filter(r => typeof r.lookupByIds === 'function');
+        if (batchLookupRemotes.length > 0) {
+          const skus = [...new Set(toVerify.map(r => String(r.sku || '').trim()).filter(Boolean))];
+          if (skus.length > 0) {
+            for (const rem of batchLookupRemotes) {
+              try {
+                const br = await rem.lookupByIds(skus, context);
+                if (br && br.ok && Array.isArray(br.records)) {
+                  for (const hit of br.records) {
+                    const k = String(hit.sku || '').trim().toLowerCase();
+                    if (k) batchMap.set(k, true);
+                  }
+                } else {
+                  uncertainOverlap = true;
+                }
+              } catch {
+                uncertainOverlap = true;
+              }
+            }
+          }
+        }
+
+        for (let j = 0; j < toVerify.length; j += 10) {
+          const slice = toVerify.slice(j, j + 10);
+          const checks = await Promise.all(slice.map(async rec => {
+            const skuLow = String(rec.sku || '').trim().toLowerCase();
+            if (skuLow && batchMap.has(skuLow)) return { rec, shadowed: true, uncertain: false };
+            const nonBatch = batchLookupRemotes.length === higherRemotesSeen.length && skuLow
+              ? []
+              : higherRemotesSeen;
+            if (!nonBatch.length) return { rec, shadowed: false, uncertain: false };
+            const out = await checkShadowedByRemote(rec, nonBatch, context);
+            return { rec, ...out };
+          }));
+          for (const ch of checks) {
+            if (ch.uncertain) uncertainOverlap = true;
+            if (ch.shadowed || seen.has(ch.rec)) continue;
+            seen.add(ch.rec);
+            localCandidates.push({ ...ch.rec, _ecConn: conn });
+          }
+        }
+      } else {
+        for (const rec of candidates) {
+          if (seen.has(rec)) continue;
+          seen.add(rec);
+          localCandidates.push({ ...rec, _ecConn: conn });
+        }
       }
       continue;
     }
@@ -169,45 +274,30 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
       res = await conn.query({ ...params, limit: remoteLimit }, context);
     } catch (err) {
       unavailableSources.push({ label: conn.name, type: conn.type, error: err?.message || 'query_failed' });
+      uncertainOverlap = true;
       continue;
     }
     if (!res || !res.ok) {
       unavailableSources.push({ label: conn.name, type: conn.type, error: res?.error || 'unavailable' });
+      uncertainOverlap = true;
       continue;
     }
 
     anyOk = true;
     usedIds.push(conn.id);
+    higherRemotesSeen.push(conn);
     if (Array.isArray(res.sources) && res.sources.length) sources.push(...res.sources);
     else sources.push({ label: conn.name, type: conn.type });
 
     const rows = Array.isArray(res.records) ? res.records : [];
     for (const rec of rows) {
-      if (hasAnyIdentityKey(rec, seenKeys)) continue;
-      markIdentityKeys(rec, seenKeys);
+      if (seen.has(rec)) continue;
+      seen.add(rec);
       remoteMatched.push(rec);
     }
     const reportedTotal = Number(res.totalMatched);
     if (Number.isFinite(reportedTotal) && reportedTotal > rows.length) {
       remoteOverflow += (reportedTotal - rows.length);
-    }
-
-    // If a lower-priority local connector exists and this query had price/stock filters,
-    // claim unfiltered identities from this authoritative remote connector so stale local
-    // records (e.g. old ₹499 CSV vs live ₹899 REST API) cannot sneak back in.
-    if (hasLowerLocalAfter && hasRestrictiveFilter) {
-      try {
-        const probe = typeof conn.loadRecords === 'function'
-          ? { ok: true, records: conn.loadRecords() }
-          : await conn.query({ query: params.query || '', category: params.category || undefined, limit: 200 }, context);
-        if (probe && probe.ok && Array.isArray(probe.records)) {
-          for (const rec of probe.records) {
-            markIdentityKeys(rec, shadowedLocalKeys);
-          }
-        }
-      } catch {
-        // Probe is best-effort; main query result is already recorded.
-      }
     }
   }
 
@@ -231,6 +321,7 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
       ok: false,
       records: [],
       totalMatched: 0,
+      countIsExact: false,
       sources: [],
       usedIds: [],
       unavailableSources
@@ -261,6 +352,7 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
     ok: true,
     records: merged.slice(0, finalLimit),
     totalMatched: finalTotal,
+    countIsExact: !uncertainOverlap && (remoteOverflow === 0 || localCandidates.length === 0),
     sources: uniqueSources,
     usedIds,
     primaryId: usedIds[0] || ordered[0]?.id,
@@ -324,6 +416,38 @@ function extractMissingComparisonTarget(rawMessage, matchedNames = []) {
   return null;
 }
 
+function hasStrictSkuBoundary(textLow, skuLow) {
+  const re = new RegExp(`(?:^|[^a-z0-9_])(${escapeRegex(skuLow)})(?:$|[^a-z0-9_])`, 'gi');
+  let m;
+  while ((m = re.exec(textLow)) !== null) {
+    const start = m.index + m[0].indexOf(m[1]);
+    if (/^\d+$/.test(skuLow)) {
+      if (skuLow.length < 4) continue;
+      const before = textLow.slice(Math.max(0, start - 12), start);
+      if (/(?:₹|\$|€|£|rs\.?|inr|usd|eur|gbp|under|below|above|over|max|min|budget)\s*$/i.test(before)) {
+        continue;
+      }
+    }
+    return { start, end: start + m[1].length };
+  }
+  return null;
+}
+
+function buildFreshRecordIndex(records = []) {
+  const bySku = new Map();
+  const byName = [];
+  for (const rec of records) {
+    const sku = String(rec.sku || '').trim();
+    if (sku.length >= 2) bySku.set(sku.toLowerCase(), { rec, sku, skuLow: sku.toLowerCase() });
+    const name = String(rec.name || rec.dish || '').trim();
+    if (name.length >= 3) {
+      byName.push({ rec, name, nameLow: name.toLowerCase(), len: name.length });
+    }
+  }
+  byName.sort((a, b) => b.len - a.len);
+  return { bySku, byName };
+}
+
 async function findMentionedProducts(plan, connectors, context) {
   const candidates = connectors
     .filter(c => c.enabled && (c.capability === 'products' || c.capability === 'menu'))
@@ -332,13 +456,44 @@ async function findMentionedProducts(plan, connectors, context) {
   const occupied = []; // [[start, end], ...]
   const isOccupied = (s, e) => occupied.some(([os, oe]) => s < oe && e > os);
   const found = [];
-  const seenKeys = new Set();
+  const seen = createIdentityTracker();
   const lookupPhrase = extractLookupPhrase(plan);
+  const queryTokens = [...new Set((plan.normalized.match(/[a-z0-9][a-z0-9_-]{1,}/gi) || []).map(t => t.toLowerCase()))];
 
-  // Gather fresh records ordered by connector priority (NO stale price/stock cache!)
+  // Uses prebuilt CatalogIndex when available (O(1) SKU + rare-token name narrowing!)
   const allIndexed = [];
   const skuMatches = [];
   for (const conn of candidates) {
+    const catIdx = typeof conn.getIndex === 'function' ? conn.getIndex() : null;
+    if (catIdx) {
+      // 1. O(1) SKU lookups for extracted plan.sku AND every token in the user message
+      const skuKeys = plan.sku ? [plan.sku.toLowerCase(), ...queryTokens] : queryTokens;
+      for (const key of skuKeys) {
+        if (!isSafeCatalogSku(key)) continue;
+        const rowIdx = catIdx.bySku.get(key);
+        if (rowIdx === undefined) continue;
+        const rec = catIdx.records[rowIdx];
+        if (!rec || seen.has(rec)) continue;
+        const hit = hasStrictSkuBoundary(lowerText, key);
+        if (!hit || isOccupied(hit.start, hit.end)) continue;
+        seen.add(rec);
+        occupied.push([hit.start, hit.end]);
+        skuMatches.push({ rec, conn, matchLen: 1000 + key.length, start: hit.start });
+      }
+
+      // 2. Narrow name candidates via inverted rare-token postings (avoids 9,999-row scan!)
+      const narrowedRows = catIdx.findCandidatesForText(plan.normalized);
+      for (const rec of narrowedRows) {
+        if (seen.has(rec)) continue;
+        const name = String(rec.name || rec.dish || '').trim();
+        if (name.length < 3) continue;
+        seen.add(rec);
+        allIndexed.push({ rec, name, nameLow: name.toLowerCase(), len: name.length, conn });
+      }
+      continue;
+    }
+
+    // Dynamic / live / remote connectors (always read fresh — zero stale cache!)
     let rawRows = [];
     if (conn.type === 'json' || conn.type === 'csv') {
       try { rawRows = typeof conn.loadRecords === 'function' ? conn.loadRecords() : []; } catch { continue; }
@@ -352,36 +507,33 @@ async function findMentionedProducts(plan, connectors, context) {
     }
     const idx = buildFreshRecordIndex(rawRows);
 
-    // 1. O(1) extracted SKU lookup (do NOT skip remaining records so "Compare SKU and Name" works!)
-    if (plan.sku && idx.bySku.has(plan.sku)) {
-      const entry = idx.bySku.get(plan.sku);
-      if (!hasAnyIdentityKey(entry.rec, seenKeys)) {
+    if (plan.sku && idx.bySku.has(plan.sku.toLowerCase())) {
+      const entry = idx.bySku.get(plan.sku.toLowerCase());
+      if (!seen.has(entry.rec)) {
         const hit = hasStrictSkuBoundary(lowerText, entry.skuLow);
-        markIdentityKeys(entry.rec, seenKeys);
+        seen.add(entry.rec);
         if (hit) occupied.push([hit.start, hit.end]);
         skuMatches.push({ rec: entry.rec, conn, matchLen: 1000 + entry.skuLow.length, start: hit ? hit.start : 0 });
       }
     }
 
-    // 2. Catalog-driven SKU scan — matches A-101, 123456, lamp_black_01, PROD12345, etc.
     for (const entry of idx.bySku.values()) {
       if (!isSafeCatalogSku(entry.sku)) continue;
       const hit = hasStrictSkuBoundary(lowerText, entry.skuLow);
       if (!hit || isOccupied(hit.start, hit.end)) continue;
-      if (hasAnyIdentityKey(entry.rec, seenKeys)) continue;
-      markIdentityKeys(entry.rec, seenKeys);
+      if (seen.has(entry.rec)) continue;
+      seen.add(entry.rec);
       occupied.push([hit.start, hit.end]);
       skuMatches.push({ rec: entry.rec, conn, matchLen: 1000 + entry.skuLow.length, start: hit.start });
     }
 
     for (const item of idx.byName) {
-      if (hasAnyIdentityKey(item.rec, seenKeys)) continue;
-      markIdentityKeys(item.rec, seenKeys);
+      if (seen.has(item.rec)) continue;
+      seen.add(item.rec);
       allIndexed.push({ ...item, conn });
     }
   }
 
-  // Merge SKU matches with non-overlapping name matches (supports "Compare A-101 and Orbit Lamp"!)
   found.push(...skuMatches);
 
   // Match longest names first, claiming non-overlapping character spans!

@@ -86,17 +86,24 @@ function buildEntityEvidence(records = []) {
       ? toFinitePriceOrNull(r.discountedPrice)
       : null;
     const currency = String(r.currency || 'INR').toUpperCase();
-    const inStock = typeof r.stock === 'number'
-      ? r.stock > 0
+    const stock = typeof r.stock === 'number' && Number.isFinite(r.stock) ? r.stock : null;
+    const inStock = stock !== null
+      ? stock > 0
       : (typeof r.available === 'boolean' ? r.available : (typeof r.inStock === 'boolean' ? r.inStock : null));
-    if (!name && selling === null && original === null && discounted === null && inStock === null) continue;
+    let verifiedDiscountPct = null;
+    if (discounted !== null && original !== null && original > 0 && discounted < original) {
+      verifiedDiscountPct = Math.round(((original - discounted) / original) * 100);
+    }
+    if (!name && selling === null && original === null && discounted === null && inStock === null && stock === null) continue;
     entities.push({
       name,
       nameLow: name.toLowerCase(),
       sellingPrice: selling,
       originalPrice: original,
       discountedPrice: discounted,
+      verifiedDiscountPct,
       currency,
+      stock,
       inStock
     });
   }
@@ -217,6 +224,13 @@ function validateModelResponse(text, context = {}) {
               if (e.discountedPrice !== null) { allowed.add(`${e.currency}:${e.discountedPrice}`); allowedNoCur.add(e.discountedPrice); }
               if (allowOriginal && e.originalPrice !== null) { allowed.add(`${e.currency}:${e.originalPrice}`); allowedNoCur.add(e.originalPrice); }
             }
+            // Also allow verified thresholds explicitly quoted in approved KB/policy text (e.g. "Free shipping over $500")
+            if (context.knowledgeText) {
+              for (const km of extractCurrencyMentions(context.knowledgeText)) {
+                if (km.hasExplicitCurrency) allowed.add(`${km.currency}:${km.amount}`);
+                allowedNoCur.add(km.amount);
+              }
+            }
             for (const m of mentions) {
               const ok = m.hasExplicitCurrency ? allowed.has(`${m.currency}:${m.amount}`) : allowedNoCur.has(m.amount);
               if (allowed.size > 0 && !ok) {
@@ -241,8 +255,55 @@ function validateModelResponse(text, context = {}) {
             }
           }
         }
+
+        // 3. Stock quantity validation ("Orbit has 75 units left." vs actual stock 2)
+        if (activeEntities.length > 0) {
+          const qtyRe = /\b(\d[\d,]*)\s+(?:units?|items?|pieces?|pcs)\s*(?:left|remaining|in\s+stock|available)?\b|\b(?:only\s+|has\s+|have\s+)(\d[\d,]*)\s+left\b/gi;
+          let qm;
+          while ((qm = qtyRe.exec(clause)) !== null) {
+            const qty = Number((qm[1] || qm[2]).replace(/,/g, ''));
+            if (!Number.isFinite(qty)) continue;
+            for (const ent of activeEntities) {
+              if (ent.stock !== null && qty !== ent.stock) {
+                return { ok: false, reason: 'quantity_mismatch', entity: ent.name, offendingValue: qty, text: '' };
+              }
+            }
+          }
+        }
       }
     }
+
+    // 4. Discount percentage claims ("50% discount" / "30% off") — must exist in verified evidence or KB!
+    const kbTextLow = String(context.knowledgeText || '').toLowerCase();
+    const discRe = /\b(\d+(?:\.\d+)?)\s*%\s*(?:off|discount|savings?)\b|\b(?:discount|off)\s+(?:of\s+)?(\d+(?:\.\d+)?)\s*%/gi;
+    let dm;
+    while ((dm = discRe.exec(raw)) !== null) {
+      const pct = Number(dm[1] || dm[2]);
+      if (!Number.isFinite(pct)) continue;
+      const inEvidence = entities.some(e => e.verifiedDiscountPct !== null && Math.abs(e.verifiedDiscountPct - pct) <= 1);
+      const inKb = new RegExp(`\\b${Math.round(pct)}\\s*%`).test(kbTextLow);
+      if (!inEvidence && !inKb) {
+        return { ok: false, reason: 'unverified_discount', offendingValue: `${pct}%`, text: '' };
+      }
+    }
+
+    // 5. Unauthorized policy / guarantee / free-shipping claims
+    const POLICY_CLAIMS = [
+      { re: /\bfree\s+(?:\w+\s+)?shipping\b|\bshipping\s+(?:is|comes|will\s+be)\s+free\b/i, label: 'free shipping' },
+      { re: /\bfree\s+(?:\w+\s+)?delivery\b|\bdelivery\s+(?:is|comes|will\s+be)\s+free\b/i, label: 'free delivery' },
+      { re: /\bsame[- ]?day\s+delivery\b/i, label: 'same-day delivery' },
+      { re: /\bnext[- ]?day\s+delivery\b/i, label: 'next-day delivery' },
+      { re: /\bmoney[- ]?back\s+guarantee\b/i, label: 'money-back guarantee' },
+      { re: /\blifetime\s+warranty\b/i, label: 'lifetime warranty' },
+      { re: /\b24\/7\s+(?:support|availability|service)\b/i, label: '24/7 support' },
+      { re: /\bfull\s+refund\b/i, label: 'full refund' }
+    ];
+    for (const claim of POLICY_CLAIMS) {
+      if (claim.re.test(raw) && !claim.re.test(kbTextLow)) {
+        return { ok: false, reason: 'unverified_policy_claim', offendingClaim: claim.label, text: '' };
+      }
+    }
+
     return { ok: true, text: raw };
   }
 

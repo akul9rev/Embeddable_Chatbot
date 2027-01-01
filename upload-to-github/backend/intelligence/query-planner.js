@@ -75,13 +75,27 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     ? [...new Set([...(isFollowUp ? (prevState.excludeKeywords || []) : []), ...entities.excludeKeywords])]
     : (isFollowUp ? (prevState.excludeKeywords || []) : []);
 
-  // Distinct semantics for inStockOnly:
-  // - "Show available jackets" / "in stock only" / "How many lamps are in stock?" / "How many lamps are available?" -> true!
-  // - "Is Double-Breasted Wool Coat in stock?" -> false (must return out-of-stock record honestly!)
-  const countAsksAvailability = Boolean(entities.asksCount && /\b(in\s+stock|available|availability|ready\s+to\s+ship)\b/i.test(entities.normalized));
-  const inStockOnly = (entities.asksInStockOnly || countAsksAvailability)
-    ? true
-    : (classified.intent === 'inventory' ? false : (capability === 'appointments' || capability === 'menu' ? !/\bout\s+of\s+stock|sold\s+out|unavailable\b/i.test(entities.normalized) : (isFollowUp ? Boolean(prevState.inStockOnly) : /\b(available\s+(?:jackets?|coats?|tees?|trousers?|items?|products?|options?|lamps?|chairs?|dishes?)|only\s+available|in\s+stock\s+(?:jackets?|coats?|tees?|trousers?|items?|products?|lamps?|chairs?|dishes?))\b/i.test(entities.normalized))));
+  // Distinct availability status semantics: 'in_stock' | 'out_of_stock' | 'preorder' | 'unknown' | 'any'
+  // - "Show available lamps" / "How many lamps are in stock?" -> 'in_stock'
+  // - "Show sold out lamps" / "How many lamps are out of stock?" -> 'out_of_stock'
+  // - "Is Double-Breasted Wool Coat in stock?" -> 'any' (must return out-of-stock record honestly!)
+  const countAsksOutOfStock = Boolean(entities.asksCount && /\b(out\s+of\s+stock|sold\s+out|unavailable|zero\s+stock|not\s+in\s+stock|not\s+available)\b/i.test(entities.normalized));
+  const countAsksInStock = Boolean(entities.asksCount && !countAsksOutOfStock && /\b(in\s+stock|available|availability|ready\s+to\s+ship)\b/i.test(entities.normalized));
+  let availabilityStatus = 'any';
+  if (entities.asksOutOfStockOnly || countAsksOutOfStock) availabilityStatus = 'out_of_stock';
+  else if (entities.asksPreorderOnly) availabilityStatus = 'preorder';
+  else if (entities.asksInStockOnly || countAsksInStock) availabilityStatus = 'in_stock';
+  else if (classified.intent === 'inventory') availabilityStatus = 'any';
+  else if (capability === 'appointments' || capability === 'menu') {
+    availabilityStatus = /\bout\s+of\s+stock|sold\s+out|unavailable\b/i.test(entities.normalized) ? 'any' : 'in_stock';
+  } else if (isFollowUp && prevState?.availabilityStatus && prevState.availabilityStatus !== 'any') {
+    availabilityStatus = prevState.availabilityStatus;
+  } else if (isFollowUp && prevState?.inStockOnly) {
+    availabilityStatus = 'in_stock';
+  } else if (/\b(available\s+(?:jackets?|coats?|tees?|trousers?|items?|products?|options?|lamps?|chairs?|dishes?)|only\s+available|in\s+stock\s+(?:jackets?|coats?|tees?|trousers?|items?|products?|lamps?|chairs?|dishes?))\b/i.test(entities.normalized)) {
+    availabilityStatus = 'in_stock';
+  }
+  const inStockOnly = availabilityStatus === 'in_stock';
 
   const sortBy = VALID_SORT_MODES.has(entities.sortBy)
     ? (entities.sortBy || (isFollowUp && !entities.category ? prevState.sortBy : null))
@@ -124,6 +138,7 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     minPriceInclusive,
     maxPriceInclusive,
     currency: entities.currency,
+    availabilityStatus,
     inStockOnly,
     sortBy,
     limit: entities.single ? 1 : (options.limit || 6),
@@ -151,6 +166,7 @@ function toConnectorParams(plan) {
     maxPrice: plan.maxPrice,
     minPriceInclusive: plan.minPriceInclusive,
     maxPriceInclusive: plan.maxPriceInclusive,
+    availabilityStatus: plan.availabilityStatus || (plan.inStockOnly ? 'in_stock' : 'any'),
     inStockOnly: Boolean(plan.inStockOnly),
     sortBy: plan.sortBy || undefined,
     limit: plan.limit || 6
