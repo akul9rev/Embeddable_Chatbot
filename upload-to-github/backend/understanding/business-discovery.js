@@ -115,7 +115,7 @@ function analyzeSpreadsheetCsv(csvText, { sourceName = 'Uploaded Spreadsheet' } 
 
   // Normalize records preserving DISTINCT price fields (never letting originalPrice overwrite sellingPrice!)
   const hasCurrencyRupee = text.includes('₹') || /\binr\b/i.test(text);
-  const currency = hasCurrencyRupee ? 'INR' : (text.includes('$') ? 'USD' : 'INR');
+  const currency = hasCurrencyRupee ? 'INR' : (text.includes('$') || /\busd\b/i.test(text) ? 'USD' : (text.includes('€') || /\beur\b/i.test(text) ? 'EUR' : (text.includes('£') || /\bgbp\b/i.test(text) ? 'GBP' : 'INR')));
   const { normalizedRows: sampleNorm, fieldLookup } = normalizeSpreadsheetRecords(records.slice(0, 5), mappings, currency);
 
   stages.push({ id: 'preparing', label: 'Preparing your preview', done: true });
@@ -142,24 +142,26 @@ function analyzeSpreadsheetCsv(csvText, { sourceName = 'Uploaded Spreadsheet' } 
 /**
  * Resolves the customer-facing effective price from distinct price fields.
  * Precedence:
- *   1. discountedPrice (only when sale active or explicitly lower than sellingPrice)
+ *   1. discountedPrice (ONLY when explicitly marked active: saleActive/discountActive === true or status === 'on_sale')
  *   2. sellingPrice
  *   3. taxInclusivePrice
- *   4. priceInMinorUnits (divided by scale, usually 100)
- *   5. originalPrice (ONLY if no customer-facing selling/discounted/tax-inclusive price exists!)
- * Never lets originalPrice/MRP overwrite sellingPrice!
+ *   4. taxExclusivePrice (only if no tax-inclusive/selling price exists)
+ *   5. originalPrice (ONLY if NO selling/discounted/tax price exists!)
+ * Never lets originalPrice/MRP or an unconfirmed/expired discountedPrice overwrite sellingPrice!
  */
 function resolveEffectivePrice(row = {}) {
   const num = v => (typeof v === 'number' && Number.isFinite(v) ? v : null);
   const disc = num(row.discountedPrice);
   const sell = num(row.sellingPrice);
   const taxIncl = num(row.taxInclusivePrice);
+  const taxExcl = num(row.taxExclusivePrice);
   const orig = num(row.originalPrice);
 
-  const saleActive = row.saleActive === true || (disc !== null && (sell === null || disc < sell));
+  const saleActive = row.saleActive === true || row.discountActive === true || String(row.saleStatus || '').toLowerCase() === 'on_sale';
   if (disc !== null && saleActive) return disc;
   if (sell !== null) return sell;
   if (taxIncl !== null) return taxIncl;
+  if (taxExcl !== null) return taxExcl;
   if (orig !== null) return orig;
   return null;
 }
@@ -169,6 +171,7 @@ const ROLE_TO_CANONICAL = {
   original_price: 'originalPrice',
   discounted_price: 'discountedPrice',
   tax_inclusive_price: 'taxInclusivePrice',
+  tax_exclusive_price: 'taxExclusivePrice',
   price_in_minor_units: 'sellingPrice',
   available_stock: 'stock',
   availability: 'available',
@@ -203,14 +206,14 @@ function normalizeSpreadsheetRecords(records = [], mappings = [], defaultCurrenc
     }
   }
 
-  const hasAnyPrice = Boolean(fieldLookup.sellingPrice || fieldLookup.discountedPrice || fieldLookup.taxInclusivePrice || fieldLookup.originalPrice);
+  const hasAnyPrice = Boolean(fieldLookup.sellingPrice || fieldLookup.discountedPrice || fieldLookup.taxInclusivePrice || fieldLookup.taxExclusivePrice || fieldLookup.originalPrice);
   if (hasAnyPrice) allowedFields.add('price');
 
   const normalizedRows = records.map(r => {
     const out = { currency: defaultCurrency };
     for (const [canonical, info] of Object.entries(fieldLookup)) {
       let v = r[info.col];
-      if ((canonical === 'sellingPrice' || canonical === 'originalPrice' || canonical === 'discountedPrice' || canonical === 'taxInclusivePrice') && typeof v === 'number' && info.scale > 1) {
+      if ((canonical === 'sellingPrice' || canonical === 'originalPrice' || canonical === 'discountedPrice' || canonical === 'taxInclusivePrice' || canonical === 'taxExclusivePrice') && typeof v === 'number' && info.scale > 1) {
         v = v / info.scale;
       }
       out[canonical] = v;

@@ -11,9 +11,10 @@
 const { extractProductTypeTokens } = require('../connectors/json-connector');
 
 function formatMoney(value, currency = 'INR') {
-  if (value == null || value === '' || !Number.isFinite(Number(value))) return '';
-  const sym = currency === 'USD' ? '$' : '₹';
-  return `${sym}${Number(value).toLocaleString('en-IN')}`;
+  if (value === null || value === undefined || value === '' || !Number.isFinite(Number(value))) return '';
+  const symMap = { USD: '$', EUR: '€', GBP: '£', INR: '₹' };
+  const sym = symMap[String(currency || 'INR').toUpperCase()] || '₹';
+  return `${sym}${Number(value).toLocaleString(currency === 'USD' ? 'en-US' : 'en-IN')}`;
 }
 
 function isHinglishOrHindi(lang) {

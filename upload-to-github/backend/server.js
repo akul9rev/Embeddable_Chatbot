@@ -1003,6 +1003,36 @@ app.post('/api/admin/connectors/:id/test', authenticateAdmin, async (req, res) =
   res.status(result.ok ? 200 : 502).json({ success: result.ok, ...result });
 });
 
+app.patch('/api/admin/connectors/:id', authenticateAdmin, async (req, res) => {
+  const found = connectorRegistry.getConnectorById(req.params.id);
+  if (!found || !canAccessConfig(req.auth, found.def.configId)) {
+    return res.status(404).json({ success: false, error: 'Connector not found.' });
+  }
+  if (found.def.isDemoSeed) {
+    return res.status(400).json({ success: false, error: 'Built-in demo seed connectors cannot be modified.' });
+  }
+  try {
+    const next = {
+      ...found.def,
+      enabled: req.body?.enabled !== undefined ? Boolean(req.body.enabled) : found.def.enabled,
+      priority: req.body?.priority !== undefined && Number.isFinite(Number(req.body.priority)) ? Number(req.body.priority) : found.def.priority,
+      name: typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim().slice(0, 80) : found.def.name,
+      version: (Number(found.def.version) || 1) + 1
+    };
+    const saved = await connectorRegistry.saveConnectorAsync(next);
+    hybridRetriever.queryCache.invalidatePrefix(`${found.def.configId}::`);
+    for (const s of chatSessions.values()) {
+      if (s.configId === found.def.configId) {
+        s.conversationState = null;
+        s.lastQueryState = null;
+      }
+    }
+    res.json({ success: true, connector: saved });
+  } catch (error) {
+    res.status(400).json({ success: false, error: error.message });
+  }
+});
+
 app.delete('/api/admin/connectors/:id', authenticateAdmin, async (req, res) => {
   const found = connectorRegistry.getConnectorById(req.params.id);
   if (!found || !canAccessConfig(req.auth, found.def.configId)) {

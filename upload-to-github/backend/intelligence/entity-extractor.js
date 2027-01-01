@@ -121,9 +121,9 @@ function extractPriceBounds(text) {
     maxPriceInclusive = false;
   }
 
-  // Inclusive up to / max / within / budget of -> inclusive (<=)
+  // Inclusive up to / at most / max / within / budget of -> inclusive (<=)
   if (maxPrice === null) {
-    const inclusiveUnder = s.match(/(?:max|upto|up\s+to|within|budget\s+(?:of|is))\s*(?:₹|rs\.?|\$|usd|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b/i);
+    const inclusiveUnder = s.match(/(?:max|upto|up\s+to|at\s+most|within|budget\s+(?:of|is))\s*(?:₹|rs\.?|\$|usd|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b/i);
     if (inclusiveUnder) {
       maxPrice = normalizeNumberToken(inclusiveUnder[1], inclusiveUnder[2]);
       maxPriceInclusive = true;
@@ -310,8 +310,8 @@ function extractEntities(text) {
     asksBattery,
     asksCount: /\b(how\s+many|count|number\s+of|kitn[aei]\s+(?:hai|hain|options?|items?|products?|jackets?|dishes?|slots?)|total\s+(?:available|in\s+stock))\b/i.test(normalized),
     asksCheaper: /\b(anything\s+cheaper|cheaper\s+option|lower\s+price|thoda\s+sasta|aur\s+sasta|sasta\s+dikhao|less\s+expensive)\b/i.test(normalized),
-    asksInStockOnly: /\b(?:in\s+stock\s+only|only\s+in\s+stock|only\s+available|available\s+only|sirf\s+available|cheapest\s+in\s+stock|most\s+expensive\s+in\s+stock|show\s+(?:me\s+)?(?:only\s+)?(?:in\s+stock|available))\b/i.test(normalized)
-      || (/\b(?:in\s+stock|available)\s+(?:jackets?|coats?|tees?|trousers?|knits?|bags?|shoes?|items?|products?|lamps?|dishes?)\b/i.test(normalized) && !/^(?:is|are)\s+/i.test(normalized)),
+    asksInStockOnly: /\b(?:in\s+stock\s+only|only\s+in\s+stock|only\s+available|available\s+only|available\s+products?\s+only|available\s+now|currently\s+available|ready\s+to\s+ship|exclude\s+sold\s+out|sirf\s+available|cheapest\s+in\s+stock|most\s+expensive\s+in\s+stock|show\s+(?:me\s+)?(?:only\s+)?(?:in\s+stock|available))\b/i.test(normalized)
+      || (/\b(?:in\s+stock|available)\s+(?:jackets?|coats?|tees?|trousers?|knits?|bags?|shoes?|items?|products?|lamps?|dishes?|books?|desks?|chairs?|monitors?|laptops?)\b/i.test(normalized) && !/^(?:is|are)\s+/i.test(normalized)),
     asksStock: /\b(in\s+stock|out\s+of\s+stock|stock|inventory|available|availability|stock\s+mein|milega|mil\s+jayega|उपलब्ध)\b/i.test(normalized),
     asksPrice: /\b(how\s+much|price|cost|pricing|rate|kitn[aei]\s+ka|kya\s+price|daam|kimat|कीमत|कितने)\b/i.test(normalized),
     asksColor: /\b(colou?r|colou?rs|rang|shade|shades)\b/i.test(normalized) || Boolean(extractColor(normalized)),
