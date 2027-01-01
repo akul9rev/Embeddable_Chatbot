@@ -15,6 +15,7 @@ const app = require('../backend/server');
 const { getFallbackResponse } = require('../backend/fallback-engine');
 const { loadConfig, toPublicWidgetConfig, buildSystemInstruction } = require('../backend/config-store');
 const { isBlockedIp, validateUrlSyntax, extractMetadataFromHtml } = require('../backend/url-inspector');
+const { notifyLeadWebhook } = require('../backend/storage');
 
 let server;
 let baseUrl;
@@ -105,6 +106,8 @@ describe('HTTP API', () => {
     assert.equal(data.status, 'healthy');
     assert.equal(data.aiConfigured, false);
     assert.equal(data.model, 'local-fallback');
+    assert.equal(data.storage, 'local-json');
+    assert.equal(typeof data.aiRequestsToday, 'number');
   });
 
   it('GET /api/widget/config/:id returns public config only', async () => {
@@ -117,12 +120,13 @@ describe('HTTP API', () => {
     assert.equal(data.config.knowledgeBase, undefined);
   });
 
-  it('GET /api/widget/configs lists available presets', async () => {
+  it('GET /api/widget/configs lists all 3 example presets', async () => {
     const res = await request('/api/widget/configs');
     assert.equal(res.status, 200);
     const data = await res.json();
     assert.ok(data.configs.some(c => c.id === 'default'));
     assert.ok(data.configs.some(c => c.id === 'noir-vogue'));
+    assert.ok(data.configs.some(c => c.id === 'brightleaf-clinic'));
   });
 
   it('GET /embed.js loads correct widget path and prevents injection', async () => {
@@ -257,6 +261,23 @@ describe('HTTP API', () => {
     assert.equal(authRes.status, 200);
     const authData = await authRes.json();
     assert.ok(authData.leads.some(l => l.email === 'alice@example.com'));
+
+    // DELETE requires admin key and deletes cleanly
+    const delUnauth = await request(`/api/leads/${goodData.leadId}`, { method: 'DELETE' });
+    assert.equal(delUnauth.status, 401);
+
+    const delOk = await request(`/api/leads/${goodData.leadId}`, {
+      method: 'DELETE',
+      headers: { 'X-Admin-Key': 'test-secret-admin-key' }
+    });
+    assert.equal(delOk.status, 200);
+    assert.equal((await delOk.json()).deleted, true);
+
+    const delMissing = await request(`/api/leads/${goodData.leadId}`, {
+      method: 'DELETE',
+      headers: { 'X-Admin-Key': 'test-secret-admin-key' }
+    });
+    assert.equal(delMissing.status, 404);
   });
 
   it('GET /embed-frame returns standalone iframe HTML safely', async () => {
@@ -327,5 +348,34 @@ describe('URL inspector & SSRF guard', () => {
     assert.equal(cfg.contactEmail, 'hello@acmestudio.com');
     assert.equal(cfg.configId, 'acmestudio');
     assert.match(cfg.welcomeMessage, /Simple tools for modern teams/);
+  });
+});
+
+describe('Storage webhook & third preset', () => {
+  it('answers Brightleaf Dental clinic FAQs from fallback engine', () => {
+    const clinic = loadConfig('brightleaf-clinic');
+    assert.match(getFallbackResponse('Which insurance plans do you accept?', clinic), /Delta Dental/);
+    assert.match(getFallbackResponse('What are your clinic hours?', clinic), /8:00 AM/);
+  });
+
+  it('dispatches formatted lead webhook payloads and skips missing URLs', async () => {
+    const skipped = await notifyLeadWebhook({ id: 'lead_1' }, { webhookUrl: '' });
+    assert.equal(skipped.sent, false);
+
+    let captured = null;
+    const sent = await notifyLeadWebhook(
+      { id: 'lead_2', name: 'Bob', email: 'bob@example.com', message: 'Book exam', configId: 'brightleaf-clinic' },
+      {
+        webhookUrl: 'https://hooks.example.com/test',
+        fetchFn: async (url, init) => {
+          captured = { url, body: JSON.parse(init.body) };
+          return { ok: true, status: 200 };
+        }
+      }
+    );
+    assert.equal(sent.sent, true);
+    assert.equal(captured.url, 'https://hooks.example.com/test');
+    assert.equal(captured.body.event, 'lead.created');
+    assert.match(captured.body.text, /bob@example\.com/);
   });
 });

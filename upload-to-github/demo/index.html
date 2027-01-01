@@ -673,8 +673,9 @@
             <div class="field">
               <label for="cfg-preset">Template</label>
               <select id="cfg-preset">
-                <option value="noir-vogue" selected>Noir Vogue — Store Assistant</option>
-                <option value="default">Default — General Support</option>
+                <option value="noir-vogue" selected>Noir Vogue — Fashion Store</option>
+                <option value="brightleaf-clinic">Brightleaf Dental — Clinic</option>
+                <option value="default">Default — SaaS Support</option>
               </select>
             </div>
 
@@ -1042,7 +1043,7 @@
       status.textContent = 'Drag "Preview on my site" to your bookmarks bar, then click it on any website.';
     });
 
-    // Preset selector
+    // Preset selector — resets chat preview so visitors immediately see the new business's replies
     document.getElementById('cfg-preset').addEventListener('change', async (e) => {
       const id = e.target.value;
       state.configId = id;
@@ -1050,16 +1051,23 @@
         const res = await fetch(apiBase + '/widget/config/' + encodeURIComponent(id));
         const data = await res.json();
         if (data.success && data.config) {
-          const cleanTitle = id === 'noir-vogue' ? 'Noir Vogue' : 'Chat Assistant';
-          state.title = cleanTitle;
-          document.getElementById('cfg-title').value = cleanTitle;
+          const c = data.config;
+          state.title = id === 'noir-vogue' ? 'Noir Vogue' : (c.title || 'Chat Assistant');
+          state.primaryColor = id === 'noir-vogue' ? '#18181b' : (c.primaryColor || '#18181b');
+          state.secondaryColor = id === 'noir-vogue' ? '#3f3f46' : (c.secondaryColor || state.primaryColor);
+          document.getElementById('cfg-title').value = state.title;
+          document.getElementById('cfg-color-custom').value = state.primaryColor;
+          swatches.forEach(s => {
+            s.classList.toggle('active', s.dataset.primary.toLowerCase() === state.primaryColor.toLowerCase());
+          });
           if (window.chatbot) {
             window.chatbot.updateConfig({
-              ...data.config,
+              ...c,
               ...state,
               configId: id,
               apiUrl: apiBase
             });
+            window.chatbot.clearMessages();
           }
         }
       } catch {}

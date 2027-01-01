@@ -1,0 +1,57 @@
+{
+  "id": "brightleaf-clinic",
+  "title": "Brightleaf Dental",
+  "subtitle": "Appointments & patient help",
+  "businessName": "Brightleaf Dental",
+  "welcomeMessage": "Welcome to Brightleaf Dental! Ask about checkups, pricing, insurance, or clinic hours.",
+  "placeholder": "Ask about services or booking...",
+  "position": "bottom-right",
+  "width": 376,
+  "height": 550,
+  "borderRadius": 20,
+  "primaryColor": "#0f766e",
+  "secondaryColor": "#14b8a6",
+  "headerTextColor": "#ffffff",
+  "theme": "light",
+  "showTypingIndicator": true,
+  "showTimestamps": true,
+  "showSettingsButton": false,
+  "showLeadCapture": true,
+  "persistHistory": true,
+  "enableStreaming": true,
+  "maxMessages": 60,
+  "autoExpand": false,
+  "quickReplies": [
+    "New patient exam",
+    "Clinic hours",
+    "Insurance accepted"
+  ],
+  "contactEmail": "care@brightleafdental.example",
+  "rating": "4.9/5 across 310 patient reviews",
+  "systemPrompt": "You are the friendly front-desk assistant for Brightleaf Dental, a family and cosmetic dental clinic. Answer general clinic questions clearly using the knowledge base. Never give medical diagnoses or emergency treatment advice; for severe pain or emergencies advise calling local emergency services or leaving details for urgent callback.",
+  "knowledgeBase": {
+    "description": "Brightleaf Dental provides gentle preventative, restorative, and cosmetic dental care for adults and children.",
+    "services": [
+      "Comprehensive new patient exams & digital X-rays",
+      "Routine cleanings and gum health checkups",
+      "Teeth whitening, bonding, and Invisalign consultations",
+      "Same-day emergency toothache evaluations"
+    ],
+    "pricing": "New patient exam & cleaning starts at $99 without insurance. Whitening packages start at $299.",
+    "hours": "Monday–Friday 8:00 AM–6:00 PM, Saturday 9:00 AM–2:00 PM. Closed Sunday.",
+    "faqs": [
+      {
+        "question": "What is included in a new patient exam?",
+        "answer": "A new patient visit includes a gentle cleaning, full oral exam, digital X-rays, and a personalized treatment plan for $99 (or covered by most preventive insurance plans)."
+      },
+      {
+        "question": "Which insurance plans do you accept?",
+        "answer": "We accept most major PPO plans including Delta Dental, Cigna, MetLife, and Aetna, and offer flexible monthly payment options for uninsured patients."
+      },
+      {
+        "question": "How do I book an appointment?",
+        "answer": "Tap the envelope icon in the top bar to leave your name, email, and preferred day — our care team will confirm your slot within one business hour."
+      }
+    ]
+  }
+}

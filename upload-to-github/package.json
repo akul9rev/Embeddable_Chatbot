@@ -1,14 +1,14 @@
 {
   "name": "embeddable-chatbot",
-  "version": "2.0.0",
-  "description": "A production-ready embeddable AI chatbot widget with Google Gemini streaming, Shadow DOM isolation, lead capture, and Agensi.io agent skill packaging",
+  "version": "2.1.0",
+  "description": "A customizable embeddable AI chatbot widget with Google Gemini streaming, Shadow DOM isolation, optional PostgreSQL persistence, lead webhooks, and 1-line embeds",
   "main": "backend/server.js",
   "scripts": {
     "start": "node backend/server.js",
     "dev": "nodemon backend/server.js",
     "build": "npm run build:widget",
     "build:widget": "node scripts/build-widget.js",
-    "check": "node --check widget/embeddable-chatbot.js && node --check backend/server.js && node --check backend/config-store.js && node --check backend/fallback-engine.js && node --check backend/url-inspector.js",
+    "check": "node --check widget/embeddable-chatbot.js && node --check backend/server.js && node --check backend/config-store.js && node --check backend/fallback-engine.js && node --check backend/url-inspector.js && node --check backend/storage.js",
     "test": "node --test test/server.test.js"
   },
   "keywords": [
@@ -27,7 +27,8 @@
     "@google/genai": "^3.12.0",
     "cors": "^2.8.5",
     "dotenv": "^16.3.1",
-    "express": "^4.22.3"
+    "express": "^4.22.3",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "nodemon": "^3.0.2"
