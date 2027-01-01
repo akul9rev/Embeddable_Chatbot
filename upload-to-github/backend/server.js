@@ -145,26 +145,6 @@ app.get(['/dashboard', '/dashboard/*', '/onboarding'], (req, res) => {
 const chatSessions = new Map();
 const rateLimitMap = new Map();
 const chatRateLimitMap = new Map();
-let aiUsageState = { day: new Date().toISOString().slice(0, 10), count: 0 };
-
-function currentDayKey() {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function getAiRequestsToday() {
-  const today = currentDayKey();
-  if (aiUsageState.day !== today) {
-    aiUsageState = { day: today, count: 0 };
-  }
-  return aiUsageState.count;
-}
-
-function consumeDailyAiQuota() {
-  const count = getAiRequestsToday();
-  if (DAILY_AI_REQUEST_CAP > 0 && count >= DAILY_AI_REQUEST_CAP) return false;
-  aiUsageState.count += 1;
-  return true;
-}
 
 function cleanupMemoryStores() {
   const now = Date.now();
@@ -240,13 +220,6 @@ function getOrCreateSession(sessionId, configId) {
     chatSessions.set(key, session);
   }
   return session;
-}
-
-function buildGeminiContents(messages) {
-  return messages.slice(-MAX_HISTORY_TURNS).map(msg => ({
-    role: msg.role === 'assistant' ? 'model' : 'user',
-    parts: [{ text: msg.content }]
-  }));
 }
 
 function validateChatPayload(body) {

@@ -17,8 +17,6 @@ if (!fs.existsSync(DIST_DIR)) {
 const source = fs.readFileSync(WIDGET_SRC, 'utf8');
 const banner = `/* Embeddable Chatbot Widget v${PKG.version} | MIT License */\n`;
 
-fs.writeFileSync(path.join(DIST_DIR, 'embeddable-chatbot.js'), banner + source, 'utf8');
-
 // Safe lightweight whitespace compaction preserving string and template literals
 const compact = source
   .split('\n')
