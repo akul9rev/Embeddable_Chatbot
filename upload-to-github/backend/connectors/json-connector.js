@@ -35,7 +35,9 @@ const KNOWN_CATEGORY_ALIASES = {
   main: 'mains', mains: 'mains', entree: 'mains', entrees: 'mains',
   starter: 'starters', starters: 'starters', appetizer: 'starters', appetizers: 'starters',
   drink: 'drinks', drinks: 'drinks', beverage: 'drinks', beverages: 'drinks', coffee: 'drinks', chai: 'drinks',
-  dessert: 'desserts', desserts: 'desserts'
+  dessert: 'desserts', desserts: 'desserts',
+  lamp: 'lamps', lamps: 'lamps', light: 'lamps', lights: 'lamps', lighting: 'lamps',
+  chair: 'chairs', chairs: 'chairs', seating: 'chairs'
 };
 
 function resolveSafeLocalPath(filePath) {
@@ -52,6 +54,30 @@ function parsePriceValue(value) {
   if (!cleaned) return null;
   const n = Number(cleaned);
   return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Shared price boundary comparison helper (used across JSON, CSV, and Relational connectors).
+ *   under / below / less than -> exclusive (<)
+ *   up to / at most / max / within -> inclusive (<=)
+ *   above / over / more than -> exclusive (>)
+ *   at least / min -> inclusive (>=)
+ */
+function matchesPriceBounds(price, { minPrice = null, maxPrice = null, minPriceInclusive = true, maxPriceInclusive = true } = {}) {
+  const hasMin = minPrice !== null && minPrice !== undefined && minPrice !== '' && Number.isFinite(Number(minPrice));
+  const hasMax = maxPrice !== null && maxPrice !== undefined && maxPrice !== '' && Number.isFinite(Number(maxPrice));
+  if (!hasMin && !hasMax) return true;
+  const p = parsePriceValue(price);
+  if (p === null) return false;
+  if (hasMax) {
+    const maxP = Number(maxPrice);
+    if (maxPriceInclusive ? p > maxP : p >= maxP) return false;
+  }
+  if (hasMin) {
+    const minP = Number(minPrice);
+    if (minPriceInclusive ? p < minP : p <= minP) return false;
+  }
+  return true;
 }
 
 function singularize(word) {
@@ -198,22 +224,12 @@ function filterRecords(records, params = {}, connector, context = {}) {
     rows = rows.filter(r => String(r.date || r.day || '').toLowerCase().includes(dateStr));
   }
 
-  // Budget / price range filters
+  // Budget / price range filters (shared exact/inclusive semantics)
   if (params.maxPrice !== null && params.maxPrice !== undefined && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice))) {
-    const maxP = Number(params.maxPrice);
-    const inclusive = params.maxPriceInclusive !== false;
-    rows = rows.filter(r => {
-      const p = parsePriceValue(r.price);
-      return p !== null && (inclusive ? p <= maxP : p < maxP);
-    });
+    rows = rows.filter(r => matchesPriceBounds(r.price, { maxPrice: params.maxPrice, maxPriceInclusive: params.maxPriceInclusive !== false }));
   }
   if (params.minPrice !== null && params.minPrice !== undefined && params.minPrice !== '' && Number.isFinite(Number(params.minPrice))) {
-    const minP = Number(params.minPrice);
-    const inclusive = params.minPriceInclusive !== false;
-    rows = rows.filter(r => {
-      const p = parsePriceValue(r.price);
-      return p !== null && (inclusive ? p >= minP : p > minP);
-    });
+    rows = rows.filter(r => matchesPriceBounds(r.price, { minPrice: params.minPrice, minPriceInclusive: params.minPriceInclusive !== false }));
   }
 
   // Inventory / availability filter
@@ -275,9 +291,10 @@ function filterRecords(records, params = {}, connector, context = {}) {
     rows = rows.slice().sort((a, b) => (Number(b.batteryHours) || 0) - (Number(a.batteryHours) || 0));
   }
 
-  const limit = Math.min(20, Math.max(1, Number(params.limit) || 6));
+  const totalMatched = rows.length;
+  const limit = params.unbounded === true ? rows.length : Math.min(200, Math.max(1, Number(params.limit) || 6));
   const projected = rows.slice(0, limit).map(r => projectRecord(r, connector.allowedFields));
-  return { records: projected, totalMatched: rows.length };
+  return { records: projected, totalMatched };
 }
 
 class JsonConnector extends BaseConnector {
@@ -334,6 +351,7 @@ module.exports = {
   filterRecords,
   resolveSafeLocalPath,
   parsePriceValue,
+  matchesPriceBounds,
   singularize,
   extractProductTypeTokens,
   KNOWN_CATEGORY_ALIASES,

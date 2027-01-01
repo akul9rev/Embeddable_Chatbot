@@ -73,9 +73,10 @@ async function discoverPostgresSchema({ connectionString, connectionStringEnv, s
   try {
     if (typeof _queryFn !== 'function') {
       const isLocal = /^postgres(ql)?:\/\/[^@]*@?(localhost|127\.0\.0\.1)\b/i.test(dsn);
+      const rejectUnauthorized = process.env.DATABASE_SSL_REJECT_UNAUTHORIZED === 'false' ? false : true;
       pool = new Pool({
         connectionString: dsn,
-        ssl: ssl === false || isLocal ? false : { rejectUnauthorized: false },
+        ssl: ssl === false || isLocal ? false : { rejectUnauthorized },
         max: 2,
         connectionTimeoutMillis: 5000
       });

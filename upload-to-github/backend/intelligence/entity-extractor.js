@@ -22,7 +22,9 @@ const CATEGORY_PATTERNS = [
   ['desserts', /\b(desserts?|sweets?|cakes?)\b|मिठाई/i],
   ['laptops', /\b(laptops?|notebooks?|ultrabooks?)\b/i],
   ['tablets', /\b(tablets?|ipads?|tabs?)\b/i],
-  ['courses', /\b(courses?|bootcamps?|classes?|programs?)\b/i]
+  ['courses', /\b(courses?|bootcamps?|classes?|programs?)\b/i],
+  ['lamps', /\b(lamps?|lights?|lighting)\b/i],
+  ['chairs', /\b(chairs?|seating)\b/i]
 ];
 
 const KNOWN_BRANDS = ['hp', 'dell', 'lenovo', 'samsung', 'apple', 'asus', 'acer', 'nike', 'puma', 'adidas', 'noir vogue'];

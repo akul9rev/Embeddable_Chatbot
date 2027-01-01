@@ -39,8 +39,12 @@ class PostgresConnector extends BaseConnector {
     this.priceColumn = String(this.settings.priceColumn || '').trim();
     this.stockColumn = String(this.settings.stockColumn || '').trim();
     this.categoryColumn = String(this.settings.categoryColumn || '').trim();
+    this.brandColumn = String(this.settings.brandColumn || '').trim();
+    this.colorColumn = String(this.settings.colorColumn || '').trim();
+    this.sizeColumn = String(this.settings.sizeColumn || '').trim();
     this.dateColumn = String(this.settings.dateColumn || '').trim();
     this.orderIdColumn = String(this.settings.orderIdColumn || '').trim();
+    this.rejectUnauthorized = this.settings.rejectUnauthorized !== false;
     this.pool = null;
   }
 
@@ -84,6 +88,24 @@ class PostgresConnector extends BaseConnector {
       where.push(`${quoteIdent(col)} ILIKE ${pushParam(`%${String(params.category).slice(0, 80)}%`)}`);
     }
 
+    if (params.brand) {
+      if (!this.brandColumn) throw new Error('UNSUPPORTED_FILTER: brand');
+      const col = assertSafeIdentifier(this.brandColumn, this.allowedFields, 'brandColumn');
+      where.push(`${quoteIdent(col)} ILIKE ${pushParam(`%${String(params.brand).slice(0, 80)}%`)}`);
+    }
+
+    if (params.color) {
+      if (!this.colorColumn) throw new Error('UNSUPPORTED_FILTER: color');
+      const col = assertSafeIdentifier(this.colorColumn, this.allowedFields, 'colorColumn');
+      where.push(`${quoteIdent(col)} ILIKE ${pushParam(`%${String(params.color).slice(0, 60)}%`)}`);
+    }
+
+    if (params.size) {
+      if (!this.sizeColumn) throw new Error('UNSUPPORTED_FILTER: size');
+      const col = assertSafeIdentifier(this.sizeColumn, this.allowedFields, 'sizeColumn');
+      where.push(`${quoteIdent(col)}::text ILIKE ${pushParam(String(params.size).slice(0, 30))}`);
+    }
+
     if (params.excludeCategory && this.categoryColumn) {
       const col = assertSafeIdentifier(this.categoryColumn, this.allowedFields, 'categoryColumn');
       const exList = Array.isArray(params.excludeCategory) ? params.excludeCategory : [params.excludeCategory];
@@ -91,6 +113,10 @@ class PostgresConnector extends BaseConnector {
         if (!ex) continue;
         where.push(`${quoteIdent(col)} NOT ILIKE ${pushParam(`%${String(ex).slice(0, 80)}%`)}`);
       }
+    }
+
+    if (params.excludeCategory && !this.categoryColumn) {
+      throw new Error('UNSUPPORTED_FILTER: excludeCategory');
     }
 
     if (params.date && this.dateColumn) {
@@ -139,9 +165,9 @@ class PostgresConnector extends BaseConnector {
       orderBySql = ` ORDER BY ${quoteIdent(col)} ${params.sortBy === 'price_asc' ? 'ASC' : 'DESC'}`;
     }
 
-    const limit = Math.min(20, Math.max(1, Number(params.limit) || 6));
+    const limit = Math.min(200, Math.max(1, Number(params.limit) || 6));
     const limitPh = pushParam(limit);
-    const sql = `SELECT ${sqlCols} FROM ${quoteIdent(table)}${where.length ? ' WHERE ' + where.join(' AND ') : ''}${orderBySql} LIMIT ${limitPh}`;
+    const sql = `SELECT ${sqlCols}, COUNT(*) OVER() AS _ec_total_matched FROM ${quoteIdent(table)}${where.length ? ' WHERE ' + where.join(' AND ') : ''}${orderBySql} LIMIT ${limitPh}`;
     return { sql, values };
   }
 
@@ -155,9 +181,10 @@ class PostgresConnector extends BaseConnector {
 
     if (!this.pool) {
       const isLocal = /^postgres(ql)?:\/\/[^@]*@?(localhost|127\.0\.0\.1)\b/i.test(dsn);
+      const rejectUnauthorized = process.env.DATABASE_SSL_REJECT_UNAUTHORIZED === 'false' ? false : this.rejectUnauthorized;
       this.pool = new Pool({
         connectionString: dsn,
-        ssl: this.settings.ssl === false || isLocal ? false : { rejectUnauthorized: false },
+        ssl: this.settings.ssl === false || isLocal ? false : { rejectUnauthorized },
         max: 4,
         connectionTimeoutMillis: 5000
       });
@@ -198,16 +225,36 @@ class PostgresConnector extends BaseConnector {
     const access = this.assertCustomerAccess(context);
     if (!access.ok) return access;
 
-    const { sql, values } = this.buildReadOnlyQuery(params, context);
-    const rows = await this.executeReadOnly(sql, values);
+    let built;
+    try {
+      built = this.buildReadOnlyQuery(params, context);
+    } catch (err) {
+      if (String(err.message || '').startsWith('UNSUPPORTED_FILTER:')) {
+        return {
+          ok: false,
+          error: 'unsupported_filter',
+          message: err.message
+        };
+      }
+      throw err;
+    }
+    const rows = await this.executeReadOnly(built.sql, built.values);
+    const totalMatched = rows.length > 0 && rows[0]._ec_total_matched != null
+      ? Number(rows[0]._ec_total_matched)
+      : rows.length;
+    const cleanRows = rows.map(r => {
+      if (!r || !('_ec_total_matched' in r)) return r;
+      const { _ec_total_matched, ...rest } = r;
+      return rest;
+    });
     return {
       ok: true,
       connectorId: this.id,
       connectorName: this.name,
       connectorType: this.type,
       capability: this.capability,
-      records: rows,
-      totalMatched: rows.length,
+      records: cleanRows,
+      totalMatched,
       sources: [{ label: `${this.name} (${this.table})`, type: this.type }]
     };
   }

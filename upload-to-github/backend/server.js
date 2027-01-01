@@ -1087,7 +1087,59 @@ app.post('/api/understanding/spreadsheet', authenticateAdmin, rateLimit, async (
         return res.status(400).json({ success: false, error: val.errors.join(' '), validation: val });
       }
       // Preserve distinct price fields & compute effective selling price safely
-      const { normalizedRows, allowedFields } = normalizeSpreadsheetRecords(allRecords, userMappings, analysis.currency);
+      let { normalizedRows, allowedFields } = normalizeSpreadsheetRecords(allRecords, userMappings, analysis.currency);
+
+      // Apply validated owner natural-language rules directly to imported records!
+      const incomingRules = Array.isArray(req.body?.rules) ? req.body.rules : [];
+      const appliedRules = [];
+      for (const rule of incomingRules) {
+        if (!rule || typeof rule !== 'object' || !rule.operator) continue;
+        if (rule.operator === 'price_unit_scale' && Number(rule.scale) > 1) {
+          const scale = Number(rule.scale);
+          normalizedRows = normalizedRows.map(r => {
+            const copy = { ...r };
+            for (const pk of ['price', 'sellingPrice', 'originalPrice', 'discountedPrice', 'taxInclusivePrice', 'taxExclusivePrice']) {
+              if (typeof copy[pk] === 'number' && Number.isFinite(copy[pk])) copy[pk] = copy[pk] / scale;
+            }
+            if (rule.currency) copy.currency = rule.currency;
+            return copy;
+          });
+          appliedRules.push(rule);
+        } else if (rule.operator === 'exclude_when_equals' && rule.field) {
+          const targetVal = String(rule.value ?? '').toLowerCase();
+          normalizedRows = normalizedRows.filter(r => String(r[rule.field] ?? '').toLowerCase() !== targetVal);
+          appliedRules.push(rule);
+        } else if (rule.operator === 'require_field_gt' && rule.field) {
+          const minVal = Number(rule.value ?? 0);
+          normalizedRows = normalizedRows.filter(r => Number(r[rule.field] ?? 0) > minVal);
+          appliedRules.push(rule);
+        } else if (rule.operator === 'hide_field' && rule.field) {
+          const fLow = String(rule.field).toLowerCase();
+          allowedFields = allowedFields.filter(f => f.toLowerCase() !== fLow);
+          normalizedRows = normalizedRows.map(r => {
+            const copy = { ...r };
+            for (const k of Object.keys(copy)) {
+              if (k.toLowerCase() === fLow) delete copy[k];
+            }
+            return copy;
+          });
+          appliedRules.push(rule);
+        } else if (rule.operator === 'use_field_as' && rule.field && rule.targetRole === 'selling_price') {
+          normalizedRows = normalizedRows.map((r, i) => {
+            const rawVal = allRecords[i]?.[rule.field];
+            if (typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+              return { ...r, sellingPrice: rawVal, price: rawVal };
+            }
+            return r;
+          });
+          appliedRules.push(rule);
+        }
+      }
+
+      if (appliedRules.length > 0) {
+        const existingProf = (await profileStore.getAsync(configId)) || profileStore.createDefaultProfile(configId);
+        await profileStore.saveAsync(configId, { ...existingProf, rules: appliedRules }, 'Saved spreadsheet rules');
+      }
       const capability = analysis.detectedBusinessType.primary === 'restaurant' ? 'menu'
         : analysis.detectedBusinessType.primary === 'education' ? 'courses'
           : 'products';
@@ -1157,7 +1209,7 @@ app.post('/api/understanding/schema/discover', authenticateAdmin, async (req, re
       approvedTables: req.body?.approvedTables || null,
       allowSamples: false
     });
-    const prevProfile = profileStore.get(configId);
+    const prevProfile = await profileStore.getAsync(configId);
     const changes = prevProfile?.schemaSnapshots?.length
       ? detectSchemaChanges(prevProfile.schemaSnapshots[0].tables || [], discovered.tables, prevProfile.mappings || [])
       : { changed: false, issues: [], suggestions: [] };
@@ -1196,7 +1248,7 @@ app.post('/api/understanding/summary', authenticateAdmin, async (req, res) => {
   }
   const config = await storage.getWidgetConfig(configId, { includeDraft: true });
   const connectors = connectorRegistry.getConnectorsForConfig(configId, { enabledOnly: true });
-  const profile = profileStore.get(configId);
+  const profile = await profileStore.getAsync(configId);
   const summary = buildHumanDiscoverySummary({ config, connectors, profile, rowCounts: req.body?.rowCounts || {} });
   return res.json({ success: true, summary });
 });

@@ -36,8 +36,80 @@ function pickByPriority(connectors, topic, fallbackCap) {
   });
 }
 
+function escapeRegex(s) {
+  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasStrictEntityBoundary(textLow, entityNameLow) {
+  const re = new RegExp(`(?:^|[^a-z0-9])${escapeRegex(entityNameLow)}(?:$|[^a-z0-9])`, 'i');
+  return re.test(textLow);
+}
+
 /**
- * Finds exact product/dish names (or SKU) mentioned inside the user's message across connectors.
+ * Merges results across ALL complementary enabled connectors for a capability,
+ * deduplicating by `(sku || normalized name)` with higher priority / newer winning.
+ */
+async function queryMergedConnectors(conns = [], params = {}, context = {}) {
+  const merged = [];
+  const seenKeys = new Set();
+  const sources = [];
+  let totalMatched = 0;
+  let anyOk = false;
+  const usedIds = [];
+  const mergeParams = { ...params, unbounded: params.sortBy ? true : false, limit: params.sortBy ? 200 : Math.max(Number(params.limit) || 6, 20) };
+
+  for (const conn of conns) {
+    const res = await conn.query(mergeParams, context);
+    if (!res.ok) continue;
+    anyOk = true;
+    usedIds.push(conn.id);
+    if (Array.isArray(res.sources)) sources.push(...res.sources);
+    let addedHere = 0;
+    for (const rec of res.records || []) {
+      const key = String(rec.sku || rec.orderId || rec.name || rec.dish || rec.id || '').trim().toLowerCase();
+      if (key && seenKeys.has(key)) continue;
+      if (key) seenKeys.add(key);
+      merged.push(rec);
+      addedHere += 1;
+    }
+    totalMatched += (res.totalMatched > (res.records || []).length ? res.totalMatched : addedHere);
+  }
+
+  if (!anyOk) return { ok: false, records: [], totalMatched: 0, sources: [], usedIds: [] };
+
+  // Global sort AFTER merging complementary sources!
+  if (params.sortBy === 'price_asc') {
+    merged.sort((a, b) => (Number(a.price ?? Infinity)) - (Number(b.price ?? Infinity)));
+  } else if (params.sortBy === 'price_desc') {
+    merged.sort((a, b) => (Number(b.price ?? -Infinity)) - (Number(a.price ?? -Infinity)));
+  } else if (params.sortBy === 'rating_desc') {
+    merged.sort((a, b) => (Number(b.rating) || 0) - (Number(a.rating) || 0));
+  } else if (params.sortBy === 'battery_desc') {
+    merged.sort((a, b) => (Number(b.batteryHours) || 0) - (Number(a.batteryHours) || 0));
+  }
+
+  const finalLimit = Math.min(200, Math.max(1, Number(params.limit) || 6));
+  const uniqueSources = [];
+  const seenSrc = new Set();
+  for (const s of sources) {
+    const k = `${s.label}:${s.type}`;
+    if (!seenSrc.has(k)) { seenSrc.add(k); uniqueSources.push(s); }
+  }
+
+  return {
+    ok: true,
+    records: merged.slice(0, finalLimit),
+    totalMatched: Math.max(merged.length, totalMatched === 0 ? 0 : (conns.length === 1 ? totalMatched : merged.length)),
+    sources: uniqueSources,
+    usedIds,
+    primaryId: usedIds[0] || conns[0]?.id
+  };
+}
+
+/**
+ * Finds exact product/dish names (or SKU) mentioned inside the user's message across ALL
+ * records of ALL complementary product/menu connectors using strict word/numeric boundaries.
+ * Longest exact match always wins ("Lamp Model 34" never matches "Lamp Model 3"!).
  */
 async function findMentionedProducts(plan, connectors, context) {
   const candidates = connectors
@@ -48,17 +120,32 @@ async function findMentionedProducts(plan, connectors, context) {
   const seenNames = new Set();
 
   for (const conn of candidates) {
-    const res = await conn.query({ limit: 50 }, context);
+    // Full targeted scan for local JSON/CSV; fallback to query-scoped lookup on remote connectors
+    const res = (conn.type === 'json' || conn.type === 'csv')
+      ? await conn.query({ unbounded: true }, context)
+      : await conn.query({ query: plan.sku || plan.query || plan.raw, limit: 20 }, context);
     if (!res.ok) continue;
     for (const rec of res.records || []) {
-      const name = String(rec.name || rec.dish || '').toLowerCase();
+      const name = String(rec.name || rec.dish || '').trim();
+      const nameLow = name.toLowerCase();
       const sku = String(rec.sku || '').toUpperCase();
-      if (name && seenNames.has(name)) continue;
-      if ((plan.sku && sku && sku === plan.sku) || (name.length >= 4 && lowerText.includes(name))) {
-        seenNames.add(name);
-        found.push({ rec, conn });
+      if (nameLow && seenNames.has(nameLow)) continue;
+      const skuHit = Boolean(plan.sku && sku && sku === plan.sku);
+      const nameHit = nameLow.length >= 3 && hasStrictEntityBoundary(lowerText, nameLow);
+      if (skuHit || nameHit) {
+        seenNames.add(nameLow);
+        found.push({ rec, conn, matchLen: skuHit ? 1000 : nameLow.length });
       }
     }
+  }
+
+  // Longest exact match wins (e.g. "iPhone 15 Pro" over "iPhone 15")
+  found.sort((a, b) => b.matchLen - a.matchLen);
+  if (found.length > 1 && found[0].matchLen > found[1].matchLen) {
+    // Check if shorter match is strictly contained inside the longest match
+    const topName = String(found[0].rec.name || found[0].rec.dish || '').toLowerCase();
+    const filtered = found.filter((f, idx) => idx === 0 || !topName.includes(String(f.rec.name || f.rec.dish || '').toLowerCase()));
+    return filtered;
   }
   return found;
 }
@@ -267,6 +354,22 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
   // 4. Exact product/dish mention or SKU lookup (always returns exact price/stock honestly!)
   if (!plan.isFollowUp) {
     const mentioned = await findMentionedProducts(plan, connectors, context);
+    if (mentioned.length === 0) {
+      const modelMatch = plan.raw.match(/\b([a-z][a-z\s]{1,24}\s+model\s+\d+[a-z]?)\b/i);
+      if (modelMatch && (plan.asksPrice || plan.asksStock)) {
+        const missingName = modelMatch[1].replace(/^(?:how\s+much\s+is|price\s+of|is|the)\s+/i, '').trim();
+        return {
+          handled: true,
+          answer: `I couldn't find **${missingName}** in the catalog. Please double-check the model number or ask to browse available options.`,
+          cards: [],
+          toolUsed: 'exact_lookup',
+          records: [],
+          sources: [],
+          matched: true,
+          intent: 'product_not_found'
+        };
+      }
+    }
     if (mentioned.length === 1) {
       const { rec, conn } = mentioned[0];
       const text = (plan.color || plan.size)
@@ -434,16 +537,16 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     }
   }
 
-  // 9. Products: budget, category, sorting, cheapest/most expensive, count, colours, sizes, inventory
+  // 9. Products: merge across ALL complementary enabled product connectors!
   if (['product_search', 'product_price', 'inventory', 'count'].includes(plan.intent) || (plan.asksStock && byCap('products').length)) {
     const prodConns = byCap('products');
     if (prodConns.length) {
-      const params = toConnectorParams({ ...plan, limit: plan.asksCount ? 20 : plan.limit });
-      const res = await prodConns[0].query(params, context);
+      const params = toConnectorParams({ ...plan, limit: plan.asksCount ? 200 : plan.limit });
+      const res = await queryMergedConnectors(prodConns, params, context);
       if (res.ok) {
         // Avoid swallowing general KB/FAQ questions (like "FW26 New Arrivals") as empty product searches
         const hasStructuredFilter = Boolean(plan.category || plan.maxPrice !== null || plan.minPrice !== null || plan.sortBy || plan.sku || plan.color || plan.size || plan.inStockOnly || plan.asksCount || plan.asksStock);
-        if (!res.records.length && !hasStructuredFilter && !/\b(shoes?|sneakers?|boots?|laptops?|phones?|jackets?|coats?)\b/i.test(plan.raw)) {
+        if (!res.records.length && !hasStructuredFilter && !/\b(shoes?|sneakers?|boots?|laptops?|phones?|jackets?|coats?|lamps?|chairs?|model\s+\d+)\b/i.test(plan.raw)) {
           return null;
         }
         const composed = plan.asksCount
@@ -453,7 +556,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           handled: true,
           answer: composed.text,
           cards: composed.cards,
-          toolUsed: prodConns[0].id,
+          toolUsed: res.primaryId,
           records: res.records,
           totalMatched: res.totalMatched,
           sources: res.sources,
@@ -461,7 +564,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           intent: plan.asksCount ? 'count' : plan.asksStock ? 'inventory' : 'products',
           nextQueryState: {
             capability: 'products',
-            connectorId: prodConns[0].id,
+            connectorId: res.primaryId,
             ...params,
             selectedProduct: res.records.length === 1 ? res.records[0] : null,
             lastRecords: res.records

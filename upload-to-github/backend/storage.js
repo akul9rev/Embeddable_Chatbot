@@ -19,15 +19,16 @@ const LEGACY_LEADS_FILE = path.join(DATA_DIR, 'leads.json');
 const MIGRATION_FILE = path.join(__dirname, 'migrations', '001_init.sql');
 
 function shouldUseSsl(connectionString) {
+  const rejectUnauthorized = process.env.DATABASE_SSL_REJECT_UNAUTHORIZED === 'false' ? false : true;
   if (process.env.DATABASE_SSL === 'false') return false;
-  if (process.env.DATABASE_SSL === 'true') return { rejectUnauthorized: false };
+  if (process.env.DATABASE_SSL === 'true') return { rejectUnauthorized };
   try {
     const host = new URL(connectionString).hostname.toLowerCase();
     if (host === 'localhost' || host === '127.0.0.1') return false;
   } catch {
     // ignore
   }
-  return { rejectUnauthorized: false };
+  return { rejectUnauthorized };
 }
 
 function normalizeTopicKey(question) {

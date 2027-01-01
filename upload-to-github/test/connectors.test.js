@@ -113,7 +113,7 @@ describe('Connector security & modular interfaces', () => {
       { verifiedCustomerId: 'cust_42' }
     );
     assert.equal(ok.ok, true);
-    assert.match(lastSql, /SELECT "sku", "name", "price", "stock", "customer_id" FROM "products" WHERE "customer_id" = \$1/);
+    assert.match(lastSql, /SELECT "sku", "name", "price", "stock", "customer_id", COUNT\(\*\) OVER\(\) AS _ec_total_matched FROM "products" WHERE "customer_id" = \$1/);
     assert.match(lastSql, /"price" <= \$2/);
     assert.match(lastSql, /"stock" > 0/);
     assert.equal(lastParams[0], 'cust_42');

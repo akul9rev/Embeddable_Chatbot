@@ -11,6 +11,8 @@
  * Supports bounded 1:1, 1:N, M:N (via junction lookup), and category hierarchies.
  */
 
+const { matchesPriceBounds } = require('../connectors/json-connector');
+
 const MAX_RELATION_DEPTH = 2;
 
 function norm(s) {
@@ -51,6 +53,8 @@ function queryRelationalCatalog(dataset = {}, filters = {}) {
   const reqSize = filters.size ? norm(filters.size) : null;
   const reqMinPrice = filters.minPrice != null ? Number(filters.minPrice) : null;
   const reqMaxPrice = filters.maxPrice != null ? Number(filters.maxPrice) : null;
+  const minPriceInclusive = filters.minPriceInclusive !== false;
+  const maxPriceInclusive = filters.maxPriceInclusive !== false;
   const inStockOnly = Boolean(filters.inStockOnly);
   const excludeColor = filters.excludeColor ? norm(filters.excludeColor) : null;
 
@@ -77,8 +81,7 @@ function queryRelationalCatalog(dataset = {}, filters = {}) {
       if (reqColor && !norm(prod.color).includes(reqColor)) continue;
       if (excludeColor && norm(prod.color).includes(excludeColor)) continue;
       if (reqSize && norm(prod.size) !== reqSize) continue;
-      if (reqMaxPrice != null && (!Number.isFinite(price) || price > reqMaxPrice)) continue;
-      if (reqMinPrice != null && (!Number.isFinite(price) || price < reqMinPrice)) continue;
+      if (!matchesPriceBounds(price, { minPrice: reqMinPrice, maxPrice: reqMaxPrice, minPriceInclusive, maxPriceInclusive })) continue;
       if (inStockOnly && stock !== null && stock <= 0) continue;
       matches.push({
         productId: pid,
@@ -107,8 +110,7 @@ function queryRelationalCatalog(dataset = {}, filters = {}) {
       if (reqColor && vColor !== reqColor) continue;
       if (excludeColor && vColor === excludeColor) continue;
       if (reqSize && vSize !== reqSize) continue;
-      if (reqMaxPrice != null && (!Number.isFinite(vPrice) || vPrice > reqMaxPrice)) continue;
-      if (reqMinPrice != null && (!Number.isFinite(vPrice) || vPrice < reqMinPrice)) continue;
+      if (!matchesPriceBounds(vPrice, { minPrice: reqMinPrice, maxPrice: reqMaxPrice, minPriceInclusive, maxPriceInclusive })) continue;
       if (inStockOnly && (availQty === null || availQty <= 0)) continue;
 
       validVariants.push({
