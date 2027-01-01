@@ -1,0 +1,20 @@
+[
+  {
+    "orderId": "ORD-1001",
+    "customerId": "cust_ananya",
+    "status": "Shipped",
+    "items": "Heavyweight Organic Tee (M), Minimal Leather Tote",
+    "total": 3998,
+    "currency": "INR",
+    "eta": "2–3 business days"
+  },
+  {
+    "orderId": "ORD-1002",
+    "customerId": "cust_rohan",
+    "status": "Processing",
+    "items": "Cropped Utility Jacket (L)",
+    "total": 3499,
+    "currency": "INR",
+    "eta": "Ships within 24 hours"
+  }
+]

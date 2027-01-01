@@ -1,0 +1,7 @@
+sku,name,category,price,currency,dietary,available,description
+SG-01,Malabar Coconut Curry,mains,420,INR,vegan,true,Slow-simmered seasonal vegetables with steamed appam
+SG-02,Charred Cauliflower Bowl,mains,380,INR,vegan,true,Roasted florets over spiced millet and herb tahini
+SG-03,Smoked Paneer Kulcha,starters,340,INR,vegetarian,true,Wood-fired sourdough kulcha with mint chutney
+SG-04,Cardamom Cold Brew,drinks,220,INR,vegan,true,Single-estate Chikmagalur cold brew infused with green cardamom
+SG-05,Masala Chai Carafe,drinks,160,INR,vegetarian,true,Assam loose-leaf chai simmered with fresh ginger
+SG-06,Coastal Prawn Moilee,mains,580,INR,non-veg,false,Temporarily sold out for today's service

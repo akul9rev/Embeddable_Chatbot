@@ -1,0 +1,62 @@
+[
+  {
+    "sku": "NV-TEE-01",
+    "name": "Heavyweight Organic Tee",
+    "category": "essentials",
+    "price": 1499,
+    "currency": "INR",
+    "stock": 24,
+    "sizes": ["S", "M", "L", "XL"],
+    "description": "Boxy relaxed fit in charcoal, bone, and espresso."
+  },
+  {
+    "sku": "NV-KNT-02",
+    "name": "Merino Rib Knit",
+    "category": "knitwear",
+    "price": 2899,
+    "currency": "INR",
+    "stock": 9,
+    "sizes": ["S", "M", "L"],
+    "description": "Breathable fine-gauge merino layer ideal under coats."
+  },
+  {
+    "sku": "NV-TRS-03",
+    "name": "Pleated Wide-Leg Trouser",
+    "category": "trousers",
+    "price": 3299,
+    "currency": "INR",
+    "stock": 14,
+    "sizes": ["28", "30", "32", "34"],
+    "description": "Mid-rise drape with concealed front hook."
+  },
+  {
+    "sku": "NV-JKT-04",
+    "name": "Cropped Utility Jacket",
+    "category": "jacket",
+    "price": 3499,
+    "currency": "INR",
+    "stock": 6,
+    "sizes": ["M", "L"],
+    "description": "Matte water-resistant cotton twill shell for everyday layering."
+  },
+  {
+    "sku": "NV-COT-05",
+    "name": "Double-Breasted Wool Coat",
+    "category": "outerwear",
+    "price": 7999,
+    "currency": "INR",
+    "stock": 0,
+    "sizes": ["S", "M", "L"],
+    "description": "Signature structured silhouette in recycled Italian wool blend (restocking soon)."
+  },
+  {
+    "sku": "NV-BAG-06",
+    "name": "Minimal Leather Tote",
+    "category": "accessories",
+    "price": 2499,
+    "currency": "INR",
+    "stock": 11,
+    "sizes": ["One Size"],
+    "description": "Full-grain matte black tote sized for a 14-inch laptop."
+  }
+]

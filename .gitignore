@@ -7,8 +7,10 @@ node_modules/
 **/.env
 *.local
 
-# Runtime data
-upload-to-github/data/
+# Runtime data (keep controlled fictional demo-datasets tracked)
+upload-to-github/data/store/
+upload-to-github/data/leads.json
+upload-to-github/data/*.tmp
 
 # Build / packaged archives
 upload-to-github/dist/

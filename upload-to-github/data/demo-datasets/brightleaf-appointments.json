@@ -1,0 +1,34 @@
+[
+  {
+    "id": "slot_1",
+    "date": "tomorrow",
+    "time": "10:00 AM",
+    "service": "New Patient Exam",
+    "dentist": "Dr. Meera Nair",
+    "available": true
+  },
+  {
+    "id": "slot_2",
+    "date": "tomorrow",
+    "time": "2:30 PM",
+    "service": "Routine Cleaning",
+    "dentist": "Dr. Kabir Rao",
+    "available": true
+  },
+  {
+    "id": "slot_3",
+    "date": "tomorrow",
+    "time": "5:00 PM",
+    "service": "Teeth Whitening Consult",
+    "dentist": "Dr. Meera Nair",
+    "available": false
+  },
+  {
+    "id": "slot_4",
+    "date": "2027-01-05",
+    "time": "11:15 AM",
+    "service": "Invisalign Consultation",
+    "dentist": "Dr. Kabir Rao",
+    "available": true
+  }
+]

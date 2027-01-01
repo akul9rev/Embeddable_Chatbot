@@ -1,0 +1,68 @@
+[
+  {
+    "id": "seed_nv_products",
+    "configId": "noir-vogue",
+    "name": "Noir Vogue Product Catalog",
+    "type": "json",
+    "capability": "products",
+    "description": "Live catalog with prices (INR), categories, sizes, and stock counts.",
+    "enabled": true,
+    "readOnly": true,
+    "requiresCustomerAuth": false,
+    "allowedFields": ["sku", "name", "category", "price", "currency", "stock", "sizes", "description"],
+    "settings": { "filePath": "demo-datasets/noir-vogue-products.json" }
+  },
+  {
+    "id": "seed_nv_orders",
+    "configId": "noir-vogue",
+    "name": "Noir Vogue Customer Orders",
+    "type": "json",
+    "capability": "orders",
+    "description": "Authenticated customer-only order lookup (requires signed visitor token).",
+    "enabled": true,
+    "readOnly": true,
+    "requiresCustomerAuth": true,
+    "customerIdField": "customerId",
+    "allowedFields": ["orderId", "status", "items", "total", "currency", "eta"],
+    "settings": { "filePath": "demo-datasets/noir-vogue-orders.json" }
+  },
+  {
+    "id": "seed_sg_menu",
+    "configId": "spice-garden",
+    "name": "Spice Garden Menu (CSV)",
+    "type": "csv",
+    "capability": "menu",
+    "description": "Live restaurant menu with dietary tags, prices, and dish availability.",
+    "enabled": true,
+    "readOnly": true,
+    "requiresCustomerAuth": false,
+    "allowedFields": ["sku", "name", "category", "price", "currency", "dietary", "available", "description"],
+    "settings": { "filePath": "demo-datasets/spice-garden-menu.csv" }
+  },
+  {
+    "id": "seed_cd_docs",
+    "configId": "default",
+    "name": "CloudDesk Product Docs (Markdown)",
+    "type": "docs",
+    "capability": "docs",
+    "description": "Searchable product and API documentation with chunked RAG retrieval.",
+    "enabled": true,
+    "readOnly": true,
+    "requiresCustomerAuth": false,
+    "allowedFields": [],
+    "settings": { "filePath": "demo-datasets/clouddesk-docs.md" }
+  },
+  {
+    "id": "seed_bl_appointments",
+    "configId": "brightleaf-clinic",
+    "name": "Brightleaf Dental Slots",
+    "type": "json",
+    "capability": "appointments",
+    "description": "Appointment availability schedule (sample fixture).",
+    "enabled": true,
+    "readOnly": true,
+    "requiresCustomerAuth": false,
+    "allowedFields": ["date", "time", "service", "dentist", "available"],
+    "settings": { "filePath": "demo-datasets/brightleaf-appointments.json" }
+  }
+]
