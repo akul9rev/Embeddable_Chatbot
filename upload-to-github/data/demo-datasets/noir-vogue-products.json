@@ -7,6 +7,7 @@
     "currency": "INR",
     "stock": 24,
     "sizes": ["S", "M", "L", "XL"],
+    "colors": ["charcoal", "bone", "espresso"],
     "description": "Boxy relaxed fit in charcoal, bone, and espresso."
   },
   {
@@ -57,6 +58,7 @@
     "currency": "INR",
     "stock": 11,
     "sizes": ["One Size"],
+    "colors": ["black"],
     "description": "Full-grain matte black tote sized for a 14-inch laptop."
   }
 ]

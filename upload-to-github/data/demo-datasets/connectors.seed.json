@@ -9,7 +9,7 @@
     "enabled": true,
     "readOnly": true,
     "requiresCustomerAuth": false,
-    "allowedFields": ["sku", "name", "category", "price", "currency", "stock", "sizes", "description"],
+    "allowedFields": ["sku", "name", "category", "price", "currency", "stock", "sizes", "colors", "description"],
     "settings": { "filePath": "demo-datasets/noir-vogue-products.json" }
   },
   {

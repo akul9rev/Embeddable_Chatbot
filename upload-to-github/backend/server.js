@@ -5,7 +5,6 @@ const cors = require('cors');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { GoogleGenAI } = require('@google/genai');
 
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
@@ -27,13 +26,16 @@ const { dispatchLeadNotifications } = require('./notifications');
 const { authenticateAdmin, canAccessConfig, requireConfigScope } = require('./auth');
 const { ConnectorRegistry } = require('./connectors/registry');
 const { verifyCustomerToken, signCustomerToken } = require('./agent/customer-auth');
-const { routeWithDeterministicAgent, runGeminiAgentWithTools } = require('./agent/tool-router');
+const { ProviderRegistry } = require('./ai/provider-registry');
+const { UsageTracker } = require('./ai/usage-tracker');
+const { AiOrchestrator } = require('./ai/ai-orchestrator');
+const { EmbeddingService } = require('./intelligence/embedding-service');
+const { HybridRetriever } = require('./intelligence/hybrid-retriever');
 
 const PACKAGE_JSON = require(path.join(__dirname, '..', 'package.json'));
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-flash-latest';
 const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000;
 const RATE_LIMIT_MAX_REQUESTS = Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 120;
 const CHAT_RATE_LIMIT_MAX = Number(process.env.CHAT_RATE_LIMIT_MAX) || 30;
@@ -46,28 +48,16 @@ const MAX_SESSIONS = 2000;
 
 const storage = new StorageAdapter();
 const connectorRegistry = new ConnectorRegistry();
-
-const PLACEHOLDER_KEYS = new Set([
-  '',
-  'your_gemini_api_key_here',
-  'your_api_key_here',
-  'replace_me'
-]);
-
-function resolveGeminiClient() {
-  const rawKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (!rawKey || PLACEHOLDER_KEYS.has(rawKey.toLowerCase())) {
-    return null;
-  }
-  try {
-    return new GoogleGenAI({ apiKey: rawKey });
-  } catch {
-    console.error('AI client initialization failed.');
-    return null;
-  }
-}
-
-const aiClient = resolveGeminiClient();
+const providerRegistry = new ProviderRegistry();
+const usageTracker = new UsageTracker({ dailyGlobalCap: DAILY_AI_REQUEST_CAP });
+const embeddingService = new EmbeddingService();
+const hybridRetriever = new HybridRetriever(embeddingService);
+const orchestrator = new AiOrchestrator({
+  registry: providerRegistry,
+  usageTracker,
+  embeddingService,
+  hybridRetriever
+});
 
 // Security headers
 app.disable('x-powered-by');
@@ -322,16 +312,23 @@ async function recordChatOutcome({ config, session, message, replyText, matched,
 // =====================================================================
 
 app.get('/api/health', (req, res) => {
+  const aiStatus = providerRegistry.getPublicStatus();
+  const usage = usageTracker.getSummary();
+  const activeCloud = Boolean(aiStatus.activeCloudProvider);
   res.json({
     status: 'healthy',
     timestamp: new Date().toISOString(),
     version: PACKAGE_JSON.version,
-    aiConfigured: Boolean(aiClient),
-    model: aiClient ? GEMINI_MODEL : 'local-fallback',
+    aiConfigured: activeCloud,
+    aiProvider: aiStatus.primaryProvider,
+    activeCloudProvider: aiStatus.activeCloudProvider,
+    model: aiStatus.activeModel,
+    localProfile: embeddingService.getActiveProfile(),
     storage: storage.mode,
     webhookConfigured: Boolean((process.env.LEAD_WEBHOOK_URL || '').trim()),
-    dailyAiCap: DAILY_AI_REQUEST_CAP > 0 ? DAILY_AI_REQUEST_CAP : null,
-    aiRequestsToday: getAiRequestsToday(),
+    dailyAiCap: usage.dailyCap,
+    aiRequestsToday: usage.cloudRequests,
+    localCallsAvoided: usage.localCallsAvoided,
     activeSessions: chatSessions.size,
     uptimeSeconds: Math.floor(process.uptime())
   });
@@ -340,7 +337,7 @@ app.get('/api/health', (req, res) => {
 app.get('/api/ready', async (req, res) => {
   try {
     const status = await storage.ping();
-    res.json({ ready: true, storage: status.mode, aiConfigured: Boolean(aiClient) });
+    res.json({ ready: true, storage: status.mode, aiConfigured: Boolean(providerRegistry.getActiveProvider()) });
   } catch {
     res.status(503).json({ ready: false, error: 'Storage unavailable.' });
   }
@@ -397,94 +394,50 @@ app.post('/api/chat', chatRateLimit, async (req, res) => {
   const connectors = connectorRegistry.getConnectorsForConfig(config.id, { enabledOnly: true });
   const rawCustomerToken = req.body?.customerToken || req.get('X-Customer-Token') || '';
   const verifiedCustomer = verifyCustomerToken(rawCustomerToken, config.id);
-  const agentContext = {
-    verifiedCustomerId: verifiedCustomer ? verifiedCustomer.customerId : null,
-    configId: config.id,
-    lastQueryState: session.lastQueryState || null
-  };
 
   session.messages.push({ role: 'user', content: message, timestamp: new Date().toISOString() });
 
-  const runFallbackOrTool = async (sourceTag) => {
-    const toolHit = await routeWithDeterministicAgent(message, connectors, agentContext);
-    if (toolHit && toolHit.handled) {
-      if (toolHit.nextQueryState) session.lastQueryState = toolHit.nextQueryState;
-      await recordChatOutcome({
-        config, session, message,
-        replyText: toolHit.answer,
-        matched: toolHit.matched,
-        isAI: false,
-        source: `${sourceTag}-tool`
-      });
-      return {
-        success: true,
-        response: toolHit.answer,
-        sessionId,
-        isAI: false,
-        source: `${sourceTag}-tool`,
-        toolsCalled: [toolHit.toolUsed],
-        matched: toolHit.matched,
-        intent: toolHit.intent,
-        authRequired: Boolean(toolHit.authRequired),
-        sources: toolHit.sources || [],
-        offerLead: false,
-        timestamp: session.lastActivity
-      };
-    }
-    const fb = getStructuredFallbackResponse(message, config, priorHistory);
-    await recordChatOutcome({ config, session, message, replyText: fb.answer, matched: fb.matched, isAI: false, source: sourceTag });
-    return {
-      success: true,
-      response: fb.answer,
-      sessionId,
-      isAI: false,
-      source: sourceTag,
-      toolsCalled: [],
-      matched: fb.matched,
-      intent: fb.intent,
-      sources: fb.sources,
-      offerLead: fb.offerLead,
-      timestamp: session.lastActivity
-    };
-  };
+  const result = await orchestrator.handleMessage({
+    message,
+    config,
+    session,
+    priorHistory,
+    connectors,
+    verifiedCustomerId: verifiedCustomer ? verifiedCustomer.customerId : null,
+    pageContext
+  });
 
-  const canUseAI = Boolean(aiClient) && consumeDailyAiQuota();
-  if (!canUseAI) {
-    return res.json(await runFallbackOrTool(aiClient ? 'fallback-budget' : 'fallback'));
-  }
+  await recordChatOutcome({
+    config,
+    session,
+    message,
+    replyText: result.response,
+    matched: result.matched,
+    isAI: result.isAI,
+    source: result.source
+  });
 
-  try {
-    const systemInstruction = buildSystemInstruction(config, pageContext);
-    const agentOut = await runGeminiAgentWithTools({
-      aiClient,
-      model: GEMINI_MODEL,
-      contents: buildGeminiContents(session.messages),
-      systemInstruction,
-      connectors,
-      context: agentContext
-    });
-
-    if (!agentOut.text) {
-      return res.json(await runFallbackOrTool('fallback'));
-    }
-
-    await recordChatOutcome({ config, session, message, replyText: agentOut.text, matched: true, isAI: true, source: 'gemini' });
-    return res.json({
-      success: true,
-      response: agentOut.text,
-      sessionId,
-      isAI: true,
-      source: 'gemini',
-      model: GEMINI_MODEL,
-      toolsCalled: agentOut.toolsCalled,
-      matched: true,
-      sources: agentOut.sources || [],
-      offerLead: false,
-      timestamp: session.lastActivity
-    });
-  } catch {
-    return res.json(await runFallbackOrTool('fallback-recovery'));
-  }
+  return res.json({
+    success: true,
+    response: result.response,
+    cards: result.cards || [],
+    sessionId,
+    isAI: result.isAI,
+    source: result.source,
+    engine: result.engine,
+    model: result.model || null,
+    toolsCalled: result.toolsCalled || [],
+    matched: result.matched,
+    intent: result.intent,
+    authRequired: Boolean(result.authRequired),
+    confidence: result.confidence || null,
+    avoidedCloudCall: Boolean(result.avoidedCloudCall),
+    cached: Boolean(result.cached),
+    latencyMs: result.latencyMs,
+    sources: result.sources || [],
+    offerLead: Boolean(result.offerLead),
+    timestamp: session.lastActivity
+  });
 });
 
 app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
@@ -500,11 +453,6 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
   const connectors = connectorRegistry.getConnectorsForConfig(config.id, { enabledOnly: true });
   const rawCustomerToken = req.body?.customerToken || req.get('X-Customer-Token') || '';
   const verifiedCustomer = verifyCustomerToken(rawCustomerToken, config.id);
-  const agentContext = {
-    verifiedCustomerId: verifiedCustomer ? verifiedCustomer.customerId : null,
-    configId: config.id,
-    lastQueryState: session.lastQueryState || null
-  };
 
   session.messages.push({ role: 'user', content: message, timestamp: new Date().toISOString() });
 
@@ -521,140 +469,80 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
   };
 
   let clientClosed = false;
+  const controller = new AbortController();
   res.on('close', () => {
-    if (!res.writableEnded) clientClosed = true;
+    if (!res.writableEnded) {
+      clientClosed = true;
+      controller.abort();
+    }
   });
 
-  const canUseAI = Boolean(aiClient) && consumeDailyAiQuota();
-  sendEvent('meta', { sessionId, isAI: canUseAI });
+  const activeCloud = providerRegistry.getActiveProvider();
+  sendEvent('meta', { sessionId, isAI: Boolean(activeCloud), localProfile: embeddingService.getActiveProfile() });
 
-  const streamText = async (text, meta) => {
-    const words = text.split(/(\s+)/);
-    for (const chunk of words) {
-      if (clientClosed) break;
-      sendEvent('chunk', { text: chunk });
-      await new Promise(resolve => setTimeout(resolve, 12));
-    }
-    await recordChatOutcome({
-      config, session, message,
-      replyText: text,
-      matched: meta.matched,
-      isAI: meta.isAI,
-      source: meta.source
-    });
-    sendEvent('done', { sessionId, ...meta, response: text });
-    return res.end();
-  };
-
-  const streamFallback = async (sourceTag) => {
-    const toolHit = await routeWithDeterministicAgent(message, connectors, agentContext);
-    if (toolHit && toolHit.handled) {
-      if (toolHit.nextQueryState) session.lastQueryState = toolHit.nextQueryState;
-      return streamText(toolHit.answer, {
-        isAI: false,
-        source: `${sourceTag}-tool`,
-        toolsCalled: [toolHit.toolUsed],
-        matched: toolHit.matched,
-        sources: toolHit.sources || [],
-        offerLead: false
-      });
-    }
-    const fb = getStructuredFallbackResponse(message, config, priorHistory);
-    return streamText(fb.answer, {
-      isAI: false,
-      source: sourceTag,
-      toolsCalled: [],
-      matched: fb.matched,
-      sources: fb.sources,
-      offerLead: fb.offerLead
-    });
-  };
-
-  if (!canUseAI) {
-    return streamFallback(aiClient ? 'fallback-budget' : 'fallback');
-  }
-
-  let fullText = '';
-  try {
-    const systemInstruction = buildSystemInstruction(config, pageContext);
-    if (connectors.length > 0) {
-      // Emit status updates immediately & stream live Gemini tokens on final synthesis!
-      const agentOut = await runGeminiAgentWithTools({
-        aiClient,
-        model: GEMINI_MODEL,
-        contents: buildGeminiContents(session.messages),
-        systemInstruction,
-        connectors,
-        context: agentContext,
-        onStatus: statusText => sendEvent('status', { text: statusText }),
-        onChunk: chunkText => {
-          if (!clientClosed) {
-            fullText += chunkText;
-            sendEvent('chunk', { text: chunkText });
+  let emittedAnyChunk = false;
+  const result = await orchestrator.handleMessage({
+    message,
+    config,
+    session,
+    priorHistory,
+    connectors,
+    verifiedCustomerId: verifiedCustomer ? verifiedCustomer.customerId : null,
+    pageContext,
+    signal: controller.signal,
+    onStatus: statusText => sendEvent('status', { text: statusText }),
+    onChunk: chunkText => {
+      if (!clientClosed && chunkText) {
+        emittedAnyChunk = true;
+        if (chunkText.length > 24 && chunkText.includes(' ')) {
+          for (const piece of chunkText.split(/(\s+)/)) {
+            if (clientClosed) break;
+            sendEvent('chunk', { text: piece });
           }
+        } else {
+          sendEvent('chunk', { text: chunkText });
         }
-      });
-      const finalText = (agentOut.text || fullText).trim();
-      if (!finalText) return streamFallback('fallback');
-      await recordChatOutcome({ config, session, message, replyText: finalText, matched: true, isAI: true, source: 'gemini' });
-      sendEvent('done', {
-        sessionId,
-        isAI: true,
-        source: 'gemini',
-        toolsCalled: agentOut.toolsCalled,
-        matched: true,
-        sources: agentOut.sources || [],
-        offerLead: false,
-        response: finalText
-      });
-      return res.end();
-    }
-
-    const stream = await aiClient.models.generateContentStream({
-      model: GEMINI_MODEL,
-      contents: buildGeminiContents(session.messages),
-      config: { systemInstruction, temperature: 0.5, maxOutputTokens: 1024 }
-    });
-
-    for await (const chunk of stream) {
-      if (clientClosed) break;
-      const text = typeof chunk?.text === 'string' ? chunk.text : '';
-      if (text) {
-        fullText += text;
-        sendEvent('chunk', { text });
       }
     }
+  });
 
-    const finalResponse = fullText.trim();
-    if (!finalResponse) {
-      return streamFallback('fallback');
+  // For local single-shot responses, emit smooth word chunks so SSE clients stream progressively
+  if (!result.isAI && !clientClosed && result.response && !emittedAnyChunk) {
+    const words = result.response.split(/(\s+)/);
+    for (const piece of words) {
+      if (clientClosed) break;
+      sendEvent('chunk', { text: piece });
+      await new Promise(resolve => setTimeout(resolve, 4));
     }
-
-    await recordChatOutcome({ config, session, message, replyText: finalResponse, matched: true, isAI: true, source: 'gemini' });
-    sendEvent('done', {
-      sessionId,
-      isAI: true,
-      source: 'gemini',
-      matched: true,
-      sources: [],
-      offerLead: false,
-      response: finalResponse
-    });
-    return res.end();
-  } catch {
-    if (!fullText.trim()) {
-      return streamFallback('fallback-recovery');
-    }
-    // Preserve partial completed text cleanly without duplicating
-    await recordChatOutcome({ config, session, message, replyText: fullText.trim(), matched: true, isAI: true, source: 'gemini-partial' });
-    sendEvent('done', {
-      sessionId,
-      isAI: true,
-      source: 'gemini-partial',
-      response: fullText.trim()
-    });
-    return res.end();
   }
+
+  await recordChatOutcome({
+    config,
+    session,
+    message,
+    replyText: result.response,
+    matched: result.matched,
+    isAI: result.isAI,
+    source: result.source
+  });
+
+  sendEvent('done', {
+    sessionId,
+    isAI: result.isAI,
+    source: result.source,
+    engine: result.engine,
+    model: result.model || null,
+    toolsCalled: result.toolsCalled || [],
+    matched: result.matched,
+    intent: result.intent,
+    cards: result.cards || [],
+    sources: result.sources || [],
+    offerLead: Boolean(result.offerLead),
+    avoidedCloudCall: Boolean(result.avoidedCloudCall),
+    latencyMs: result.latencyMs,
+    response: result.response
+  });
+  return res.end();
 });
 
 app.get('/api/chat/history/:sessionId', (req, res) => {
@@ -1159,16 +1047,74 @@ app.post('/api/admin/customer-token', authenticateAdmin, (req, res) => {
   }
 });
 
+// =====================================================================
+// AI INTELLIGENCE STATUS, PROVIDER SELECTION & USAGE DIAGNOSTICS
+// =====================================================================
+
+app.get('/api/admin/ai/status', authenticateAdmin, (req, res) => {
+  res.json({
+    success: true,
+    ...providerRegistry.getPublicStatus(),
+    localIntelligence: embeddingService.getStatus(),
+    retrieval: hybridRetriever.getStats(),
+    usage: usageTracker.getSummary()
+  });
+});
+
+app.post('/api/admin/ai/provider', authenticateAdmin, (req, res) => {
+  try {
+    if (req.auth.role !== 'superadmin') {
+      return res.status(403).json({ success: false, error: 'Only superadmin can change the active AI provider.' });
+    }
+    const result = providerRegistry.setActiveProviderName(req.body?.provider || 'local');
+    res.json({ success: true, ...result, status: providerRegistry.getPublicStatus() });
+  } catch (error) {
+    res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/api/admin/ai/test', authenticateAdmin, async (req, res) => {
+  const target = String(req.body?.provider || providerRegistry.primaryName || 'local').toLowerCase();
+  if (target === 'local' || target === 'none') {
+    const local = embeddingService.getStatus();
+    return res.json({
+      success: true,
+      provider: 'local',
+      latencyMs: 1,
+      summary: `Built-in intelligence ready (${local.activeProfile.toUpperCase()} profile — zero API key required).`
+    });
+  }
+  const provider = providerRegistry.getProvider(target);
+  if (!provider) {
+    return res.status(400).json({ success: false, error: `Unknown provider: ${target}` });
+  }
+  const result = await provider.testConnection();
+  res.status(result.ok ? 200 : 502).json({ success: result.ok, provider: target, ...result });
+});
+
+app.get('/api/admin/ai/usage', authenticateAdmin, (req, res) => {
+  res.json({
+    success: true,
+    usage: usageTracker.getSummary(),
+    retrieval: hybridRetriever.getStats()
+  });
+});
+
 app.get('/api/admin/settings', authenticateAdmin, (req, res) => {
+  const aiStatus = providerRegistry.getPublicStatus();
+  const usage = usageTracker.getSummary();
   res.json({
     success: true,
     settings: {
       role: req.auth.role,
       storageMode: storage.mode,
-      aiConfigured: Boolean(aiClient),
-      model: aiClient ? GEMINI_MODEL : 'local-fallback',
-      dailyAiCap: DAILY_AI_REQUEST_CAP > 0 ? DAILY_AI_REQUEST_CAP : null,
-      aiRequestsToday: getAiRequestsToday(),
+      aiConfigured: Boolean(aiStatus.activeCloudProvider),
+      aiProvider: aiStatus.primaryProvider,
+      model: aiStatus.activeModel,
+      localProfile: embeddingService.getActiveProfile(),
+      dailyAiCap: usage.dailyCap,
+      aiRequestsToday: usage.cloudRequests,
+      localCallsAvoided: usage.localCallsAvoided,
       allowedOrigins: allowedOriginsList || ['*'],
       webhookConfigured: Boolean((process.env.LEAD_WEBHOOK_URL || '').trim()),
       emailNotificationsConfigured: Boolean(process.env.EMAIL_API_KEY && process.env.NOTIFICATION_EMAIL_TO),
@@ -1413,13 +1359,18 @@ if (require.main === module) {
     .init()
     .then(() => {
       app.listen(PORT, () => {
+        const aiStatus = providerRegistry.getPublicStatus();
         console.log(`Embeddable Chatbot Server v${PACKAGE_JSON.version} listening on http://localhost:${PORT}`);
         console.log(`Demo & Landing: http://localhost:${PORT}/`);
         console.log(`Owner Dashboard: http://localhost:${PORT}/dashboard`);
         console.log(`Health check:    http://localhost:${PORT}/api/health`);
         console.log(`Storage mode:    ${storage.mode}`);
-        console.log(`AI provider:     ${aiClient ? `Google Gemini (${GEMINI_MODEL})` : 'Deterministic fallback engine'}`);
+        console.log(`AI provider:     ${aiStatus.activeCloudProvider ? `${aiStatus.activeCloudProvider} (${aiStatus.activeModel})` : `Built-in intelligence (${embeddingService.getActiveProfile()} profile)`}`);
       });
+      // Non-blocking warm-up ONLY if local embedding model is already cached on disk
+      if (embeddingService.shouldEnableSmart()) {
+        embeddingService.ensureLoaded({ allowDownload: false }).catch(() => {});
+      }
     })
     .catch(err => {
       console.error('Startup aborted:', err.message);

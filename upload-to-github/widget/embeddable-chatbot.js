@@ -418,6 +418,19 @@
           font-size: 12px; padding: 6px 12px; text-align: center; flex-shrink: 0;
         }
         .ec-offline-banner.ec-show { display: block; }
+        .ec-cards { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; width: 100%; max-width: 92%; }
+        .ec-card {
+          background: var(--ec-surface); border: 1px solid var(--ec-border);
+          border-radius: 12px; padding: 9px 11px; display: flex; gap: 9px; align-items: flex-start;
+        }
+        .ec-card-img { width: 48px; height: 48px; border-radius: 8px; object-fit: cover; flex-shrink: 0; }
+        .ec-card-body { min-width: 0; flex: 1; }
+        .ec-card-top { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
+        .ec-card-title { font-size: 12.5px; font-weight: 600; color: var(--ec-text); }
+        .ec-card-price { font-size: 12.5px; font-weight: 700; color: var(--ec-primary); white-space: nowrap; }
+        .ec-card-meta { font-size: 11px; color: var(--ec-muted); margin-top: 2px; }
+        .ec-card-desc { font-size: 11.5px; color: var(--ec-text); opacity: 0.82; margin-top: 3px; line-height: 1.35; }
+        .ec-card-link { display: inline-block; margin-top: 4px; font-size: 11px; color: var(--ec-primary); text-decoration: none; font-weight: 600; }
 
         .ec-panel {
           background: var(--ec-surface); border-bottom: 1px solid var(--ec-border);
@@ -897,6 +910,7 @@
         role,
         content,
         isError: Boolean(extra.isError),
+        cards: Array.isArray(extra.cards) ? extra.cards : [],
         sources: Array.isArray(extra.sources) ? extra.sources : [],
         offerLead: Boolean(extra.offerLead),
         rating: null,
@@ -914,6 +928,13 @@
       if (message.role === 'user') bubble.textContent = message.content;
       else bubble.innerHTML = renderMarkdown(message.content);
       row.appendChild(bubble);
+
+      const cardsWrap = document.createElement('div');
+      cardsWrap.className = 'ec-cards';
+      if (Array.isArray(message.cards) && message.cards.length) {
+        this.fillCards(cardsWrap, message.cards);
+      }
+      row.appendChild(cardsWrap);
 
       const sourcesWrap = document.createElement('div');
       sourcesWrap.className = 'ec-sources';
@@ -996,7 +1017,65 @@
 
       row.appendChild(meta);
       this.messagesEl.appendChild(row);
-      return { row, bubble, sourcesWrap };
+      return { row, bubble, cardsWrap, sourcesWrap };
+    }
+
+    fillCards(wrap, cards) {
+      wrap.innerHTML = '';
+      if (!Array.isArray(cards) || !cards.length) return;
+      for (const c of cards.slice(0, 4)) {
+        if (!c || !c.title) continue;
+        const card = document.createElement('div');
+        card.className = 'ec-card';
+        const imgUrl = sanitizeUrl(c.image);
+        if (imgUrl) {
+          const img = document.createElement('img');
+          img.className = 'ec-card-img';
+          img.src = imgUrl;
+          img.alt = String(c.title);
+          card.appendChild(img);
+        }
+        const body = document.createElement('div');
+        body.className = 'ec-card-body';
+        const top = document.createElement('div');
+        top.className = 'ec-card-top';
+        const title = document.createElement('span');
+        title.className = 'ec-card-title';
+        title.textContent = String(c.title);
+        top.appendChild(title);
+        if (c.price) {
+          const price = document.createElement('span');
+          price.className = 'ec-card-price';
+          price.textContent = String(c.price);
+          top.appendChild(price);
+        }
+        body.appendChild(top);
+        const metaBits = [c.availability, c.dietary, c.category].filter(Boolean);
+        if (metaBits.length) {
+          const meta = document.createElement('div');
+          meta.className = 'ec-card-meta';
+          meta.textContent = metaBits.join(' · ');
+          body.appendChild(meta);
+        }
+        if (c.description) {
+          const desc = document.createElement('div');
+          desc.className = 'ec-card-desc';
+          desc.textContent = String(c.description);
+          body.appendChild(desc);
+        }
+        const href = sanitizeUrl(c.url);
+        if (href) {
+          const a = document.createElement('a');
+          a.className = 'ec-card-link';
+          a.href = href;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = 'View item →';
+          body.appendChild(a);
+        }
+        card.appendChild(body);
+        wrap.appendChild(card);
+      }
     }
 
     fillSources(wrap, sources) {
@@ -1216,6 +1295,7 @@
       if (!res.ok) throw new Error(data.error || 'Request failed.');
 
       const botMsg = this.createRecord('bot', data.response || 'I did not receive a reply.', {
+        cards: data.cards || [],
         sources: data.sources || [],
         offerLead: Boolean(data.offerLead)
       });
@@ -1286,6 +1366,10 @@
                 ensureBubble();
                 accumulated = payload.response;
                 msgRef.bubble.innerHTML = renderMarkdown(accumulated);
+              }
+              if (msgRef && Array.isArray(payload.cards) && payload.cards.length) {
+                record.cards = payload.cards;
+                this.fillCards(msgRef.cardsWrap, payload.cards);
               }
               if (msgRef && Array.isArray(payload.sources) && payload.sources.length) {
                 record.sources = payload.sources;

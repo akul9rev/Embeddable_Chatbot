@@ -1,0 +1,134 @@
+'use strict';
+
+/**
+ * Shared Query Planner — builds a validated, normalized query object used by
+ * both local intelligence and cloud AI tool routing.
+ */
+
+const { extractEntities } = require('./entity-extractor');
+const { classifyIntent } = require('./intent-classifier');
+const { extractProductTypeTokens } = require('../connectors/json-connector');
+
+const VALID_SORT_MODES = new Set(['price_asc', 'price_desc', 'rating_desc', null]);
+
+function buildQueryPlan(message, prevState = null, options = {}) {
+  const entities = extractEntities(message);
+  const classified = classifyIntent(message, { entities });
+  const isFollowUp = Boolean(classified.isFollowUp && prevState && prevState.connectorId);
+
+  let capability = null;
+  if (classified.intent === 'orders') capability = 'orders';
+  else if (classified.intent === 'menu') capability = 'menu';
+  else if (classified.intent === 'appointments') capability = 'appointments';
+  else if (classified.intent === 'docs_rag') capability = 'docs';
+  else if (['product_search', 'product_price', 'inventory', 'compare', 'count', 'attribute_check'].includes(classified.intent)) {
+    capability = (prevState && isFollowUp && prevState.capability) ? prevState.capability : 'products';
+  } else if (isFollowUp) {
+    capability = prevState.capability || 'products';
+  }
+
+  // Merge constraints only when refining the active search topic
+  const category = entities.category || (isFollowUp ? prevState.category : null);
+  const dietary = entities.dietary || (isFollowUp ? prevState.dietary : null);
+
+  let minPrice = entities.minPrice;
+  let maxPrice = entities.maxPrice;
+  let maxPriceInclusive = entities.maxPriceInclusive;
+
+  if (entities.asksCheaper && isFollowUp && prevState?.lastRecords?.length > 0) {
+    const lowestShown = Math.min(...prevState.lastRecords.map(r => Number(r.price)).filter(Number.isFinite));
+    if (Number.isFinite(lowestShown)) {
+      maxPrice = lowestShown - 1;
+      maxPriceInclusive = true;
+    }
+  } else if (isFollowUp && minPrice === null && maxPrice === null && !entities.category) {
+    minPrice = prevState.minPrice ?? null;
+    maxPrice = prevState.maxPrice ?? null;
+    maxPriceInclusive = prevState.maxPriceInclusive !== false;
+  } else if (isFollowUp && entities.category && entities.category !== prevState.category && minPrice === null && maxPrice === null) {
+    // Switching category ("What about T-shirts?") resets old incompatible price bounds unless stated
+    minPrice = null;
+    maxPrice = null;
+  }
+
+  const excludeCategory = entities.excludeCategory.length
+    ? [...new Set([...(isFollowUp ? (prevState.excludeCategory || []) : []), ...entities.excludeCategory])]
+    : (isFollowUp ? (prevState.excludeCategory || []) : []);
+
+  const excludeKeywords = entities.excludeKeywords.length
+    ? [...new Set([...(isFollowUp ? (prevState.excludeKeywords || []) : []), ...entities.excludeKeywords])]
+    : (isFollowUp ? (prevState.excludeKeywords || []) : []);
+
+  // Distinct semantics for inStockOnly:
+  // - "Show available jackets" / "in stock only" -> true (filters out stock=0)
+  // - "Is Double-Breasted Wool Coat in stock?" -> false (must return out-of-stock item so bot answers honestly!)
+  const inStockOnly = entities.asksInStockOnly
+    ? true
+    : (entities.intent === 'inventory' ? false : (capability === 'appointments' || capability === 'menu' ? !/\bout\s+of\s+stock|sold\s+out|unavailable\b/i.test(entities.normalized) : (isFollowUp ? Boolean(prevState.inStockOnly) : /\b(available\s+(?:jackets?|coats?|tees?|trousers?|items?|products?|options?)|only\s+available|in\s+stock\s+(?:jackets?|coats?|tees?|trousers?|items?|products?))\b/i.test(entities.normalized))));
+
+  const sortBy = VALID_SORT_MODES.has(entities.sortBy)
+    ? (entities.sortBy || (isFollowUp && !entities.category ? prevState.sortBy : null))
+    : null;
+
+  // Residual search query excludes already-structured category/price/filler tokens
+  const residual = category ? '' : extractProductTypeTokens(entities.normalized).join(' ');
+
+  return {
+    intent: classified.intent,
+    intentConfidence: classified.confidence,
+    language: classified.language,
+    capability,
+    isFollowUp,
+    isAmbiguousRef: entities.isAmbiguousRef,
+    asksCount: entities.asksCount,
+    asksCompare: entities.asksCompare,
+    asksPrice: entities.asksPrice,
+    asksStock: entities.asksStock,
+    asksColor: entities.asksColor,
+    asksSize: entities.asksSize,
+    asksCheaper: entities.asksCheaper,
+    superlative: entities.superlative,
+    sku: entities.sku,
+    orderId: entities.orderId,
+    category,
+    excludeCategory,
+    excludeKeywords,
+    dietary,
+    color: entities.color || null,
+    size: entities.size || null,
+    date: entities.date || null,
+    minPrice,
+    maxPrice,
+    maxPriceInclusive,
+    currency: entities.currency,
+    inStockOnly,
+    sortBy,
+    limit: entities.single ? 1 : (options.limit || 6),
+    query: residual,
+    raw: String(message || '').trim(),
+    normalized: entities.normalized
+  };
+}
+
+function toConnectorParams(plan) {
+  return {
+    query: plan.query || '',
+    sku: plan.sku || undefined,
+    orderId: plan.orderId || undefined,
+    category: plan.category || undefined,
+    excludeCategory: plan.excludeCategory?.length ? plan.excludeCategory : undefined,
+    excludeKeywords: plan.excludeKeywords?.length ? plan.excludeKeywords : undefined,
+    dietary: plan.dietary || undefined,
+    color: plan.color || undefined,
+    size: plan.size || undefined,
+    date: plan.date || undefined,
+    minPrice: plan.minPrice,
+    maxPrice: plan.maxPrice,
+    maxPriceInclusive: plan.maxPriceInclusive,
+    inStockOnly: Boolean(plan.inStockOnly),
+    sortBy: plan.sortBy || undefined,
+    limit: plan.limit || 6
+  };
+}
+
+module.exports = { buildQueryPlan, toConnectorParams };

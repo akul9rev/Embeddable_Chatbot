@@ -1,0 +1,161 @@
+'use strict';
+
+const { GoogleGenAI } = require('@google/genai');
+const { BaseProvider } = require('./base-provider');
+const { normalizeProviderError, ProviderError } = require('../provider-errors');
+
+const PLACEHOLDERS = new Set(['', 'your_gemini_api_key_here', 'your_api_key_here', 'replace_me']);
+
+class GeminiProvider extends BaseProvider {
+  constructor(options = {}) {
+    super({
+      name: 'gemini',
+      label: 'Google Gemini',
+      model: options.model || process.env.GEMINI_MODEL || 'gemini-flash-latest',
+      timeoutMs: options.timeoutMs,
+      maxOutputTokens: options.maxOutputTokens,
+      capabilities: { streaming: true, toolCalling: true, structuredOutput: true }
+    });
+    const rawKey = String(options.apiKey ?? process.env.GEMINI_API_KEY ?? '').trim();
+    this.apiKey = rawKey && !PLACEHOLDERS.has(rawKey.toLowerCase()) ? rawKey : '';
+    this.client = options.client || null;
+  }
+
+  isConfigured() {
+    return Boolean(this.client || this.apiKey);
+  }
+
+  getClient() {
+    if (!this.client) {
+      if (!this.apiKey) throw new ProviderError('auth', 'GEMINI_API_KEY is not configured.', { provider: 'gemini', status: 401 });
+      this.client = new GoogleGenAI({ apiKey: this.apiKey });
+    }
+    return this.client;
+  }
+
+  toGeminiContents(messages = []) {
+    return messages.map(m => ({
+      role: m.role === 'assistant' || m.role === 'model' ? 'model' : 'user',
+      parts: [{ text: String(m.content || '') }]
+    }));
+  }
+
+  async generate({ messages, systemInstruction, tools = [], executeTool, maxOutputTokens, signal, onStatus, onChunk }) {
+    const client = this.getClient();
+    const maxTokens = Number(maxOutputTokens) || this.maxOutputTokens;
+    const contents = this.toGeminiContents(messages);
+    const toolsCalled = [];
+    const collectedSources = [];
+    const usage = { inputTokens: 0, outputTokens: 0 };
+
+    const addUsage = meta => {
+      if (!meta) return;
+      usage.inputTokens += Number(meta.promptTokenCount) || 0;
+      usage.outputTokens += Number(meta.candidatesTokenCount) || 0;
+    };
+
+    try {
+      const hasTools = Array.isArray(tools) && tools.length > 0 && typeof executeTool === 'function';
+
+      if (hasTools) {
+        const declarations = tools.map(t => ({
+          name: t.name,
+          description: t.description,
+          parameters: {
+            type: 'OBJECT',
+            properties: Object.fromEntries(
+              Object.entries(t.parameters?.properties || {}).map(([k, v]) => [
+                k,
+                { type: String(v.type || 'STRING').toUpperCase(), description: v.description }
+              ])
+            )
+          }
+        }));
+
+        for (let round = 0; round < 2; round += 1) {
+          if (signal?.aborted) throw new ProviderError('timeout', 'Cancelled.', { provider: 'gemini', status: 499 });
+          const res = await client.models.generateContent({
+            model: this.model,
+            contents,
+            config: {
+              systemInstruction,
+              temperature: 0.4,
+              maxOutputTokens: maxTokens,
+              tools: [{ functionDeclarations: declarations }]
+            }
+          });
+          addUsage(res?.usageMetadata);
+
+          const calls = res?.functionCalls || [];
+          if (!calls.length) {
+            const text = String(res?.text || '').trim();
+            if (text && typeof onChunk === 'function') onChunk(text);
+            return { text, toolsCalled, sources: collectedSources, usage, model: this.model, provider: 'gemini' };
+          }
+
+          const modelParts = res?.candidates?.[0]?.content?.parts || [];
+          if (modelParts.length) contents.push({ role: 'model', parts: modelParts });
+
+          const responseParts = [];
+          for (const call of calls.slice(0, 4)) {
+            if (typeof onStatus === 'function') onStatus(`Checking ${call.name.replace(/^query_/, '').replace(/_/g, ' ')}…`);
+            toolsCalled.push(call.name);
+            const output = await executeTool(call.name, call.args || {});
+            if (Array.isArray(output?.sources)) collectedSources.push(...output.sources);
+            responseParts.push({ functionResponse: { name: call.name, response: output } });
+          }
+          contents.push({ role: 'user', parts: responseParts });
+        }
+      }
+
+      if (typeof onChunk === 'function') {
+        const stream = await Promise.race([
+          client.models.generateContentStream({
+            model: this.model,
+            contents,
+            config: { systemInstruction, temperature: 0.4, maxOutputTokens: maxTokens }
+          }),
+          new Promise((_, reject) => {
+            const t = setTimeout(() => reject(new ProviderError('timeout', 'Gemini stream timed out.', { provider: 'gemini', status: 504, retryable: true })), this.timeoutMs);
+            if (signal) signal.addEventListener('abort', () => { clearTimeout(t); reject(new ProviderError('timeout', 'Cancelled.', { provider: 'gemini', status: 499 })); }, { once: true });
+          })
+        ]);
+        let text = '';
+        for await (const chunk of stream) {
+          if (signal?.aborted) break;
+          addUsage(chunk?.usageMetadata);
+          if (chunk?.text) {
+            text += chunk.text;
+            onChunk(chunk.text);
+          }
+        }
+        return { text: text.trim(), toolsCalled, sources: collectedSources, usage, model: this.model, provider: 'gemini' };
+      }
+
+      const finalRes = await Promise.race([
+        client.models.generateContent({
+          model: this.model,
+          contents,
+          config: { systemInstruction, temperature: 0.4, maxOutputTokens: maxTokens }
+        }),
+        new Promise((_, reject) => {
+          const t = setTimeout(() => reject(new ProviderError('timeout', 'Gemini request timed out.', { provider: 'gemini', status: 504, retryable: true })), this.timeoutMs);
+          if (signal) signal.addEventListener('abort', () => { clearTimeout(t); reject(new ProviderError('timeout', 'Cancelled.', { provider: 'gemini', status: 499 })); }, { once: true });
+        })
+      ]);
+      addUsage(finalRes?.usageMetadata);
+      return {
+        text: String(finalRes?.text || '').trim(),
+        toolsCalled,
+        sources: collectedSources,
+        usage,
+        model: this.model,
+        provider: 'gemini'
+      };
+    } catch (err) {
+      throw normalizeProviderError(err, 'gemini');
+    }
+  }
+}
+
+module.exports = { GeminiProvider };

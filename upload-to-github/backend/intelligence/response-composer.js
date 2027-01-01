@@ -1,0 +1,277 @@
+'use strict';
+
+/**
+ * Natural Response Composer — turns verified structured records & knowledge
+ * excerpts into clear, friendly, human-sounding answers WITHOUT exposing
+ * internal connector names, filenames, or environment variables.
+ *
+ * Also builds structured `cards` for rich widget rendering (never fabricated!).
+ */
+
+const { extractProductTypeTokens } = require('../connectors/json-connector');
+
+function formatMoney(value, currency = 'INR') {
+  if (value == null || value === '' || !Number.isFinite(Number(value))) return '';
+  const sym = currency === 'USD' ? '$' : '₹';
+  return `${sym}${Number(value).toLocaleString('en-IN')}`;
+}
+
+function isHinglishOrHindi(lang) {
+  return lang === 'hi' || lang === 'hinglish';
+}
+
+function buildProductCards(records = []) {
+  return records
+    .filter(r => r && (r.name || r.dish) && !r.excerpt && !r.orderId)
+    .slice(0, 5)
+    .map(r => {
+      const stockText = typeof r.stock === 'number'
+        ? (r.stock > 0 ? `In stock (${r.stock} left)` : 'Out of stock')
+        : (r.available === true ? 'Available' : (r.available === false ? 'Unavailable' : ''));
+      const card = {
+        title: String(r.name || r.dish),
+        price: formatMoney(r.price, r.currency),
+        availability: stockText,
+        available: typeof r.stock === 'number' ? r.stock > 0 : (r.available !== false),
+        description: r.description ? String(r.description).slice(0, 140) : '',
+        category: r.category ? String(r.category) : '',
+        dietary: r.dietary ? String(r.dietary) : ''
+      };
+      if (Array.isArray(r.sizes) && r.sizes.length) card.sizes = r.sizes;
+      if (Array.isArray(r.colors) && r.colors.length) card.colors = r.colors;
+      if (r.url && /^https?:\/\//i.test(r.url)) card.url = r.url;
+      if (r.image && /^https?:\/\//i.test(r.image)) card.image = r.image;
+      return card;
+    });
+}
+
+function describeSingleProductNatural(r, lang = 'en') {
+  const name = r.name || r.dish || 'Item';
+  const price = formatMoney(r.price, r.currency);
+  const parts = [];
+
+  if (isHinglishOrHindi(lang)) {
+    const stockTxt = typeof r.stock === 'number'
+      ? (r.stock > 0 ? `abhi stock mein hai (${r.stock} left)` : 'abhi out of stock hai')
+      : (r.available === false ? 'abhi available nahi hai' : 'available hai');
+    parts.push(`**${name}**${price ? ` ki price **${price}** hai aur yeh` : ''} ${stockTxt}.`);
+    if (r.description) parts.push(r.description);
+    if (Array.isArray(r.sizes) && r.sizes.length) parts.push(`Available sizes: ${r.sizes.join(', ')}.`);
+    if (Array.isArray(r.colors) && r.colors.length) parts.push(`Listed colours: ${r.colors.join(', ')}.`);
+    return parts.join(' ');
+  }
+
+  let stockClause = '';
+  if (typeof r.stock === 'number') {
+    stockClause = r.stock > 0 ? ` and currently in stock (${r.stock} left)` : ' and currently **out of stock**';
+  } else if (r.available === true) {
+    stockClause = ' and currently available';
+  } else if (r.available === false) {
+    stockClause = ' and currently **unavailable**';
+  }
+
+  if (price) {
+    parts.push(`Our **${name}** is **${price}**${stockClause}.`);
+  } else {
+    parts.push(`**${name}** is${stockClause || ' listed in our catalog'}.`);
+  }
+
+  if (r.description) parts.push(r.description);
+  const follow = [];
+  if (Array.isArray(r.sizes) && r.sizes.length && r.sizes[0] !== 'One Size') follow.push(`available sizes (${r.sizes.join(', ')})`);
+  if (Array.isArray(r.colors) && r.colors.length) follow.push(`listed colours (${r.colors.join(', ')})`);
+  if (follow.length) {
+    parts.push(`Let me know if you'd like details on ${follow.join(' or ')}.`);
+  }
+  return parts.join(' ');
+}
+
+function describeRecordLine(r) {
+  if (r.excerpt) {
+    return `**${r.heading || 'Guide'}**\n${r.excerpt}`;
+  }
+  const name = r.name || r.dish || r.service || r.orderId || r.id || 'Item';
+  const meta = [];
+  const price = formatMoney(r.price, r.currency);
+  if (price) meta.push(price);
+  if (r.dietary) meta.push(r.dietary);
+  if (r.status) meta.push(`Status: **${r.status}**`);
+  if (typeof r.stock === 'number') meta.push(r.stock > 0 ? `${r.stock} in stock` : '**Out of stock**');
+  else if (r.available === false) meta.push('Unavailable');
+  if (r.date && r.time) meta.push(`${r.date} at ${r.time}`);
+  if (r.dentist) meta.push(r.dentist);
+  if (r.eta) meta.push(`ETA: ${r.eta}`);
+  if (r.description) meta.push(r.description);
+  return `- **${name}**${meta.length ? ` — ${meta.join(' · ')}` : ''}`;
+}
+
+function composeEmptyReply(plan, intentLabel = 'items') {
+  const subjectParts = [];
+  if (plan.dietary) subjectParts.push(plan.dietary);
+  if (plan.category) subjectParts.push(plan.category);
+  else if (plan.query) {
+    const toks = extractProductTypeTokens(plan.query);
+    if (toks.length) subjectParts.push(toks.join(' '));
+  }
+  const subject = subjectParts.length ? subjectParts.join(' ') : intentLabel;
+  const constraints = [];
+  if (plan.color) constraints.push(`in ${plan.color}`);
+  if (plan.size) constraints.push(`in size ${plan.size}`);
+  if (plan.minPrice != null && plan.maxPrice != null) constraints.push(`between ₹${plan.minPrice.toLocaleString('en-IN')} and ₹${plan.maxPrice.toLocaleString('en-IN')}`);
+  else if (plan.maxPrice != null) constraints.push(`under ₹${plan.maxPrice.toLocaleString('en-IN')}`);
+  else if (plan.minPrice != null) constraints.push(`above ₹${plan.minPrice.toLocaleString('en-IN')}`);
+  if (plan.inStockOnly) constraints.push('currently in stock');
+  const suffix = constraints.length ? ` ${constraints.join(' ')}` : '';
+
+  if (isHinglishOrHindi(plan.language)) {
+    return `Abhi koi **${subject}**${suffix} nahi mila. Kya aap budget ya category badal kar dekhna chahenge?`;
+  }
+  return `I couldn't find any **${subject}**${suffix}. Would you like to adjust your budget or explore other available options?`;
+}
+
+function composeCountReply(totalCount, plan) {
+  const label = [plan.inStockOnly ? 'in-stock' : '', plan.dietary || '', plan.category || 'items'].filter(Boolean).join(' ');
+  if (isHinglishOrHindi(plan.language)) {
+    return `Abhi **${totalCount}** ${label} available ${totalCount === 1 ? 'hai' : 'hain'}.`;
+  }
+  if (totalCount === 0) return composeEmptyReply(plan, label);
+  return `We currently have **${totalCount}** ${label}${totalCount === 1 ? '' : ''} matching your request.`;
+}
+
+function composeAttributeCheckReply(record, plan) {
+  const name = record.name || record.dish || 'that item';
+  if (plan.color) {
+    const listed = Array.isArray(record.colors) ? record.colors.map(c => String(c).toLowerCase()) : [];
+    const descLow = String(record.description || '').toLowerCase();
+    if (listed.length > 0) {
+      if (listed.includes(plan.color)) {
+        return `Yes, **${name}** is listed in **${plan.color}** (listed colours: ${listed.join(', ')}).`;
+      }
+      return `The listed colours for **${name}** are ${listed.join(', ')}. **${plan.color.charAt(0).toUpperCase() + plan.color.slice(1)}** isn't listed.`;
+    }
+    if (descLow.includes(plan.color)) {
+      return `Yes, **${name}** mentions **${plan.color}** in its description: "${record.description}"`;
+    }
+    return `I don't have confirmed colour options listed for **${name}**, so I can't confirm whether **${plan.color}** is available.`;
+  }
+  if (plan.size) {
+    const sizes = Array.isArray(record.sizes) ? record.sizes.map(s => String(s).toUpperCase()) : [];
+    if (sizes.length > 0) {
+      if (sizes.includes(plan.size.toUpperCase()) || sizes.includes('ONE SIZE')) {
+        return `Yes, **${name}** is listed in size **${plan.size}** (sizes: ${sizes.join(', ')}).`;
+      }
+      return `**${name}** is currently listed in sizes ${sizes.join(', ')}. Size **${plan.size}** isn't listed.`;
+    }
+    return `I don't have size availability listed for **${name}** yet.`;
+  }
+  return describeSingleProductNatural(record, plan.language);
+}
+
+function composeComparisonReply(records = []) {
+  if (records.length < 2) {
+    return 'Please share at least two product names so I can compare them side by side.';
+  }
+  const rows = records.slice(0, 3).map(r => {
+    const stock = typeof r.stock === 'number'
+      ? (r.stock > 0 ? `${r.stock} in stock` : 'Out of stock')
+      : (r.available === false ? 'Unavailable' : 'Available');
+    return `| **${r.name || r.dish}** | ${formatMoney(r.price, r.currency) || '—'} | ${r.category || '—'} | ${stock} |`;
+  });
+  return `Here is a quick side-by-side comparison:\n\n| Item | Price | Category | Availability |\n| :--- | :--- | :--- | :--- |\n${rows.join('\n')}`;
+}
+
+function composeClarificationReply(candidates = [], lang = 'en') {
+  const names = candidates.slice(0, 4).map(c => `**${(c.rec || c).name || (c.rec || c).dish}**`);
+  if (isHinglishOrHindi(lang)) {
+    return `Aap inmein se kis item ke baare mein pooch rahe hain: ${names.join(', ')}?`;
+  }
+  return `Which item do you mean? We were just looking at ${names.join(', ')}.`;
+}
+
+function composeRecordsReply(records = [], plan, options = {}) {
+  const lang = plan.language || 'en';
+  const cards = options.includeCards === false ? [] : buildProductCards(records);
+
+  if (!records.length) {
+    return { text: composeEmptyReply(plan, options.intentLabel || 'items'), cards: [] };
+  }
+
+  // Orders formatting
+  if (plan.capability === 'orders') {
+    const lines = records.slice(0, 5).map(describeRecordLine);
+    return {
+      text: isHinglishOrHindi(lang) ? `Aapke order ki details:\n\n${lines.join('\n')}` : `Here are your order details:\n\n${lines.join('\n')}`,
+      cards: []
+    };
+  }
+
+  // Documentation excerpts
+  if (records[0].excerpt) {
+    const blocks = records.slice(0, 2).map(describeRecordLine);
+    return { text: blocks.join('\n\n'), cards: [] };
+  }
+
+  // Appointment slots
+  if (plan.capability === 'appointments') {
+    const lines = records.slice(0, 6).map(describeRecordLine);
+    return {
+      text: isHinglishOrHindi(lang)
+        ? `Yeh appointment slots available hain:\n\n${lines.join('\n')}`
+        : `Here are the available appointment slots:\n\n${lines.join('\n')}`,
+      cards: []
+    };
+  }
+
+  // Superlative answer ("cheapest", "most expensive", "highest rated")
+  if (plan.superlative && records.length >= 1) {
+    const top = records[0];
+    const name = top.name || top.dish || 'Item';
+    const price = formatMoney(top.price, top.currency);
+    const qual = [plan.dietary, plan.category].filter(Boolean).join(' ');
+    const subject = qual ? `${plan.superlative} ${qual} option` : `${plan.superlative} option`;
+    const desc = top.description ? ` — ${top.description}` : '';
+    const text = isHinglishOrHindi(lang)
+      ? `Sabse ${plan.superlative === 'cheapest' ? 'sasta' : 'mehenga'} option **${name}** hai${price ? ` (**${price}**)` : ''}${desc}.`
+      : `Our ${subject} is **${name}**${price ? ` at **${price}**` : ''}${desc}.`;
+    return { text, cards: buildProductCards([top]) };
+  }
+
+  // Single exact product / menu item
+  if (records.length === 1) {
+    return {
+      text: describeSingleProductNatural(records[0], lang),
+      cards: buildProductCards(records)
+    };
+  }
+
+  // Multiple matching items
+  const lines = records.slice(0, 6).map(describeRecordLine);
+  const intro = [];
+  if (plan.dietary) intro.push(plan.dietary);
+  if (plan.category) intro.push(plan.category);
+  const label = intro.length ? intro.join(' ') : (plan.capability === 'menu' ? 'menu options' : 'options');
+  const budgetNote = plan.maxPrice != null
+    ? ` under ₹${plan.maxPrice.toLocaleString('en-IN')}`
+    : (plan.minPrice != null ? ` above ₹${plan.minPrice.toLocaleString('en-IN')}` : '');
+
+  const header = isHinglishOrHindi(lang)
+    ? `Yeh ${label}${budgetNote} mile:`
+    : `Here are the matching ${label}${budgetNote}:`;
+
+  return {
+    text: `${header}\n\n${lines.join('\n')}`,
+    cards
+  };
+}
+
+module.exports = {
+  formatMoney,
+  buildProductCards,
+  describeSingleProductNatural,
+  composeEmptyReply,
+  composeCountReply,
+  composeAttributeCheckReply,
+  composeComparisonReply,
+  composeClarificationReply,
+  composeRecordsReply
+};

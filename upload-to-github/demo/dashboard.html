@@ -134,6 +134,7 @@
       <button type="button" class="nav-btn" data-tab="onboarding">New Chatbot</button>
       <button type="button" class="nav-btn" data-tab="knowledge">Knowledge</button>
       <button type="button" class="nav-btn" data-tab="connections">Connections</button>
+      <button type="button" class="nav-btn" data-tab="ai">AI Intelligence</button>
       <button type="button" class="nav-btn" data-tab="appearance">Appearance</button>
       <button type="button" class="nav-btn" data-tab="unanswered">Unanswered <span class="nav-count" id="nav-uq-count">0</span></button>
       <button type="button" class="nav-btn" data-tab="leads">Leads <span class="nav-count" id="nav-lead-count">0</span></button>
@@ -472,6 +473,22 @@
         </div>
       </section>
 
+      <!-- AI INTELLIGENCE -->
+      <section data-pane="ai" class="hidden">
+        <div class="page-head">
+          <div>
+            <h1>AI Intelligence</h1>
+            <p>Choose Built-in Intelligence (no API key) or connect your own cloud AI provider (BYOK). Secrets stay server-side.</p>
+          </div>
+          <button type="button" class="btn" id="ai-refresh-btn">Refresh status</button>
+        </div>
+        <div id="ai-provider-cards" class="grid-2" style="margin-bottom:16px;"></div>
+        <div class="card">
+          <h2>Local Offline Intelligence &amp; Usage Diagnostics</h2>
+          <div id="ai-diagnostics"></div>
+        </div>
+      </section>
+
       <!-- SETTINGS -->
       <section data-pane="settings" class="hidden">
         <div class="page-head"><div><h1>Settings</h1><p>Live server diagnostics (read-only; secrets are never shown).</p></div></div>
@@ -555,9 +572,74 @@
     document.querySelectorAll('.nav-btn').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
 
     async function refreshAll() {
-      await Promise.all([loadOverview(), loadConfigEditor(), loadConnections(), loadUnanswered(), loadLeads(), loadConversations(), loadSettings()]);
+      await Promise.all([loadOverview(), loadConfigEditor(), loadConnections(), loadAiIntelligence(), loadUnanswered(), loadLeads(), loadConversations(), loadSettings()]);
       renderInstallCode();
     }
+
+    async function loadAiIntelligence() {
+      const data = await api('/api/admin/ai/status');
+      const cardsEl = document.getElementById('ai-provider-cards');
+      const options = [
+        { id: 'local', title: 'Built-in Intelligence', badge: 'No API Key', desc: `Always-on hybrid engine (${esc(data.localIntelligence?.activeProfile || 'lite').toUpperCase()} profile). Zero external API cost, zero Ollama.` },
+        ...(data.providers || []).map(p => ({
+          id: p.name,
+          title: p.label,
+          badge: p.configured ? 'Configured' : 'Key missing',
+          desc: `Model: ${esc(p.model)}${p.circuitOpen ? ' · Circuit open (cooling down)' : ''}`,
+          configured: p.configured
+        }))
+      ];
+      cardsEl.innerHTML = options.map(opt => {
+        const isActive = data.primaryProvider === opt.id;
+        return `
+          <div class="card" style="margin-bottom:0;border-color:${isActive ? '#18181b' : 'var(--border)'};">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+              <strong>${esc(opt.title)}</strong>
+              <span class="badge ${isActive ? 'ok' : (opt.configured === false ? 'warn' : '')}">${isActive ? 'Active' : esc(opt.badge)}</span>
+            </div>
+            <p class="card-sub" style="margin-bottom:12px;">${opt.desc}</p>
+            <div class="btn-row">
+              <button type="button" class="btn ${isActive ? '' : 'btn-dark'}" style="padding:5px 11px;font-size:12px;" data-ai-use="${esc(opt.id)}" ${isActive ? 'disabled' : ''}>${isActive ? 'Selected' : 'Use provider'}</button>
+              <button type="button" class="btn" style="padding:5px 11px;font-size:12px;" data-ai-test="${esc(opt.id)}">Test</button>
+            </div>
+            <div id="ai-test-${esc(opt.id)}" style="font-size:12px;margin-top:8px;"></div>
+          </div>`;
+      }).join('');
+      cardsEl.querySelectorAll('[data-ai-use]').forEach(btn => btn.addEventListener('click', async () => {
+        try {
+          await api('/api/admin/ai/provider', { method: 'POST', body: JSON.stringify({ provider: btn.dataset.aiUse }) });
+          showToast(`Switched primary provider to ${btn.dataset.aiUse}.`, 'ok');
+          await loadAiIntelligence();
+        } catch (err) { showToast(err.message, 'err'); }
+      }));
+      cardsEl.querySelectorAll('[data-ai-test]').forEach(btn => btn.addEventListener('click', async () => {
+        const out = document.getElementById('ai-test-' + btn.dataset.aiTest);
+        out.textContent = 'Testing…';
+        try {
+          const r = await api('/api/admin/ai/test', { method: 'POST', body: JSON.stringify({ provider: btn.dataset.aiTest }) });
+          out.style.color = '#059669';
+          out.textContent = `${r.summary || 'Connected'} (${r.latencyMs || 0}ms)`;
+        } catch (err) {
+          out.style.color = '#dc2626';
+          out.textContent = err.message;
+        }
+      }));
+      const u = data.usage || {};
+      const li = data.localIntelligence || {};
+      const rc = data.retrieval?.cache || {};
+      document.getElementById('ai-diagnostics').innerHTML = `
+        <table>
+          <tr><th>Local profile</th><td><span class="badge ${li.activeProfile === 'smart' ? 'ok' : ''}">${esc((li.activeProfile || 'lite').toUpperCase())}</span> (configured: ${esc(li.configuredMode || 'auto')})</td></tr>
+          <tr><th>Embedding model</th><td>${esc(li.modelId || '—')} (${esc(li.dtype || 'q8')}) · ${li.modelCachedLocally ? 'Cached locally' : 'Not cached (run npm run preload:model)'}</td></tr>
+          <tr><th>Cloud calls today</th><td>${u.cloudRequests || 0}${u.dailyCap ? ` / ${u.dailyCap}` : ''}</td></tr>
+          <tr><th>Cloud calls avoided locally</th><td><strong>${u.localCallsAvoided || 0}</strong></td></tr>
+          <tr><th>Provider failures</th><td>${u.providerFailures || 0}</td></tr>
+          <tr><th>Retrieval cache hit rate</th><td>${rc.hitRate || 0}% (${rc.size || 0}/${rc.maxSize || 0} entries)</td></tr>
+          <tr><th>Tokens (in / out)</th><td>${u.inputTokens || 0} / ${u.outputTokens || 0}</td></tr>
+          <tr><th>Authorized backup cloud</th><td>${esc(data.authorizedFallbackProvider || 'None (falls back to built-in intelligence)')}</td></tr>
+        </table>`;
+    }
+    document.getElementById('ai-refresh-btn').addEventListener('click', loadAiIntelligence);
 
     async function loadConnections() {
       document.getElementById('conn-biz-name').textContent = activeBiz;
@@ -1019,8 +1101,8 @@
         <table>
           <tr><th>Access role</th><td>${esc(settings.role)}</td></tr>
           <tr><th>Storage backend</th><td><span class="badge ${settings.storageMode === 'postgres' ? 'ok' : 'warn'}">${esc(settings.storageMode)}</span></td></tr>
-          <tr><th>AI provider</th><td>${settings.aiConfigured ? `Google Gemini (${esc(settings.model)})` : 'Deterministic fallback engine (no GEMINI_API_KEY)'}</td></tr>
-          <tr><th>Daily AI cap</th><td>${settings.dailyAiCap || 'Unlimited'} (${settings.aiRequestsToday} used today)</td></tr>
+          <tr><th>AI provider</th><td>${settings.aiConfigured ? `${esc(settings.aiProvider)} (${esc(settings.model)})` : `Built-in intelligence (${esc(settings.localProfile || 'lite')} profile)`}</td></tr>
+          <tr><th>Daily AI cap</th><td>${settings.dailyAiCap || 'Unlimited'} (${settings.aiRequestsToday} cloud · ${settings.localCallsAvoided || 0} avoided locally)</td></tr>
           <tr><th>Allowed origins</th><td>${esc(settings.allowedOrigins.join(', '))}</td></tr>
           <tr><th>Webhook alerts</th><td>${settings.webhookConfigured ? 'Configured' : 'Not set (LEAD_WEBHOOK_URL)'}</td></tr>
           <tr><th>Email alerts</th><td>${settings.emailNotificationsConfigured ? 'Configured' : 'Not set (EMAIL_API_KEY)'}</td></tr>

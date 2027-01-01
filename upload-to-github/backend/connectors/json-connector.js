@@ -10,13 +10,17 @@ const NOISE_WORDS = new Set([
   'under', 'below', 'less', 'than', 'above', 'over', 'more', 'between', 'within', 'upto', 'max', 'min',
   'price', 'prices', 'cost', 'how', 'much', 'show', 'find', 'have', 'has', 'what', 'which', 'when',
   'where', 'who', 'with', 'your', 'only', 'please', 'plz', 'pls', 'give', 'list', 'get', 'tell',
-  'all', 'any', 'are', 'you', 'can', 'for', 'the', 'and', 'but', 'from', 'about', 'that', 'this',
-  'item', 'items', 'product', 'products', 'dish', 'dishes', 'food', 'menu', 'option', 'options',
+  'all', 'any', 'anything', 'something', 'everything', 'are', 'you', 'can', 'for', 'the', 'and', 'but', 'from', 'about', 'that', 'this',
+  'item', 'items', 'product', 'products', 'dish', 'dishes', 'food', 'menu', 'option', 'options', 'kuch', 'koi',
   'stock', 'inventory', 'available', 'availability', 'left', 'out', 'inr', 'usd', 'rs', 'rupees',
   'cheapest', 'cheap', 'lowest', 'affordable', 'expensive', 'priciest', 'highest', 'most', 'least',
-  'sort', 'sorted', 'order', 'compare', 'excluding', 'exclude', 'without', 'except', 'not',
+  'sort', 'sorted', 'order', 'compare', 'excluding', 'exclude', 'without', 'except', 'not', 'low', 'high', 'first', 'last', 'top', 'best',
   'vegan', 'vegetarian', 'veg', 'non', 'gluten', 'free', 'slot', 'slots', 'appointment', 'appointments',
-  'tomorrow', 'today', 'mein', 'hain', 'hai', 'kya', 'ke', 'andar', 'se', 'kam', 'dikhao', 'batao'
+  'jacket', 'jackets', 'coat', 'coats', 'tee', 'tees', 'shirt', 'shirts',
+  'color', 'colour', 'colors', 'colours', 'size', 'sizes', 'many', 'count', 'number',
+  'black', 'white', 'charcoal', 'bone', 'espresso', 'grey', 'gray', 'navy', 'blue', 'red', 'green', 'brown',
+  'shipping', 'deliver', 'delivery', 'return', 'refund', 'hours', 'open', 'close',
+  'tomorrow', 'today', 'mein', 'hain', 'hai', 'kya', 'ke', 'andar', 'se', 'kam', 'dikhao', 'batao', 'iska', 'uska', 'milega', 'wala', 'sasta', 'mehenga', 'sabse', 'kaunsa', 'kaunsi', 'kitne', 'kitna', 'bhi', 'aur', 'abhi', 'nahi'
 ]);
 
 const KNOWN_CATEGORY_ALIASES = {
@@ -76,7 +80,7 @@ function extractProductTypeTokens(text) {
     .replace(/\b(?:exclude|excluding|without|except|no)\s+[a-z]+/gi, ' ');
   return tokenizeSimple(cleaned)
     .map(t => t.replace(/['’]s\b/g, ''))
-    .filter(t => t.length >= 3 && !/^\d+$/.test(t) && !NOISE_WORDS.has(t));
+    .filter(t => t.length >= 3 && !/^\d+(?:\.\d+)?k?$/i.test(t) && !NOISE_WORDS.has(t));
 }
 
 function isInStockRecord(r) {
@@ -127,6 +131,19 @@ function filterRecords(records, params = {}, connector, context = {}) {
     }
   }
 
+  // Explicit keyword exclude filter (e.g. "vegetarian food excluding paneer")
+  if (params.excludeKeywords) {
+    const kwList = Array.isArray(params.excludeKeywords) ? params.excludeKeywords : [params.excludeKeywords];
+    for (const kw of kwList) {
+      const low = String(kw || '').trim().toLowerCase();
+      if (!low) continue;
+      rows = rows.filter(r => {
+        const blob = `${r.name || ''} ${r.dish || ''} ${r.description || ''}`.toLowerCase();
+        return !blob.includes(low);
+      });
+    }
+  }
+
   // Dietary filter (restaurant menus)
   if (params.dietary) {
     const diet = String(params.dietary).trim().toLowerCase();
@@ -134,6 +151,26 @@ function filterRecords(records, params = {}, connector, context = {}) {
       const val = String(r.dietary || r.tags || '').toLowerCase();
       if (diet === 'veg' || diet === 'vegetarian') return val.includes('veg') && !val.includes('non-veg');
       return val.includes(diet);
+    });
+  }
+
+  // Colour hard filter (checks explicit `colors` array or description honestly)
+  if (params.color) {
+    const col = String(params.color).trim().toLowerCase();
+    rows = rows.filter(r => {
+      if (Array.isArray(r.colors) && r.colors.length) {
+        return r.colors.some(c => String(c).toLowerCase() === col);
+      }
+      return String(r.description || '').toLowerCase().includes(col);
+    });
+  }
+
+  // Size hard filter
+  if (params.size) {
+    const sz = String(params.size).trim().toUpperCase();
+    rows = rows.filter(r => {
+      if (!Array.isArray(r.sizes) || !r.sizes.length) return false;
+      return r.sizes.some(s => String(s).toUpperCase() === sz || String(s).toUpperCase() === 'ONE SIZE');
     });
   }
 
@@ -146,9 +183,10 @@ function filterRecords(records, params = {}, connector, context = {}) {
   // Budget / price range filters
   if (params.maxPrice !== null && params.maxPrice !== undefined && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice))) {
     const maxP = Number(params.maxPrice);
+    const inclusive = params.maxPriceInclusive !== false;
     rows = rows.filter(r => {
       const p = parsePriceValue(r.price);
-      return p !== null && p <= maxP;
+      return p !== null && (inclusive ? p <= maxP : p < maxP);
     });
   }
   if (params.minPrice !== null && params.minPrice !== undefined && params.minPrice !== '' && Number.isFinite(Number(params.minPrice))) {

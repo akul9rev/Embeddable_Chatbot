@@ -1,0 +1,309 @@
+'use strict';
+
+/**
+ * Unified AI Orchestrator (BYOK Hybrid Intelligence Architecture).
+ *
+ * Hierarchy:
+ *   1. Exact deterministic structured answer (avoids unnecessary cloud AI calls!)
+ *   2. Configured & permitted cloud provider (Cloudflare / Gemini / Groq)
+ *      - Optional authorized secondary provider ONLY if AI_FALLBACK_PROVIDER is explicitly set.
+ *   3. Local hybrid semantic retrieval (BM25 + quantized multilingual-e5-small when ready)
+ *   4. Deterministic FAQ & structured fallback engine
+ *   5. Clarification or configured human handoff
+ *
+ * Privacy guarantee:
+ *   Sensitive customer-scoped lookups (e.g. authenticated orders) are always
+ *   formatted deterministically locally without sending private records to cloud LLMs.
+ */
+
+const { routeWithDeterministicAgent } = require('../agent/tool-router');
+const { getStructuredFallbackResponse } = require('../fallback-engine');
+const { buildQueryPlan } = require('../intelligence/query-planner');
+const { getSafeState, applyStateUpdate, summarizeStateForPrompt } = require('../intelligence/conversation-state');
+const { KnowledgeIndex } = require('../intelligence/knowledge-index');
+const { buildAgentContext, buildConnectorToolDefinitions } = require('./context-builder');
+const { validateModelResponse } = require('./response-validator');
+
+const EXACT_DETERMINISTIC_INTENTS = new Set([
+  'orders',
+  'orders_auth_required',
+  'product',
+  'product_price',
+  'inventory',
+  'count',
+  'attribute_check',
+  'compare',
+  'clarification',
+  'appointments',
+  'menu',
+  'products',
+  'products_followup',
+  'menu_followup',
+  'docs_rag'
+]);
+
+const SIMPLE_LOCAL_KB_INTENTS = new Set([
+  'greeting',
+  'gratitude',
+  'hours',
+  'location',
+  'contact',
+  'shipping',
+  'returns'
+]);
+
+class AiOrchestrator {
+  constructor({ registry, usageTracker, embeddingService, hybridRetriever }) {
+    this.registry = registry;
+    this.usageTracker = usageTracker;
+    this.embeddingService = embeddingService;
+    this.hybridRetriever = hybridRetriever;
+  }
+
+  /**
+   * Handles a chat turn for both standard JSON (`POST /api/chat`) and SSE (`POST /api/chat/stream`).
+   * Optional callbacks: `onStatus(text)`, `onChunk(text)`, `signal`.
+   */
+  async handleMessage({
+    message,
+    config,
+    session,
+    priorHistory = [],
+    connectors = [],
+    verifiedCustomerId = null,
+    pageContext = null,
+    onStatus,
+    onChunk,
+    signal
+  }) {
+    const startMs = Date.now();
+    const configId = config?.id || 'default';
+    const state = getSafeState(session, configId, verifiedCustomerId);
+    const plan = buildQueryPlan(message, state);
+
+    const agentContext = {
+      verifiedCustomerId,
+      configId,
+      conversationState: state,
+      lastQueryState: state
+    };
+
+    const emitTextIfStreaming = text => {
+      if (typeof onChunk === 'function' && text) onChunk(text);
+    };
+
+    // ------------------------------------------------------------------
+    // 1. Check exact deterministic structured answer FIRST (cost saver!)
+    // ------------------------------------------------------------------
+    const toolHit = await routeWithDeterministicAgent(message, connectors, agentContext);
+    const activeCloud = this.registry.getActiveProvider();
+
+    if (toolHit && toolHit.handled) {
+      const shouldAvoidCloud =
+        toolHit.isSensitive ||
+        !activeCloud ||
+        EXACT_DETERMINISTIC_INTENTS.has(toolHit.intent) && !/\b(best\s+for|recommend\s+for|occasion|rainy|wedding|gift\s+for|why\s+should|explain\s+in\s+detail)\b/i.test(message);
+
+      if (shouldAvoidCloud) {
+        if (toolHit.nextQueryState) {
+          applyStateUpdate(session, toolHit.nextQueryState, configId, verifiedCustomerId);
+        }
+        if (activeCloud || this.registry.primaryName !== 'local') {
+          this.usageTracker.recordLocalAvoided(configId);
+        }
+        emitTextIfStreaming(toolHit.answer);
+        return {
+          response: toolHit.answer,
+          cards: toolHit.cards || [],
+          isAI: false,
+          source: toolHit.isSensitive ? 'local-sensitive' : 'local-structured',
+          engine: this.embeddingService?.getActiveProfile() === 'smart' ? 'smart' : 'lite',
+          toolsCalled: toolHit.toolUsed ? [toolHit.toolUsed] : [],
+          matched: Boolean(toolHit.matched),
+          intent: toolHit.intent,
+          authRequired: Boolean(toolHit.authRequired),
+          sources: toolHit.sources || [],
+          offerLead: false,
+          avoidedCloudCall: true,
+          latencyMs: Date.now() - startMs
+        };
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 2. Simple local business KB answers avoid unnecessary cloud spend
+    // ------------------------------------------------------------------
+    if (SIMPLE_LOCAL_KB_INTENTS.has(plan.intent)) {
+      const fb = getStructuredFallbackResponse(message, config, priorHistory);
+      if (fb && fb.matched) {
+        if (activeCloud || this.registry.primaryName !== 'local') {
+          this.usageTracker.recordLocalAvoided(configId);
+        }
+        emitTextIfStreaming(fb.answer);
+        return {
+          response: fb.answer,
+          cards: [],
+          isAI: false,
+          source: 'local-kb',
+          engine: this.embeddingService?.getActiveProfile() === 'smart' ? 'smart' : 'lite',
+          toolsCalled: [],
+          matched: true,
+          intent: fb.intent,
+          sources: fb.sources || [],
+          offerLead: Boolean(fb.offerLead),
+          avoidedCloudCall: true,
+          latencyMs: Date.now() - startMs
+        };
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 3. Retrieve relevant approved KB / docs via Hybrid Retriever (BM25 + optional E5)
+    // ------------------------------------------------------------------
+    const retrieval = await this.hybridRetriever.retrieve(message, config, KnowledgeIndex, { topK: 4 });
+    const topHit = retrieval.hits[0] || null;
+
+    // ------------------------------------------------------------------
+    // 4. Online AI Provider (only if configured, enabled, healthy, within budget)
+    // ------------------------------------------------------------------
+    const candidates = [activeCloud, this.registry.getAuthorizedFallbackProvider()].filter(Boolean);
+    if (candidates.length > 0 && this.usageTracker.canMakeCloudCall()) {
+      const { systemInstruction, messages } = buildAgentContext({
+        config,
+        pageContext,
+        history: [...priorHistory, { role: 'user', content: message }],
+        evidence: {
+          structuredRecords: toolHit?.records || [],
+          retrievedChunks: retrieval.hits.map(h => ({ sourceLabel: h.doc.sourceLabel, text: `${h.doc.title}: ${h.doc.text}` })),
+          stateSummary: summarizeStateForPrompt(state)
+        }
+      });
+
+      const { defs, nameToConn } = buildConnectorToolDefinitions(connectors);
+      const executeTool = async (fnName, fnArgs) => {
+        const conn = nameToConn.get(fnName);
+        if (!conn) return { ok: false, error: 'unknown_tool' };
+        try {
+          return await conn.query(fnArgs || {}, agentContext);
+        } catch {
+          return { ok: false, error: 'connector_unavailable' };
+        }
+      };
+
+      for (let i = 0; i < candidates.length; i += 1) {
+        const provider = candidates[i];
+        try {
+          let streamedAny = false;
+          const result = await provider.generate({
+            messages,
+            systemInstruction,
+            tools: defs,
+            executeTool,
+            signal,
+            onStatus,
+            onChunk: chunk => {
+              if (chunk) {
+                streamedAny = true;
+                if (typeof onChunk === 'function') onChunk(chunk);
+              }
+            }
+          });
+
+          const check = validateModelResponse(result.text, { configId });
+          if (check.ok) {
+            this.registry.recordSuccess(provider.name);
+            this.usageTracker.recordCloudCall({
+              provider: provider.name,
+              configId,
+              inputTokens: result.usage?.inputTokens || 0,
+              outputTokens: result.usage?.outputTokens || 0
+            });
+            if (!streamedAny) emitTextIfStreaming(check.text);
+            return {
+              response: check.text,
+              cards: toolHit?.cards || [],
+              isAI: true,
+              source: provider.name,
+              model: result.model || provider.model,
+              engine: provider.name,
+              toolsCalled: result.toolsCalled || [],
+              matched: true,
+              intent: plan.intent,
+              sources: result.sources || [],
+              offerLead: false,
+              avoidedCloudCall: false,
+              latencyMs: Date.now() - startMs
+            };
+          }
+          // Invalid or leaked output — fall through without exposing text
+          this.registry.recordFailure(provider.name);
+        } catch (err) {
+          this.registry.recordFailure(provider.name);
+          this.usageTracker.recordProviderFailure(provider.name, configId, err?.code || 'unknown');
+          if (i === 0 && candidates.length > 1 && typeof onStatus === 'function') {
+            onStatus('Switching to backup AI provider…');
+          }
+        }
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 5. Offline Hybrid Semantic / BM25 FAQ Match
+    // ------------------------------------------------------------------
+    if (topHit && topHit.confidence.level === 'high' && topHit.doc.kind === 'faq' && topHit.doc.answer) {
+      if (this.registry.primaryName !== 'local') this.usageTracker.recordLocalAvoided(configId);
+      emitTextIfStreaming(topHit.doc.answer);
+      return {
+        response: topHit.doc.answer,
+        cards: [],
+        isAI: false,
+        source: retrieval.mode === 'smart' ? 'local-semantic' : 'local-bm25',
+        engine: retrieval.mode,
+        confidence: topHit.confidence,
+        toolsCalled: [],
+        matched: true,
+        intent: 'faq',
+        sources: [{ label: topHit.doc.sourceLabel, type: 'faq' }],
+        offerLead: false,
+        cached: retrieval.cached,
+        latencyMs: Date.now() - startMs
+      };
+    }
+
+    // ------------------------------------------------------------------
+    // 6. Deterministic structured fallback engine (handles mixed intents, missing info, handoff)
+    // ------------------------------------------------------------------
+    const fb = getStructuredFallbackResponse(message, config, priorHistory);
+    let finalAnswer = fb.answer;
+    let matched = fb.matched;
+    let source = fb.matched ? `local-${retrieval.mode}` : 'local-unmatched';
+    let sources = fb.sources || [];
+
+    // Use a non-FAQ hybrid hit ONLY when confidence is high AND most query terms matched (avoids 1-word false positives!)
+    if (!matched && topHit && topHit.confidence.level === 'high' && topHit.matchRatio >= 0.6 && topHit.doc.text) {
+      finalAnswer = `**${topHit.doc.title}**\n${topHit.doc.text}`;
+      matched = true;
+      source = retrieval.mode === 'smart' ? 'local-semantic' : 'local-bm25';
+      sources = [{ label: topHit.doc.sourceLabel, type: 'knowledge' }];
+    }
+
+    emitTextIfStreaming(finalAnswer);
+    return {
+      response: finalAnswer,
+      cards: [],
+      isAI: false,
+      source,
+      engine: retrieval.mode,
+      confidence: topHit?.confidence || null,
+      toolsCalled: [],
+      matched,
+      intent: fb.intent || plan.intent,
+      sources,
+      offerLead: Boolean(fb.offerLead),
+      cached: retrieval.cached,
+      latencyMs: Date.now() - startMs
+    };
+  }
+}
+
+module.exports = { AiOrchestrator };

@@ -51,6 +51,9 @@ See [docs/INSTALLATION.md](docs/INSTALLATION.md) for React, Next.js, Vue, Shopif
 
 ## Documentation
 
+- [AI Providers (BYOK)](docs/AI-PROVIDERS.md) — Cloudflare Workers AI, Google Gemini, Groq, circuit breakers & cost avoidance
+- [Offline / Local Intelligence](docs/OFFLINE-INTELLIGENCE.md) — Lite vs Smart profiles, BM25, E5 embeddings & limitations
+- [AI Evaluation & Benchmarks](docs/AI-EVALUATION.md) — 214-case HTTP eval results, latency, memory & bundle metrics
 - [Installation Guide](docs/INSTALLATION.md)
 - [Configuration Reference](docs/CONFIGURATION.md)
 - [Deployment Guide](docs/DEPLOYMENT.md) (Railway, Render, Docker, VPS, Supabase)
@@ -68,8 +71,12 @@ See [docs/INSTALLATION.md](docs/INSTALLATION.md) for React, Next.js, Vue, Shopif
 cd upload-to-github
 npm run check                  # Syntax checks across backend & widget
 npm run build                  # Build widget + raw/min/gzip/brotli sizes
-npm test                       # Unit & integration test suite
-node scripts/eval-fallback.js  # Evaluate fallback engine on 100+ questions
+npm test                       # 47 unit, connector, provider (mocked) & HTTP tests
+npm run eval                   # 108 fallback questions across 21 categories
+npm run eval:agent             # 24 HTTP connector & multi-turn agent E2E cases
+npm run eval:full              # 214 HTTP JSON & SSE intelligence cases
+npm run benchmark              # Reproducible latency, memory & bundle benchmark
+npm run preload:model          # Optional: download Xenova/multilingual-e5-small (q8)
 ```
 
 ## License
