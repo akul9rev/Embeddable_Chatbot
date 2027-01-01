@@ -44,6 +44,10 @@ class PostgresConnector extends BaseConnector {
     this.sizeColumn = String(this.settings.sizeColumn || '').trim();
     this.dateColumn = String(this.settings.dateColumn || '').trim();
     this.orderIdColumn = String(this.settings.orderIdColumn || '').trim();
+    this.skuColumn = String(this.settings.skuColumn || '').trim();
+    this.nameColumn = String(this.settings.nameColumn || '').trim();
+    this.defaultCurrency = String(this.settings.currency || 'INR').toUpperCase();
+    this.fieldMap = this.settings.fieldMap && typeof this.settings.fieldMap === 'object' ? this.settings.fieldMap : {};
     this.cursorColumn = String(this.settings.cursorColumn || '').trim();
     this.statementTimeoutMs = Math.min(15000, Math.max(500, Number(this.settings.statementTimeoutMs) || 3000));
     this.rejectUnauthorized = this.settings.rejectUnauthorized !== false;
@@ -84,6 +88,12 @@ class PostgresConnector extends BaseConnector {
       if (!this.orderIdColumn) throw new Error('UNSUPPORTED_FILTER: orderId');
       const col = assertSafeIdentifier(this.orderIdColumn, this.allowedFields, 'orderIdColumn');
       where.push(`${quoteIdent(col)} = ${pushParam(String(params.orderId))}`);
+    }
+
+    if (params.sku) {
+      if (!this.skuColumn) throw new Error('UNSUPPORTED_FILTER: sku');
+      const col = assertSafeIdentifier(this.skuColumn, this.allowedFields, 'skuColumn');
+      where.push(`LOWER(${quoteIdent(col)}::text) = LOWER(${pushParam(String(params.sku).trim().slice(0, 80))})`);
     }
 
     if (params.category) {
@@ -273,6 +283,84 @@ class PostgresConnector extends BaseConnector {
     }
   }
 
+  /**
+   * Normalizes raw PostgreSQL rows (custom column names & string-encoded
+   * NUMERIC/BIGINT values from `node-pg`) into canonical fields consumed by
+   * tool-router, response-composer, evidence-builder, and response-validator.
+   */
+  normalizeDbRow(row = {}) {
+    if (!row || typeof row !== 'object') return {};
+    const out = { ...row };
+    delete out._ec_total_matched;
+
+    const mapAlias = (col, canonical) => {
+      if (!col || out[canonical] !== undefined) return;
+      if (Object.prototype.hasOwnProperty.call(out, col)) out[canonical] = out[col];
+    };
+
+    mapAlias(this.nameColumn, 'name');
+    mapAlias(this.skuColumn, 'sku');
+    mapAlias(this.priceColumn, 'price');
+    mapAlias(this.stockColumn, 'stock');
+    mapAlias(this.categoryColumn, 'category');
+    mapAlias(this.brandColumn, 'brand');
+    mapAlias(this.colorColumn, 'color');
+    mapAlias(this.sizeColumn, 'size');
+    mapAlias(this.dateColumn, 'date');
+    mapAlias(this.orderIdColumn, 'orderId');
+
+    for (const [srcCol, canonical] of Object.entries(this.fieldMap)) {
+      mapAlias(srcCol, canonical);
+    }
+
+    // Coerce node-pg NUMERIC / DECIMAL / BIGINT strings into finite JS numbers
+    for (const numField of ['price', 'sellingPrice', 'originalPrice', 'discountedPrice', 'stock', 'quantity']) {
+      if (typeof out[numField] === 'string' && out[numField].trim() !== '' && /^-?\d+(?:\.\d+)?$/.test(out[numField].trim())) {
+        const parsed = Number(out[numField].trim());
+        if (Number.isFinite(parsed)) out[numField] = parsed;
+      }
+    }
+
+    if (!out.currency && (out.price !== undefined || out.sellingPrice !== undefined)) {
+      out.currency = this.defaultCurrency;
+    }
+    return out;
+  }
+
+  /**
+   * Targeted batched SKU lookup (`WHERE LOWER("sku") = ANY($1::text[])`) for
+   * conflict resolution against lower-priority local sources past 200 records.
+   */
+  async lookupByIds(ids = [], context = {}) {
+    const access = this.assertCustomerAccess(context);
+    if (!access.ok) return access;
+    const cleanIds = [...new Set((Array.isArray(ids) ? ids : []).map(x => String(x || '').trim().toLowerCase()).filter(Boolean))].slice(0, 200);
+    if (!cleanIds.length) return { ok: true, records: [] };
+    if (!this.skuColumn) return { ok: false, error: 'unsupported_filter', message: 'skuColumn is not configured' };
+
+    const table = assertSafeIdentifier(this.table, this.allowedTables, 'table');
+    const cols = this.allowedFields.map(c => assertSafeIdentifier(c, this.allowedFields, 'column'));
+    const skuCol = assertSafeIdentifier(this.skuColumn, this.allowedFields, 'skuColumn');
+    const where = [`LOWER(${quoteIdent(skuCol)}::text) = ANY($1::text[])`];
+    const values = [cleanIds];
+
+    if (this.requiresCustomerAuth) {
+      if (!context || !context.verifiedCustomerId) {
+        return { ok: false, error: 'auth_required', message: 'Customer authentication required.' };
+      }
+      const cidCol = assertSafeIdentifier(this.customerIdField, this.allowedFields, 'customerIdField');
+      values.push(String(context.verifiedCustomerId));
+      where.push(`${quoteIdent(cidCol)} = $${values.length}`);
+    }
+
+    const sql = `SELECT ${cols.map(quoteIdent).join(', ')} FROM ${quoteIdent(table)} WHERE ${where.join(' AND ')}`;
+    const rows = await this.executeReadOnly(sql, values);
+    return {
+      ok: true,
+      records: rows.map(r => this.normalizeDbRow(r))
+    };
+  }
+
   async query(params = {}, context = {}) {
     const access = this.assertCustomerAccess(context);
     if (!access.ok) return access;
@@ -294,11 +382,7 @@ class PostgresConnector extends BaseConnector {
     const totalMatched = rows.length > 0 && rows[0]._ec_total_matched != null
       ? Number(rows[0]._ec_total_matched)
       : rows.length;
-    const cleanRows = rows.map(r => {
-      if (!r || !('_ec_total_matched' in r)) return r;
-      const { _ec_total_matched, ...rest } = r;
-      return rest;
-    });
+    const cleanRows = rows.map(r => this.normalizeDbRow(r));
     return {
       ok: true,
       connectorId: this.id,

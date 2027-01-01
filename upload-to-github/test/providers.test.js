@@ -192,7 +192,7 @@ describe('Provider-independent AI Layer (mocked cloud providers)', () => {
       gemini: { apiKey: '' },
       groq: { apiKey: '' }
     });
-    const usage = new UsageTracker();
+    const usage = new UsageTracker({ persistPath: null });
     const retriever = new HybridRetriever(null);
     const orch = new AiOrchestrator({ registry: reg, usageTracker: usage, embeddingService: null, hybridRetriever: retriever });
 

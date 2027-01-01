@@ -309,15 +309,40 @@ function validateModelResponse(text, context = {}) {
 
   // KB-only fallback (no structured connector records)
   const kbText = String(context.knowledgeText || '');
+  const kbTextLow = kbText.toLowerCase();
   const kbMentions = extractCurrencyMentions(kbText).filter(m => m.hasExplicitCurrency);
-  if (kbMentions.length > 0) {
-    const allowedKb = new Set(kbMentions.map(m => `${m.currency}:${m.amount}`));
-    const allowedKbNoCur = new Set(kbMentions.map(m => m.amount));
-    for (const m of extractCurrencyMentions(raw)) {
-      const ok = m.hasExplicitCurrency ? allowedKb.has(`${m.currency}:${m.amount}`) : allowedKbNoCur.has(m.amount);
-      if (!ok) {
-        return { ok: false, reason: 'unverified_price', offendingPrice: m.raw, text: '' };
-      }
+  const allowedKb = new Set(kbMentions.map(m => `${m.currency}:${m.amount}`));
+  const allowedKbNoCur = new Set(kbMentions.map(m => m.amount));
+
+  // Even when zero structured records AND zero KB prices exist, reject invented prices!
+  for (const m of extractCurrencyMentions(raw)) {
+    const ok = m.hasExplicitCurrency ? allowedKb.has(`${m.currency}:${m.amount}`) : allowedKbNoCur.has(m.amount);
+    if (!ok) {
+      return { ok: false, reason: 'unverified_price', offendingPrice: m.raw, text: '' };
+    }
+  }
+
+  // Also reject unverified discount % and policy promises without structured records
+  const discRe = /\b(\d+(?:\.\d+)?)\s*%\s*(?:off|discount|savings?)\b|\b(?:discount|off)\s+(?:of\s+)?(\d+(?:\.\d+)?)\s*%/gi;
+  let dm;
+  while ((dm = discRe.exec(raw)) !== null) {
+    const pct = Number(dm[1] || dm[2]);
+    if (Number.isFinite(pct) && !new RegExp(`\\b${Math.round(pct)}\\s*%`).test(kbTextLow)) {
+      return { ok: false, reason: 'unverified_discount', offendingValue: `${pct}%`, text: '' };
+    }
+  }
+
+  const POLICY_CLAIMS = [
+    { re: /\bfree\s+(?:\w+\s+)?shipping\b|\bshipping\s+(?:is|comes|will\s+be)\s+free\b/i, label: 'free shipping' },
+    { re: /\bfree\s+(?:\w+\s+)?delivery\b|\bdelivery\s+(?:is|comes|will\s+be)\s+free\b/i, label: 'free delivery' },
+    { re: /\bmoney[- ]?back\s+guarantee\b/i, label: 'money-back guarantee' },
+    { re: /\blifetime\s+warranty\b/i, label: 'lifetime warranty' },
+    { re: /\b24\/7\s+(?:support|availability|service)\b/i, label: '24/7 support' },
+    { re: /\bfull\s+refund\b/i, label: 'full refund' }
+  ];
+  for (const claim of POLICY_CLAIMS) {
+    if (claim.re.test(raw) && !claim.re.test(kbTextLow)) {
+      return { ok: false, reason: 'unverified_policy_claim', offendingClaim: claim.label, text: '' };
     }
   }
 

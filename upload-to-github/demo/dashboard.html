@@ -411,6 +411,8 @@
             <div class="field"><label for="cn-pg-price">Price column (optional)</label><input id="cn-pg-price" placeholder="price" /></div>
             <div class="field"><label for="cn-pg-stock">Stock / quantity column (optional)</label><input id="cn-pg-stock" placeholder="stock" /></div>
             <div class="field"><label for="cn-pg-cat">Category column (optional)</label><input id="cn-pg-cat" placeholder="category" /></div>
+            <div class="field"><label for="cn-pg-name">Product name column (optional)</label><input id="cn-pg-name" placeholder="name or product_title" /></div>
+            <div class="field"><label for="cn-pg-sku">SKU / code column (optional)</label><input id="cn-pg-sku" placeholder="sku or item_code" /></div>
           </div>
 
           <div id="cn-guided-api" class="grid-2 hidden">
@@ -777,7 +779,9 @@
             searchableColumns: document.getElementById('cn-pg-search').value.split(',').map(s => s.trim()).filter(Boolean),
             priceColumn: document.getElementById('cn-pg-price').value.trim(),
             stockColumn: document.getElementById('cn-pg-stock').value.trim(),
-            categoryColumn: document.getElementById('cn-pg-cat').value.trim()
+            categoryColumn: document.getElementById('cn-pg-cat').value.trim(),
+            nameColumn: document.getElementById('cn-pg-name').value.trim(),
+            skuColumn: document.getElementById('cn-pg-sku').value.trim()
           };
         } else if (type === 'rest-api') {
           settings = {
