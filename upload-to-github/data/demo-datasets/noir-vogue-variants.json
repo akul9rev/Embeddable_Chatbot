@@ -1,0 +1,55 @@
+{
+  "categories": [
+    { "category_id": "cat_shoes", "category_name": "shoes" },
+    { "category_id": "cat_jackets", "category_name": "jacket" },
+    { "category_id": "cat_laptops", "category_name": "laptops" }
+  ],
+  "brands": [
+    { "brand_id": "br_nike", "brand_name": "Nike" },
+    { "brand_id": "br_noir", "brand_name": "Noir Vogue" },
+    { "brand_id": "br_puma", "brand_name": "Puma" }
+  ],
+  "products": [
+    {
+      "product_id": "p_nike_01",
+      "title": "Nike Air Stride",
+      "category_id": "cat_shoes",
+      "brand_id": "br_nike",
+      "active": true,
+      "currency": "INR",
+      "description": "Lightweight everyday runner with cushioned sole."
+    },
+    {
+      "product_id": "p_puma_02",
+      "title": "Urban Runner Cross-Variant",
+      "category_id": "cat_shoes",
+      "brand_id": "br_puma",
+      "active": true,
+      "currency": "INR",
+      "description": "Demo fixture: black exists ONLY in size 8, white exists ONLY in size 9."
+    },
+    {
+      "product_id": "p_nike_03",
+      "title": "Nike Archived Court",
+      "category_id": "cat_shoes",
+      "brand_id": "br_nike",
+      "active": false,
+      "currency": "INR",
+      "description": "Inactive product — must never appear to visitors."
+    }
+  ],
+  "variants": [
+    { "variant_id": "v_1", "product_id": "p_nike_01", "color": "black", "size": "9", "price": 4499 },
+    { "variant_id": "v_2", "product_id": "p_nike_01", "color": "white", "size": "10", "price": 4799 },
+    { "variant_id": "v_3", "product_id": "p_puma_02", "color": "black", "size": "8", "price": 3499 },
+    { "variant_id": "v_4", "product_id": "p_puma_02", "color": "white", "size": "9", "price": 3599 },
+    { "variant_id": "v_5", "product_id": "p_nike_03", "color": "black", "size": "9", "price": 2999 }
+  ],
+  "inventory": [
+    { "variant_id": "v_1", "available_quantity": 5, "location_id": "wh_mumbai" },
+    { "variant_id": "v_2", "available_quantity": 0, "location_id": "wh_mumbai" },
+    { "variant_id": "v_3", "available_quantity": 4, "location_id": "wh_delhi" },
+    { "variant_id": "v_4", "available_quantity": 3, "location_id": "wh_delhi" },
+    { "variant_id": "v_5", "available_quantity": 10, "location_id": "wh_mumbai" }
+  ]
+}

@@ -64,5 +64,18 @@
     "requiresCustomerAuth": false,
     "allowedFields": ["date", "time", "service", "dentist", "available"],
     "settings": { "filePath": "demo-datasets/brightleaf-appointments.json" }
+  },
+  {
+    "id": "seed_apex_courses",
+    "configId": "apex-academy",
+    "name": "Apex Academy Courses",
+    "type": "json",
+    "capability": "courses",
+    "description": "Live course catalogue with fees, duration, eligibility, and admission dates (sample fixture).",
+    "enabled": true,
+    "readOnly": true,
+    "requiresCustomerAuth": false,
+    "allowedFields": ["sku", "name", "category", "price", "currency", "duration", "eligibility", "admissionDate", "available", "description"],
+    "settings": { "filePath": "demo-datasets/apex-courses.json" }
   }
 ]

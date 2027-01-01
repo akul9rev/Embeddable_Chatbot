@@ -31,6 +31,14 @@ const { UsageTracker } = require('./ai/usage-tracker');
 const { AiOrchestrator } = require('./ai/ai-orchestrator');
 const { EmbeddingService } = require('./intelligence/embedding-service');
 const { HybridRetriever } = require('./intelligence/hybrid-retriever');
+const { BusinessProfileStore } = require('./understanding/business-profile');
+const { parseNaturalLanguageRule } = require('./understanding/field-mapper');
+const { validateFieldMappings } = require('./understanding/mapping-validator');
+const { discoverPostgresSchema } = require('./understanding/schema-discovery');
+const { detectSchemaChanges } = require('./understanding/schema-monitor');
+const { BUSINESS_TEMPLATES } = require('./understanding/entity-detector');
+const { compileKnowledgeProfile } = require('./understanding/knowledge-compiler');
+const { analyzeSpreadsheetCsv, buildHumanDiscoverySummary } = require('./understanding/business-discovery');
 
 const PACKAGE_JSON = require(path.join(__dirname, '..', 'package.json'));
 
@@ -48,6 +56,7 @@ const MAX_SESSIONS = 2000;
 
 const storage = new StorageAdapter();
 const connectorRegistry = new ConnectorRegistry();
+const profileStore = new BusinessProfileStore();
 const providerRegistry = new ProviderRegistry();
 const usageTracker = new UsageTracker({ dailyGlobalCap: DAILY_AI_REQUEST_CAP });
 const embeddingService = new EmbeddingService();
@@ -1045,6 +1054,132 @@ app.post('/api/admin/customer-token', authenticateAdmin, (req, res) => {
   } catch (error) {
     res.status(400).json({ success: false, error: error.message });
   }
+});
+
+// =====================================================================
+// UNIVERSAL BUSINESS UNDERSTANDING & SIMPLE ONBOARDING API
+// =====================================================================
+
+app.get('/api/understanding/templates', authenticateAdmin, (req, res) => {
+  res.json({ success: true, templates: BUSINESS_TEMPLATES });
+});
+
+app.post('/api/understanding/spreadsheet', authenticateAdmin, rateLimit, (req, res) => {
+  try {
+    const analysis = analyzeSpreadsheetCsv(req.body?.csvText || req.body?.content || '', {
+      sourceName: req.body?.sourceName || 'Uploaded Spreadsheet'
+    });
+    const { allRecords, ...publicAnalysis } = analysis;
+    // Optionally save immediately as a read-only JSON connector when owner confirms
+    if (req.body?.saveAsConnector && req.body?.configId) {
+      const configId = sanitizeConfigId(req.body.configId);
+      if (!canAccessConfig(req.auth, configId)) {
+        return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
+      }
+      const userMappings = Array.isArray(req.body?.mappings) ? req.body.mappings : analysis.mappings;
+      const val = validateFieldMappings(userMappings);
+      if (!val.ok) {
+        return res.status(400).json({ success: false, error: val.errors.join(' '), validation: val });
+      }
+      // Build canonical normalized rows using ONLY owner-approved public columns
+      const lookup = {};
+      for (const m of userMappings) {
+        if (m.visibility === 'public' && m.confirmed !== false && m.semanticRole && m.semanticRole !== 'unknown') {
+          const target = ['selling_price', 'discounted_price', 'price_in_minor_units', 'tax_inclusive_price', 'original_price'].includes(m.semanticRole)
+            ? 'price'
+            : (m.semanticRole === 'available_stock' ? 'stock' : m.semanticRole);
+          lookup[target] = { col: m.sourceField, scale: m.minorScale || 1 };
+        }
+      }
+      const normalizedRows = allRecords.map(r => {
+        const out = { currency: analysis.currency };
+        for (const [role, info] of Object.entries(lookup)) {
+          let v = r[info.col];
+          if (role === 'price' && typeof v === 'number' && info.scale > 1) v = v / info.scale;
+          out[role] = v;
+        }
+        return out;
+      });
+      const capability = analysis.detectedBusinessType.primary === 'restaurant' ? 'menu'
+        : analysis.detectedBusinessType.primary === 'education' ? 'courses'
+          : 'products';
+      const saved = connectorRegistry.saveConnector({
+        id: `sheet_${configId}_${Date.now().toString(36)}`,
+        configId,
+        name: String(req.body?.sourceName || 'Spreadsheet Catalog').slice(0, 80),
+        type: 'json',
+        capability,
+        description: `Imported spreadsheet (${normalizedRows.length} rows, approved public columns only).`,
+        allowedFields: Object.keys(lookup).concat(['currency']),
+        settings: { records: normalizedRows }
+      });
+      return res.status(201).json({ success: true, ...publicAnalysis, validation: val, savedConnector: saved });
+    }
+    return res.json({ success: true, ...publicAnalysis });
+  } catch (error) {
+    return res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/api/understanding/parse-rule', authenticateAdmin, (req, res) => {
+  const result = parseNaturalLanguageRule(req.body?.instruction || '');
+  return res.status(result.ok ? 200 : 400).json({ success: result.ok, ...result });
+});
+
+app.post('/api/understanding/schema/discover', authenticateAdmin, async (req, res) => {
+  try {
+    const configId = sanitizeConfigId(req.body?.configId || 'default');
+    if (!canAccessConfig(req.auth, configId)) {
+      return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
+    }
+    const discovered = await discoverPostgresSchema({
+      connectionStringEnv: req.body?.connectionStringEnv,
+      schemas: req.body?.schemas || ['public'],
+      approvedTables: req.body?.approvedTables || null,
+      allowSamples: false
+    });
+    const prevProfile = profileStore.get(configId);
+    const changes = prevProfile?.schemaSnapshots?.length
+      ? detectSchemaChanges(prevProfile.schemaSnapshots[0].tables || [], discovered.tables, prevProfile.mappings || [])
+      : { changed: false, issues: [], suggestions: [] };
+    return res.json({ success: true, ...discovered, schemaChanges: changes });
+  } catch (error) {
+    return res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+app.get('/api/understanding/profile/:configId', authenticateAdmin, requireConfigScope(req => req.params.configId), async (req, res) => {
+  const configId = sanitizeConfigId(req.params.configId);
+  const config = await storage.getWidgetConfig(configId, { includeDraft: true });
+  const connectors = connectorRegistry.getConnectorsForConfig(configId, { enabledOnly: true });
+  const stored = profileStore.get(configId);
+  const summary = buildHumanDiscoverySummary({ config, connectors, profile: stored });
+  return res.json({ success: true, profile: stored, summary });
+});
+
+app.put('/api/understanding/profile/:configId', authenticateAdmin, requireConfigScope(req => req.params.configId), async (req, res) => {
+  try {
+    const configId = sanitizeConfigId(req.params.configId);
+    const config = await storage.getWidgetConfig(configId, { includeDraft: true });
+    const connectors = connectorRegistry.getConnectorsForConfig(configId, { enabledOnly: true });
+    const compiled = compileKnowledgeProfile({ config, connectors, profile: req.body || {} });
+    const saved = profileStore.save(configId, compiled, req.body?.note || 'Saved from dashboard');
+    return res.json({ success: true, profile: saved });
+  } catch (error) {
+    return res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/api/understanding/summary', authenticateAdmin, async (req, res) => {
+  const configId = sanitizeConfigId(req.body?.configId || 'default');
+  if (!canAccessConfig(req.auth, configId)) {
+    return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
+  }
+  const config = await storage.getWidgetConfig(configId, { includeDraft: true });
+  const connectors = connectorRegistry.getConnectorsForConfig(configId, { enabledOnly: true });
+  const profile = profileStore.get(configId);
+  const summary = buildHumanDiscoverySummary({ config, connectors, profile, rowCounts: req.body?.rowCounts || {} });
+  return res.json({ success: true, summary });
 });
 
 // =====================================================================

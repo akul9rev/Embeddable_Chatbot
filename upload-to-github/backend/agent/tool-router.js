@@ -51,8 +51,69 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
   const plan = buildQueryPlan(message, prevState);
   const byCap = cap => connectors.filter(c => c.capability === cap && c.enabled);
 
-  // Never hijack explicit policy/contact/shipping/hours/handoff questions!
-  if (['hours', 'shipping', 'returns', 'location', 'contact', 'handoff', 'greeting', 'gratitude'].includes(plan.intent)) {
+  // Handle explicit "start over" filter reset
+  if (plan.asksReset) {
+    return {
+      handled: true,
+      answer: 'Cleared your previous filters. What would you like to look for?',
+      cards: [],
+      toolUsed: 'context',
+      records: [],
+      sources: [],
+      matched: true,
+      intent: 'reset',
+      nextQueryState: {
+        capability: prevState?.capability || null,
+        connectorId: prevState?.connectorId || null,
+        category: null,
+        brand: null,
+        minRamGb: null,
+        dietary: null,
+        minPrice: null,
+        maxPrice: null,
+        inStockOnly: false,
+        excludeCategory: [],
+        excludeKeywords: [],
+        sortBy: null,
+        selectedProduct: null,
+        lastRecords: []
+      }
+    };
+  }
+
+  // Ordinal reference ("the cheaper one", "the second one", "the first one")
+  if (plan.ordinalRef !== null && prevState?.lastRecords?.length > 0) {
+    const recs = prevState.lastRecords;
+    const chosen = plan.ordinalRef === 'cheaper'
+      ? recs.slice().filter(r => Number.isFinite(Number(r.price))).sort((a, b) => Number(a.price) - Number(b.price))[0]
+      : recs[plan.ordinalRef];
+    if (chosen) {
+      const composed = composeRecordsReply([chosen], { ...plan, superlative: null, capability: prevState.capability || 'products' });
+      return {
+        handled: true,
+        answer: composed.text,
+        cards: composed.cards,
+        toolUsed: prevState.connectorId || 'context',
+        records: [chosen],
+        sources: [],
+        matched: true,
+        intent: plan.asksStock ? 'inventory' : 'product_followup',
+        nextQueryState: {
+          ...prevState,
+          selectedProduct: chosen,
+          lastRecords: [chosen]
+        }
+      };
+    }
+  }
+
+  // Never hijack pure policy/contact/shipping/hours/handoff questions!
+  // EXCEPTION: combined multi-source questions like "How much does the jacket cost, is it available in medium and can I return it?"
+  const hasCombinedProductQuestion = Boolean(plan.category || plan.sku || plan.asksPrice || plan.asksStock || (plan.isFollowUp && prevState?.selectedProduct));
+  if (['hours', 'location', 'contact', 'handoff', 'greeting', 'gratitude'].includes(plan.intent)) {
+    return null;
+  }
+  if (['shipping', 'returns'].includes(plan.intent) && !hasCombinedProductQuestion) {
     return null;
   }
 
@@ -293,6 +354,26 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           intent: 'appointments'
         };
       }
+    }
+  }
+
+  // 7b. Courses / Education catalog
+  if (plan.capability === 'courses' && byCap('courses').length) {
+    const params = toConnectorParams(plan);
+    const res = await byCap('courses')[0].query(params, context);
+    if (res.ok) {
+      const composed = composeRecordsReply(res.records, { ...plan, capability: 'courses' }, { intentLabel: 'courses' });
+      return {
+        handled: true,
+        answer: composed.text,
+        cards: composed.cards,
+        toolUsed: byCap('courses')[0].id,
+        records: res.records,
+        sources: res.sources,
+        matched: true,
+        intent: 'courses',
+        nextQueryState: { capability: 'courses', connectorId: byCap('courses')[0].id, ...params, lastRecords: res.records }
+      };
     }
   }
 

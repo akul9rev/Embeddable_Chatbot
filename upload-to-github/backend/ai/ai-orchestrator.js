@@ -23,6 +23,7 @@ const { getSafeState, applyStateUpdate, summarizeStateForPrompt } = require('../
 const { KnowledgeIndex } = require('../intelligence/knowledge-index');
 const { buildAgentContext, buildConnectorToolDefinitions } = require('./context-builder');
 const { validateModelResponse } = require('./response-validator');
+const { composeMultiSourceSupplement } = require('../understanding/multi-source');
 
 const EXACT_DETERMINISTIC_INTENTS = new Set([
   'orders',
@@ -111,18 +112,25 @@ class AiOrchestrator {
         if (activeCloud || this.registry.primaryName !== 'local') {
           this.usageTracker.recordLocalAvoided(configId);
         }
-        emitTextIfStreaming(toolHit.answer);
+        // Multi-source composition: supplement live catalog reply with approved return/shipping policy if asked!
+        const supplemented = composeMultiSourceSupplement({
+          message,
+          config,
+          existingText: toolHit.answer,
+          record: toolHit.records?.length === 1 ? toolHit.records[0] : (state?.selectedProduct || null)
+        });
+        emitTextIfStreaming(supplemented.text);
         return {
-          response: toolHit.answer,
+          response: supplemented.text,
           cards: toolHit.cards || [],
           isAI: false,
-          source: toolHit.isSensitive ? 'local-sensitive' : 'local-structured',
+          source: toolHit.isSensitive ? 'local-sensitive' : (supplemented.sources.length ? 'local-multi-source' : 'local-structured'),
           engine: this.embeddingService?.getActiveProfile() === 'smart' ? 'smart' : 'lite',
           toolsCalled: toolHit.toolUsed ? [toolHit.toolUsed] : [],
           matched: Boolean(toolHit.matched),
           intent: toolHit.intent,
           authRequired: Boolean(toolHit.authRequired),
-          sources: toolHit.sources || [],
+          sources: [...(toolHit.sources || []), ...supplemented.sources],
           offerLead: false,
           avoidedCloudCall: true,
           latencyMs: Date.now() - startMs

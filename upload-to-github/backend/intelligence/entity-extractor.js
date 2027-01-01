@@ -19,8 +19,13 @@ const CATEGORY_PATTERNS = [
   ['mains', /\b(mains?|main\s+courses?|entrees?)\b/i],
   ['starters', /\b(starters?|appetizers?|kulchas?|snacks?)\b/i],
   ['drinks', /\b(drinks?|beverages?|coffees?|cold\s+brew|chai|tea)\b|चाय/i],
-  ['desserts', /\b(desserts?|sweets?|cakes?)\b|मिठाई/i]
+  ['desserts', /\b(desserts?|sweets?|cakes?)\b|मिठाई/i],
+  ['laptops', /\b(laptops?|notebooks?|ultrabooks?)\b/i],
+  ['tablets', /\b(tablets?|ipads?|tabs?)\b/i],
+  ['courses', /\b(courses?|bootcamps?|classes?|programs?)\b/i]
 ];
+
+const KNOWN_BRANDS = ['hp', 'dell', 'lenovo', 'samsung', 'apple', 'asus', 'acer', 'nike', 'puma', 'adidas', 'noir vogue'];
 
 const KNOWN_COLORS = [
   'black', 'white', 'charcoal', 'bone', 'espresso', 'grey', 'gray',
@@ -253,15 +258,41 @@ function extractSortAndLimit(text) {
   return { sortBy: null, single: false, superlative: null };
 }
 
+function extractBrand(text) {
+  const low = normalizeText(text).toLowerCase();
+  for (const b of KNOWN_BRANDS) {
+    if (new RegExp(`\\b${b}\\b`, 'i').test(low)) return b;
+  }
+  return null;
+}
+
+function extractMinRamGb(text) {
+  const m = normalizeText(text).match(/(?:at\s+least|min|minimum)?\s*(\d{1,3})\s*gb\s*(?:ram|memory)?/i);
+  return m ? Number(m[1]) : null;
+}
+
+function extractOrdinalRef(text) {
+  const s = normalizeText(text).toLowerCase();
+  if (/\b(?:the\s+)?cheaper\s+one\b/.test(s)) return 'cheaper';
+  if (/\b(?:the\s+)?(?:first|1st)\s+one\b/.test(s)) return 0;
+  if (/\b(?:the\s+)?(?:second|2nd)\s+one\b/.test(s)) return 1;
+  if (/\b(?:the\s+)?(?:third|3rd)\s+one\b/.test(s)) return 2;
+  return null;
+}
+
 function extractEntities(text) {
   const normalized = normalizeText(text);
   const price = extractPriceBounds(normalized);
   const sort = extractSortAndLimit(normalized);
+  const asksBattery = /\b(best\s+battery|longest\s+battery|battery\s+life)\b/i.test(normalized);
   return {
     normalized,
     ...price,
     dietary: extractDietary(normalized),
     category: extractCategory(normalized),
+    brand: extractBrand(normalized),
+    minRamGb: extractMinRamGb(normalized),
+    ordinalRef: extractOrdinalRef(normalized),
     excludeCategory: extractExcludeCategories(normalized),
     excludeKeywords: extractExcludeKeywords(normalized),
     color: extractColor(normalized),
@@ -270,6 +301,10 @@ function extractEntities(text) {
     orderId: extractOrderId(text),
     date: extractDateHint(normalized),
     ...sort,
+    sortBy: asksBattery ? 'battery_desc' : sort.sortBy,
+    single: asksBattery ? true : sort.single,
+    superlative: asksBattery ? 'longest battery life' : sort.superlative,
+    asksBattery,
     asksCount: /\b(how\s+many|count|number\s+of|kitn[aei]\s+(?:hai|hain|options?|items?|products?|jackets?|dishes?|slots?)|total\s+(?:available|in\s+stock))\b/i.test(normalized),
     asksCheaper: /\b(anything\s+cheaper|cheaper\s+option|lower\s+price|thoda\s+sasta|aur\s+sasta|sasta\s+dikhao|less\s+expensive)\b/i.test(normalized),
     asksInStockOnly: /\b(in\s+stock\s+only|only\s+in\s+stock|only\s+available|available\s+only|sirf\s+available)\b/i.test(normalized),
@@ -278,6 +313,8 @@ function extractEntities(text) {
     asksColor: /\b(colou?r|colou?rs|rang|shade|shades)\b/i.test(normalized) || Boolean(extractColor(normalized)),
     asksSize: /\b(sizes?|sizing|fit)\b/i.test(normalized) || Boolean(extractSize(normalized)),
     asksCompare: /\b(compare|comparison|difference\s+between|vs\.?|versus|tulna)\b/i.test(normalized),
+    asksSameBudget: /\bsame\s+budget\b/i.test(normalized),
+    asksReset: /\b(start\s+over|reset\s+filters|clear\s+filters)\b/i.test(normalized),
     isAmbiguousRef: /\b(this\s+one|that\s+one|these\s+ones|those\s+ones|\bit\b|\biska\b|\buska\b|\byeh\s+wala\b|\bvoh\s+wala\b)\b/i.test(normalized)
   };
 }
@@ -296,6 +333,10 @@ module.exports = {
   extractDateHint,
   extractSortAndLimit,
   extractEntities,
+  extractBrand,
+  extractMinRamGb,
+  extractOrdinalRef,
   KNOWN_COLORS,
-  KNOWN_SIZES
+  KNOWN_SIZES,
+  KNOWN_BRANDS
 };

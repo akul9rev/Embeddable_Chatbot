@@ -19,7 +19,9 @@ const NOISE_WORDS = new Set([
   'jacket', 'jackets', 'coat', 'coats', 'tee', 'tees', 'shirt', 'shirts',
   'color', 'colour', 'colors', 'colours', 'size', 'sizes', 'many', 'count', 'number',
   'black', 'white', 'charcoal', 'bone', 'espresso', 'grey', 'gray', 'navy', 'blue', 'red', 'green', 'brown',
-  'shipping', 'deliver', 'delivery', 'return', 'refund', 'hours', 'open', 'close',
+  'shipping', 'deliver', 'delivery', 'return', 'returns', 'refund', 'hours', 'open', 'close', 'medium', 'small', 'large', 'cost',
+  'ram', 'memory', 'battery', 'life', 'actually', 'instead', 'same', 'budget', 'start', 'over', 'cheaper', 'second', 'first', 'third',
+  'hp', 'dell', 'lenovo', 'samsung', 'apple', 'asus', 'acer', 'nike', 'puma', 'adidas',
   'tomorrow', 'today', 'mein', 'hain', 'hai', 'kya', 'ke', 'andar', 'se', 'kam', 'dikhao', 'batao', 'iska', 'uska', 'milega', 'wala', 'sasta', 'mehenga', 'sabse', 'kaunsa', 'kaunsi', 'kitne', 'kitna', 'bhi', 'aur', 'abhi', 'nahi'
 ]);
 
@@ -144,6 +146,22 @@ function filterRecords(records, params = {}, connector, context = {}) {
     }
   }
 
+  // Brand hard filter (e.g. HP, Nike, Lenovo)
+  if (params.brand) {
+    const br = String(params.brand).trim().toLowerCase();
+    rows = rows.filter(r => {
+      const val = String(r.brand || '').toLowerCase();
+      const nameLow = String(r.name || r.title || '').toLowerCase();
+      return val === br || val.includes(br) || nameLow.includes(br);
+    });
+  }
+
+  // Minimum RAM filter (e.g. "at least 16 GB RAM")
+  if (params.minRamGb != null && Number.isFinite(Number(params.minRamGb))) {
+    const minRam = Number(params.minRamGb);
+    rows = rows.filter(r => Number(r.ramGb) >= minRam);
+  }
+
   // Dietary filter (restaurant menus)
   if (params.dietary) {
     const diet = String(params.dietary).trim().toLowerCase();
@@ -252,6 +270,8 @@ function filterRecords(records, params = {}, connector, context = {}) {
     rows = rows.slice().sort((a, b) => (parsePriceValue(b.price) ?? -Infinity) - (parsePriceValue(a.price) ?? -Infinity));
   } else if (params.sortBy === 'rating_desc') {
     rows = rows.slice().sort((a, b) => (Number(b.rating) || 0) - (Number(a.rating) || 0));
+  } else if (params.sortBy === 'battery_desc') {
+    rows = rows.slice().sort((a, b) => (Number(b.batteryHours) || 0) - (Number(a.batteryHours) || 0));
   }
 
   const limit = Math.min(20, Math.max(1, Number(params.limit) || 6));

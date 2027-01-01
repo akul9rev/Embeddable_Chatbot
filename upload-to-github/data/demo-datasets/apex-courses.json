@@ -1,0 +1,5 @@
+[
+  { "sku": "CRS-AI-01", "name": "Applied AI Engineering Bootcamp", "category": "courses", "price": 24999, "currency": "INR", "duration": "12 weeks", "eligibility": "Basic Python familiarity", "admissionDate": "2027-02-01", "available": true, "description": "Hands-on LLMs, RAG, agents, and deployment projects." },
+  { "sku": "CRS-FS-02", "name": "Full-Stack Web Foundations", "category": "courses", "price": 14999, "currency": "INR", "duration": "8 weeks", "eligibility": "Open to beginners", "admissionDate": "2027-01-20", "available": true, "description": "HTML, CSS, JavaScript, Node.js, and PostgreSQL." },
+  { "sku": "CRS-DA-03", "name": "Data Analytics with SQL & BI", "category": "courses", "price": 11999, "currency": "INR", "duration": "6 weeks", "eligibility": "Open to beginners", "admissionDate": "2027-02-15", "available": true, "description": "Practical SQL, spreadsheet modeling, and dashboards." }
+]

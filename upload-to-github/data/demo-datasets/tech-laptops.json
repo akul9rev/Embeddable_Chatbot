@@ -1,0 +1,9 @@
+[
+  { "sku": "LP-HP-15", "name": "HP Pavilion Aero 13", "brand": "HP", "category": "laptops", "price": 58990, "currency": "INR", "ramGb": 16, "batteryHours": 11, "stock": 5, "description": "Ultralight 970g laptop, Ryzen 7, 16 GB RAM, 11h battery life." },
+  { "sku": "LP-HP-14", "name": "HP Envy x360 14", "brand": "HP", "category": "laptops", "price": 54990, "currency": "INR", "ramGb": 16, "batteryHours": 9, "stock": 3, "description": "Convertible touchscreen, 16 GB RAM, 9h battery life." },
+  { "sku": "LP-HP-08", "name": "HP 15s Everyday", "brand": "HP", "category": "laptops", "price": 42990, "currency": "INR", "ramGb": 8, "batteryHours": 7, "stock": 12, "description": "Budget study laptop, 8 GB RAM, 7h battery life." },
+  { "sku": "LP-LN-16", "name": "Lenovo IdeaPad Slim 5", "brand": "Lenovo", "category": "laptops", "price": 56990, "currency": "INR", "ramGb": 16, "batteryHours": 12, "stock": 6, "description": "All-day laptop, 16 GB RAM, 12h battery life." },
+  { "sku": "LP-DL-16", "name": "Dell Inspiron 14", "brand": "Dell", "category": "laptops", "price": 64990, "currency": "INR", "ramGb": 16, "batteryHours": 10, "stock": 2, "description": "14-inch aluminum chassis, 16 GB RAM, 10h battery life." },
+  { "sku": "TB-AP-01", "name": "Galaxy Tab S9 FE", "brand": "Samsung", "category": "tablets", "price": 34999, "currency": "INR", "ramGb": 6, "batteryHours": 14, "stock": 9, "description": "10.9-inch tablet with S Pen included, 14h battery life." },
+  { "sku": "TB-LN-02", "name": "Lenovo Tab P12", "brand": "Lenovo", "category": "tablets", "price": 26999, "currency": "INR", "ramGb": 8, "batteryHours": 10, "stock": 7, "description": "12.7-inch 3K display tablet for notes and reading." }
+]

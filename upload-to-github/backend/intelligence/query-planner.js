@@ -9,27 +9,38 @@ const { extractEntities } = require('./entity-extractor');
 const { classifyIntent } = require('./intent-classifier');
 const { extractProductTypeTokens } = require('../connectors/json-connector');
 
-const VALID_SORT_MODES = new Set(['price_asc', 'price_desc', 'rating_desc', null]);
+const VALID_SORT_MODES = new Set(['price_asc', 'price_desc', 'rating_desc', 'battery_desc', null]);
 
 function buildQueryPlan(message, prevState = null, options = {}) {
   const entities = extractEntities(message);
   const classified = classifyIntent(message, { entities });
-  const isFollowUp = Boolean(classified.isFollowUp && prevState && prevState.connectorId);
+  const isFollowUp = Boolean(
+    !entities.asksReset &&
+    (classified.isFollowUp || entities.brand || entities.minRamGb != null || entities.asksBattery || entities.ordinalRef !== null || entities.asksSameBudget || /^actually\s+show/i.test(entities.normalized)) &&
+    prevState &&
+    prevState.connectorId
+  );
+
+  // Explicit "Actually show me tablets instead" switches category & resets incompatible filters!
+  const isCategorySwitch = Boolean(isFollowUp && entities.category && prevState?.category && entities.category !== prevState.category);
 
   let capability = null;
   if (classified.intent === 'orders') capability = 'orders';
   else if (classified.intent === 'menu') capability = 'menu';
   else if (classified.intent === 'appointments') capability = 'appointments';
   else if (classified.intent === 'docs_rag') capability = 'docs';
+  else if (entities.category === 'courses') capability = 'courses';
   else if (['product_search', 'product_price', 'inventory', 'compare', 'count', 'attribute_check'].includes(classified.intent)) {
     capability = (prevState && isFollowUp && prevState.capability) ? prevState.capability : 'products';
   } else if (isFollowUp) {
     capability = prevState.capability || 'products';
   }
 
-  // Merge constraints only when refining the active search topic
+  // Merge constraints only when refining the active search topic (NOT on category switch!)
   const category = entities.category || (isFollowUp ? prevState.category : null);
-  const dietary = entities.dietary || (isFollowUp ? prevState.dietary : null);
+  const dietary = entities.dietary || (isFollowUp && !isCategorySwitch ? prevState.dietary : null);
+  const brand = entities.brand || (isFollowUp && !isCategorySwitch ? prevState.brand : null);
+  const minRamGb = entities.minRamGb != null ? entities.minRamGb : (isFollowUp && !isCategorySwitch ? prevState.minRamGb ?? null : null);
 
   let minPrice = entities.minPrice;
   let maxPrice = entities.maxPrice;
@@ -41,12 +52,11 @@ function buildQueryPlan(message, prevState = null, options = {}) {
       maxPrice = lowestShown - 1;
       maxPriceInclusive = true;
     }
-  } else if (isFollowUp && minPrice === null && maxPrice === null && !entities.category) {
+  } else if (isFollowUp && minPrice === null && maxPrice === null && (!isCategorySwitch || entities.asksSameBudget)) {
     minPrice = prevState.minPrice ?? null;
     maxPrice = prevState.maxPrice ?? null;
     maxPriceInclusive = prevState.maxPriceInclusive !== false;
-  } else if (isFollowUp && entities.category && entities.category !== prevState.category && minPrice === null && maxPrice === null) {
-    // Switching category ("What about T-shirts?") resets old incompatible price bounds unless stated
+  } else if (isCategorySwitch && minPrice === null && maxPrice === null && !entities.asksSameBudget) {
     minPrice = null;
     maxPrice = null;
   }
@@ -91,6 +101,11 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     sku: entities.sku,
     orderId: entities.orderId,
     category,
+    brand,
+    minRamGb,
+    ordinalRef: entities.ordinalRef,
+    asksBattery: entities.asksBattery,
+    asksReset: entities.asksReset,
     excludeCategory,
     excludeKeywords,
     dietary,
@@ -116,6 +131,8 @@ function toConnectorParams(plan) {
     sku: plan.sku || undefined,
     orderId: plan.orderId || undefined,
     category: plan.category || undefined,
+    brand: plan.brand || undefined,
+    minRamGb: plan.minRamGb != null ? plan.minRamGb : undefined,
     excludeCategory: plan.excludeCategory?.length ? plan.excludeCategory : undefined,
     excludeKeywords: plan.excludeKeywords?.length ? plan.excludeKeywords : undefined,
     dietary: plan.dietary || undefined,

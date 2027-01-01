@@ -92,9 +92,15 @@ function classifyIntent(message, options = {}) {
     return { intent: 'attribute_check', confidence: 0.88, language, entities, isFollowUp: entities.isAmbiguousRef };
   }
 
-  // Products / catalog / budget / sorting / SKU
+  // Products / catalog / budget / sorting / SKU / brand / specs / ordinal
   const wantsProducts = Boolean(entities.sku)
     || Boolean(entities.category)
+    || Boolean(entities.brand)
+    || entities.minRamGb != null
+    || Boolean(entities.asksBattery)
+    || entities.ordinalRef !== null
+    || Boolean(entities.asksReset)
+    || Boolean(entities.asksSameBudget)
     || entities.maxPrice !== null
     || entities.minPrice !== null
     || Boolean(entities.sortBy)

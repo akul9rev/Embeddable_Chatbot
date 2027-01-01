@@ -51,6 +51,7 @@ See [docs/INSTALLATION.md](docs/INSTALLATION.md) for React, Next.js, Vue, Shopif
 
 ## Documentation
 
+- [Universal Business Understanding](docs/UNDERSTANDING.md) — Auto field mapping, variant atomicity, messy CSV wizard, schema discovery & 100k benchmarks
 - [AI Providers (BYOK)](docs/AI-PROVIDERS.md) — Cloudflare Workers AI, Google Gemini, Groq, circuit breakers & cost avoidance
 - [Offline / Local Intelligence](docs/OFFLINE-INTELLIGENCE.md) — Lite vs Smart profiles, BM25, E5 embeddings & limitations
 - [AI Evaluation & Benchmarks](docs/AI-EVALUATION.md) — 214-case HTTP eval results, latency, memory & bundle metrics

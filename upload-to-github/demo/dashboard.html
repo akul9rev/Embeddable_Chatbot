@@ -180,43 +180,99 @@
         </div>
       </section>
 
-      <!-- GUIDED ONBOARDING WIZARD -->
+      <!-- GUIDED ONBOARDING WIZARD (SIMPLE SETUP DEFAULT + PROGRESSIVE DISCLOSURE) -->
       <section data-pane="onboarding" class="hidden">
         <div class="page-head">
           <div>
             <h1>Create your chatbot</h1>
-            <p>Turn a website URL (or manual details) into an approved, ready-to-embed assistant.</p>
+            <p>Connect your business in plain language — no SQL, JSON, or coding required.</p>
           </div>
         </div>
         <div class="wizard-steps" id="wiz-steps">
-          <span class="w-step active" data-w="1">1. Website</span>
-          <span class="w-step" data-w="2">2. Extract</span>
+          <span class="w-step active" data-w="1">1. Connect</span>
+          <span class="w-step" data-w="2">2. Understand</span>
           <span class="w-step" data-w="3">3. Review</span>
-          <span class="w-step" data-w="4">4. Customize</span>
-          <span class="w-step" data-w="5">5. Publish</span>
+          <span class="w-step" data-w="4">4. Personalize</span>
+          <span class="w-step" data-w="5">5. Test &amp; Embed</span>
         </div>
 
         <div class="card" id="wiz-1">
-          <h2>Enter your website URL</h2>
-          <p class="card-sub">We check <code>robots.txt</code> and read up to 6 public pages (About, Pricing, FAQ, Contact, Policies). Everything starts as an unverified draft for your review.</p>
-          <div class="grid-2">
-            <div class="field"><label for="wiz-slug">Chatbot ID (slug)</label><input id="wiz-slug" placeholder="e.g. acme-bakery" /></div>
-            <div class="field"><label for="wiz-url">Website URL (optional)</label><input id="wiz-url" type="url" placeholder="https://example-business.com" /></div>
+          <h2>Where should your chatbot learn about your business?</h2>
+          <p class="card-sub">Choose a starting point below. Only approved public facts are shared with visitors — private fields and credentials stay excluded.</p>
+          <div class="field" style="max-width:300px;margin-bottom:14px;">
+            <label for="wiz-slug">Chatbot name / ID</label>
+            <input id="wiz-slug" placeholder="e.g. spice-bistro or acme-shop" />
           </div>
-          <div class="btn-row">
-            <button type="button" class="btn btn-dark" id="wiz-extract-btn">Extract from website</button>
-            <button type="button" class="btn" id="wiz-manual-btn">Set up manually</button>
+          <div id="wiz-source-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:14px;">
+            <button type="button" class="btn" data-src="website" style="justify-content:flex-start;padding:14px;flex-direction:column;align-items:flex-start;gap:4px;"><strong>My website</strong><span style="font-size:12px;color:var(--muted);font-weight:400;">Read public pages &amp; policies</span></button>
+            <button type="button" class="btn" data-src="spreadsheet" style="justify-content:flex-start;padding:14px;flex-direction:column;align-items:flex-start;gap:4px;"><strong>My spreadsheet</strong><span style="font-size:12px;color:var(--muted);font-weight:400;">Upload CSV menu or product list</span></button>
+            <button type="button" class="btn" data-src="store" style="justify-content:flex-start;padding:14px;flex-direction:column;align-items:flex-start;gap:4px;"><strong>My online store</strong><span style="font-size:12px;color:var(--muted);font-weight:400;">Shopify, WooCommerce &amp; CSV</span></button>
+            <button type="button" class="btn" data-src="documents" style="justify-content:flex-start;padding:14px;flex-direction:column;align-items:flex-start;gap:4px;"><strong>My documents</strong><span style="font-size:12px;color:var(--muted);font-weight:400;">FAQs, text, Markdown or PDFs</span></button>
+            <button type="button" class="btn" data-src="database" style="justify-content:flex-start;padding:14px;flex-direction:column;align-items:flex-start;gap:4px;"><strong>My database</strong><span style="font-size:12px;color:var(--muted);font-weight:400;">PostgreSQL / Supabase (advanced)</span></button>
+            <button type="button" class="btn" data-src="manual" style="justify-content:flex-start;padding:14px;flex-direction:column;align-items:flex-start;gap:4px;"><strong>Enter manually</strong><span style="font-size:12px;color:var(--muted);font-weight:400;">Type your details directly</span></button>
+          </div>
+
+          <div id="wiz-src-website" class="hidden" style="border-top:1px solid var(--border);padding-top:14px;">
+            <div class="field"><label for="wiz-url">Website URL</label><input id="wiz-url" type="url" placeholder="https://example-business.com" /></div>
+            <p class="card-sub">We respect <code>robots.txt</code> and read up to 6 public pages (About, Pricing, FAQ, Contact, Policies). No external AI call is made unless you configured one.</p>
+            <button type="button" class="btn btn-dark" id="wiz-extract-btn">Understand my website</button>
+          </div>
+
+          <div id="wiz-src-spreadsheet" class="hidden" style="border-top:1px solid var(--border);padding-top:14px;">
+            <div class="field"><label for="wiz-csv-file">Upload CSV spreadsheet (max 512 KB)</label><input id="wiz-csv-file" type="file" accept=".csv,text/csv" /></div>
+            <div class="field"><label for="wiz-csv-paste">Or paste CSV rows</label><textarea id="wiz-csv-paste" rows="4" placeholder="Item,Rate,Qty,Type&#10;Jacket,₹3,499,6,Winterwear&#10;Cotton Tee,₹1,499,24,Essentials"></textarea></div>
+            <p class="card-sub">We auto-detect headers, Indian ₹ prices, and likely column meanings. Formulas and macros are never executed.</p>
+            <button type="button" class="btn btn-dark" id="wiz-analyze-sheet-btn">Analyze spreadsheet</button>
+          </div>
+
+          <div id="wiz-src-store" class="hidden" style="border-top:1px solid var(--border);padding-top:14px;">
+            <p class="card-sub">Direct <strong>Shopify</strong> and <strong>WooCommerce</strong> OAuth connections require store API credentials (planned). Right now, export your product CSV or enter your store URL for immediate zero-credential setup.</p>
+            <div class="btn-row">
+              <button type="button" class="btn btn-dark" data-jump-src="spreadsheet">Import store CSV</button>
+              <button type="button" class="btn" data-jump-src="website">Use store website URL</button>
+            </div>
+          </div>
+
+          <div id="wiz-src-documents" class="hidden" style="border-top:1px solid var(--border);padding-top:14px;">
+            <p class="card-sub">Paste FAQ or policy notes in the <strong>Knowledge</strong> tab after creating your draft — Markdown, CSV FAQs, and text-based PDFs are supported.</p>
+            <button type="button" class="btn btn-dark" id="wiz-manual-btn-doc">Create draft &amp; open Knowledge</button>
+          </div>
+
+          <div id="wiz-src-database" class="hidden" style="border-top:1px solid var(--border);padding-top:14px;">
+            <p class="card-sub">Advanced: connect read-only <strong>PostgreSQL / Supabase</strong> views and auto-discover column meanings safely without scanning your rows (MySQL, MongoDB, and Firebase are planned).</p>
+            <button type="button" class="btn btn-dark" id="wiz-open-adv-db">Open Advanced Connections</button>
+          </div>
+
+          <div id="wiz-src-manual" class="hidden" style="border-top:1px solid var(--border);padding-top:14px;">
+            <p class="card-sub">Enter only what you know — missing fields stay blank and are never invented.</p>
+            <button type="button" class="btn btn-dark" id="wiz-manual-btn">Continue to manual setup</button>
           </div>
         </div>
 
         <div class="card hidden" id="wiz-2">
-          <h2>Reading public pages…</h2>
-          <p class="card-sub" id="wiz-extract-status">Checking robots.txt and extracting business facts.</p>
+          <h2>Understanding your business…</h2>
+          <ul id="wiz-stages-list" style="list-style:none;padding:0;margin:8px 0 0;font-size:13.5px;display:flex;flex-direction:column;gap:6px;">
+            <li>Connecting to your business…</li>
+            <li>Finding products, services &amp; policies…</li>
+            <li>Preparing your chatbot preview…</li>
+          </ul>
         </div>
 
         <div class="card hidden" id="wiz-3">
-          <h2>Review &amp; approve extracted facts</h2>
-          <p class="card-sub" id="wiz-source-note">Only approved facts are published to your chatbot. Missing fields stay blank — nothing is invented.</p>
+          <h2 id="wiz-review-title">Review what was discovered</h2>
+          <p class="card-sub" id="wiz-source-note">Only approved public information is published to your chatbot. Missing fields stay blank — nothing is invented.</p>
+          <div id="wiz-sheet-review" class="hidden" style="margin-bottom:16px;">
+            <div id="wiz-sheet-summary" style="font-size:13.5px;margin-bottom:10px;"></div>
+            <div style="overflow-x:auto;"><table id="wiz-mapping-table"></table></div>
+            <div style="margin-top:12px;border-top:1px solid var(--border);padding-top:12px;">
+              <label for="wiz-nl-rule" style="font-size:12.5px;font-weight:600;">Correct a rule in plain English (optional)</label>
+              <div style="display:flex;gap:8px;margin-top:6px;">
+                <input id="wiz-nl-rule" placeholder='e.g. "The selling price is stored in Rate" or "Our prices are stored in paise"' style="flex:1;" />
+                <button type="button" class="btn" id="wiz-parse-rule-btn">Preview rule</button>
+              </div>
+              <div id="wiz-nl-rule-out" style="font-size:12.5px;margin-top:6px;"></div>
+            </div>
+          </div>
           <div class="grid-2">
             <div class="field"><label>Business name</label><input id="wiz-name" /></div>
             <div class="field"><label>Contact email</label><input id="wiz-email" type="email" /></div>
@@ -230,12 +286,12 @@
           <div id="wiz-pages-list" class="card-sub" style="margin-top:8px;"></div>
           <div class="btn-row">
             <button type="button" class="btn" id="wiz-back-1">Back</button>
-            <button type="button" class="btn btn-dark" id="wiz-to-4">Continue to appearance</button>
+            <button type="button" class="btn btn-dark" id="wiz-to-4">Looks good → Personalize</button>
           </div>
         </div>
 
         <div class="card hidden" id="wiz-4">
-          <h2>Customize appearance</h2>
+          <h2>Personalize your chatbot</h2>
           <div class="grid-2">
             <div class="field"><label>Header title</label><input id="wiz-title" /></div>
             <div class="field"><label>Primary color</label><input id="wiz-color" type="color" value="#18181b" style="height:40px;padding:3px;" /></div>
@@ -246,16 +302,17 @@
           <div class="btn-row">
             <button type="button" class="btn" id="wiz-back-3">Back</button>
             <button type="button" class="btn" id="wiz-save-draft">Save draft</button>
-            <button type="button" class="btn btn-dark" id="wiz-publish-btn">Publish chatbot</button>
+            <button type="button" class="btn btn-dark" id="wiz-publish-btn">Publish &amp; test</button>
           </div>
         </div>
 
         <div class="card hidden" id="wiz-5">
-          <h2>Your chatbot is published</h2>
+          <h2>Ready — add to your website</h2>
+          <div id="wiz-readiness" style="margin-bottom:14px;"></div>
           <p class="card-sub">Paste this single line before <code>&lt;/body&gt;</code> on your website.</p>
           <div class="code-box"><pre><code id="wiz-snippet"></code></pre></div>
           <div class="btn-row" style="margin-top:14px;">
-            <button type="button" class="btn btn-dark" id="wiz-copy-btn">Copy embed code</button>
+            <button type="button" class="btn btn-dark" id="wiz-copy-btn">Add to my website (Copy code)</button>
             <button type="button" class="btn" id="wiz-open-kb">Edit knowledge base</button>
           </div>
         </div>
@@ -1137,10 +1194,122 @@
         : '';
     }
 
+    let wizSheetCsv = '';
+    let wizSheetMappings = [];
+    let wizSheetRules = [];
+
+    function selectWizSource(src) {
+      ['website', 'spreadsheet', 'store', 'documents', 'database', 'manual'].forEach(k => {
+        document.getElementById('wiz-src-' + k)?.classList.toggle('hidden', k !== src);
+      });
+      document.querySelectorAll('#wiz-source-grid [data-src]').forEach(btn => {
+        btn.style.borderColor = btn.dataset.src === src ? '#18181b' : 'var(--border)';
+      });
+    }
+    document.querySelectorAll('#wiz-source-grid [data-src]').forEach(btn => btn.addEventListener('click', () => selectWizSource(btn.dataset.src)));
+    document.querySelectorAll('[data-jump-src]').forEach(btn => btn.addEventListener('click', () => selectWizSource(btn.dataset.jumpSrc)));
+    document.getElementById('wiz-open-adv-db')?.addEventListener('click', () => switchTab('connections'));
+    document.getElementById('wiz-manual-btn-doc')?.addEventListener('click', () => switchTab('knowledge'));
+
+    document.getElementById('wiz-csv-file')?.addEventListener('change', async e => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      document.getElementById('wiz-csv-paste').value = await f.text();
+    });
+
+    const ROLE_OPTIONS = [
+      ['name', 'Product / item name'],
+      ['selling_price', 'Selling price (customer-facing)'],
+      ['original_price', 'Original price (MRP)'],
+      ['discounted_price', 'Discounted / sale price'],
+      ['available_stock', 'Available stock'],
+      ['category', 'Category'],
+      ['description', 'Description'],
+      ['brand', 'Brand'],
+      ['color', 'Colour'],
+      ['size', 'Size'],
+      ['dietary', 'Dietary tag'],
+      ['sku', 'SKU / code'],
+      ['purchase_cost', 'Internal purchase cost (private)'],
+      ['wholesale_price', 'Wholesale price (private)'],
+      ['total_stock', 'Total stock (private)'],
+      ['credential', 'Secret / credential (private)'],
+      ['private_customer_field', 'Private field (private)'],
+      ['unknown', 'Keep private (hide)']
+    ];
+    const KNOWN_ROLE_VALUES = new Set(ROLE_OPTIONS.map(o => o[0]));
+
+    document.getElementById('wiz-analyze-sheet-btn')?.addEventListener('click', async () => {
+      const slug = document.getElementById('wiz-slug').value.trim().toLowerCase() || 'my-store';
+      const csvText = document.getElementById('wiz-csv-paste').value.trim();
+      if (!csvText) return showToast('Upload a CSV file or paste CSV rows first.', 'warn');
+      wizSheetCsv = csvText;
+      setWizStep(2);
+      try {
+        const res = await api('/api/understanding/spreadsheet', {
+          method: 'POST',
+          body: JSON.stringify({ csvText, sourceName: slug })
+        });
+        document.getElementById('wiz-stages-list').innerHTML = (res.stages || [])
+          .map(s => `<li>✓ ${esc(s.label)}</li>`).join('');
+        wizSheetMappings = res.mappings || [];
+        wizDraft = {
+          id: slug,
+          isDemo: false,
+          status: 'draft',
+          businessName: slug.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase()),
+          knowledgeBase: {}
+        };
+        fillWizReview(wizDraft, []);
+        document.getElementById('wiz-review-title').textContent = `We understood your ${res.detectedBusinessType?.label || 'spreadsheet'}`;
+        document.getElementById('wiz-sheet-review').classList.remove('hidden');
+        document.getElementById('wiz-sheet-summary').textContent = `Found ${res.rowCount} item(s) across ${res.headers.length} column(s) (${res.currency}). Review the auto-detected meanings below — sensitive fields stay private by default.`;
+        document.getElementById('wiz-mapping-table').innerHTML = `<tr><th>Your Column</th><th>Detected Meaning</th><th>Confidence</th><th>Visibility</th></tr>` +
+          wizSheetMappings.map((m, i) => {
+            const selectedRole = KNOWN_ROLE_VALUES.has(m.semanticRole) ? m.semanticRole : 'unknown';
+            return `<tr>
+            <td><strong>${esc(m.sourceField)}</strong></td>
+            <td><select id="map-role-${i}" aria-label="Detected meaning for ${esc(m.sourceField)}" data-map-role="${i}" style="padding:4px 8px;">${ROLE_OPTIONS.map(([val, lbl]) => `<option value="${val}" ${selectedRole === val ? 'selected' : ''}>${lbl}</option>`).join('')}</select></td>
+            <td><span class="badge ${m.confidence === 'high' ? 'ok' : (m.confidence === 'medium' ? 'warn' : '')}">${esc(m.confidence)}</span></td>
+            <td><span class="badge ${m.visibility === 'public' ? 'ok' : ''}">${esc(m.visibility)}</span></td>
+          </tr>`;
+          }).join('');
+        document.querySelectorAll('[data-map-role]').forEach(sel => sel.addEventListener('change', () => {
+          const idx = Number(sel.dataset.mapRole);
+          const role = sel.value;
+          const isPriv = ['unknown', 'purchase_cost', 'wholesale_price', 'total_stock', 'credential', 'private_customer_field'].includes(role);
+          wizSheetMappings[idx].semanticRole = role;
+          wizSheetMappings[idx].visibility = isPriv ? 'private' : 'public';
+          wizSheetMappings[idx].confirmed = !isPriv;
+        }));
+        setWizStep(3);
+      } catch (err) {
+        setWizStep(1);
+        showToast(err.message, 'err');
+      }
+    });
+
+    document.getElementById('wiz-parse-rule-btn')?.addEventListener('click', async () => {
+      const text = document.getElementById('wiz-nl-rule').value.trim();
+      const out = document.getElementById('wiz-nl-rule-out');
+      if (!text) return;
+      try {
+        const res = await api('/api/understanding/parse-rule', { method: 'POST', body: JSON.stringify({ instruction: text }) });
+        wizSheetRules.push(res.rule);
+        out.style.color = '#059669';
+        out.textContent = `Understood: ${res.rule.interpretation} (added to draft rules)`;
+      } catch (err) {
+        out.style.color = '#b45309';
+        out.textContent = err.message;
+      }
+    });
+
     document.getElementById('wiz-extract-btn').addEventListener('click', async () => {
+      document.getElementById('wiz-sheet-review').classList.add('hidden');
+      wizSheetCsv = '';
       const url = document.getElementById('wiz-url').value.trim();
       const slug = document.getElementById('wiz-slug').value.trim().toLowerCase();
-      if (!url) return showToast('Enter a website URL or choose manual setup.', 'warn');
+      if (!url) return showToast('Enter a website URL or choose another source.', 'warn');
       setWizStep(2);
       try {
         const res = await api('/api/onboarding/extract', { method: 'POST', body: JSON.stringify({ url }) });
@@ -1206,7 +1375,23 @@
     document.getElementById('wiz-publish-btn').addEventListener('click', async () => {
       try {
         const cfg = finalizeWizConfig();
-        await api(`/api/admin/configs/${encodeURIComponent(cfg.id)}/publish`, { method: 'POST', body: JSON.stringify({ config: cfg, note: 'Published via onboarding wizard' }) });
+        if (wizSheetCsv) {
+          await api('/api/understanding/spreadsheet', {
+            method: 'POST',
+            body: JSON.stringify({
+              configId: cfg.id,
+              sourceName: cfg.businessName || cfg.id,
+              csvText: wizSheetCsv,
+              mappings: wizSheetMappings,
+              saveAsConnector: true
+            })
+          });
+        }
+        await api(`/api/admin/configs/${encodeURIComponent(cfg.id)}/publish`, { method: 'POST', body: JSON.stringify({ config: cfg, note: 'Published via Simple Onboarding Wizard' }) });
+        const sumRes = await api('/api/understanding/summary', { method: 'POST', body: JSON.stringify({ configId: cfg.id }) });
+        const cl = (sumRes.summary?.checklist || []).map(c => `<span class="badge ${c.status === 'connected' ? 'ok' : (c.status === 'missing' ? 'warn' : '')}" style="margin:2px;">${esc(c.label)}: ${esc(c.status)}</span>`).join('');
+        const qs = (sumRes.summary?.suggestedQuestions || []).map(q => `<li>${esc(q)}</li>`).join('');
+        document.getElementById('wiz-readiness').innerHTML = `<div style="margin-bottom:8px;">${cl}</div>${qs ? `<div style="font-size:12.5px;color:var(--muted);"><strong>Try asking:</strong><ul style="margin:4px 0 0 18px;">${qs}</ul></div>` : ''}`;
         activeBiz = cfg.id;
         document.getElementById('wiz-snippet').textContent = `<script\n  src="${location.origin}/embed.js"\n  data-config="${cfg.id}"\n  async\n><\/script>`;
         setWizStep(5);
