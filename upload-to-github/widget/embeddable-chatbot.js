@@ -215,7 +215,9 @@
 
   class EmbeddableChatbot {
     constructor(config = {}) {
-      this.config = this.normalizeConfig({ ...DEFAULT_CONFIG, ...config });
+      const merged = { ...DEFAULT_CONFIG, ...config };
+      if (!config.businessName && config.title) merged.businessName = config.title;
+      this.config = this.normalizeConfig(merged);
       this.isOpen = false;
       this.isExpanded = false;
       this.isSending = false;
@@ -815,6 +817,8 @@
       if (this.avatarEl) this.avatarEl.innerHTML = this.renderAvatarInner();
       if (this.contactLinksEl) this.contactLinksEl.innerHTML = this.renderContactLinks();
       if (this.input) this.input.placeholder = this.config.placeholder;
+      const footerEl = this.shadow.querySelector('.ec-footer');
+      if (footerEl) footerEl.textContent = `Powered by ${this.config.businessName || this.config.title || 'Embeddable Chatbot'}`;
     }
 
     loadOrCreateSessionId() {
@@ -1052,7 +1056,9 @@
       this.chatWindow.classList.toggle('ec-expanded', this.isExpanded);
       if (this.expandBtn) {
         this.expandBtn.innerHTML = this.isExpanded ? ICONS.shrink : ICONS.expand;
-        this.expandBtn.setAttribute('aria-label', this.isExpanded ? 'Restore chat size' : 'Expand chat');
+        const label = this.isExpanded ? 'Restore chat size' : 'Expand chat';
+        this.expandBtn.setAttribute('aria-label', label);
+        this.expandBtn.setAttribute('title', label);
       }
     }
 

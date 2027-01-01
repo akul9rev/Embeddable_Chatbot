@@ -44,7 +44,7 @@
     .brand {
       display: inline-flex; align-items: center; gap: 10px;
       font-weight: 650; font-size: 15px; letter-spacing: -0.02em;
-      color: var(--ink); text-decoration: none;
+      color: var(--ink); text-decoration: none; white-space: nowrap;
     }
     .brand-mark {
       width: 28px; height: 28px; border-radius: 9px; background: var(--ink);
@@ -60,7 +60,7 @@
     .status-pill {
       display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500;
       color: var(--ink-soft); background: var(--surface); border: 1px solid var(--line);
-      padding: 4px 10px; border-radius: 999px;
+      padding: 4px 10px; border-radius: 999px; white-space: nowrap;
     }
     .dot { width: 7px; height: 7px; border-radius: 50%; background: #a1a1aa; }
     .dot.live { background: #10b981; }
@@ -226,6 +226,11 @@
       .studio-pane + .studio-pane { border-left: none; border-top: 1px solid var(--line); }
       .steps, .features-grid { grid-template-columns: 1fr; }
     }
+    @media (max-width: 480px) {
+      .container { padding: 0 16px; }
+      .brand { font-size: 13.5px; gap: 7px; }
+      .status-pill { font-size: 11px; padding: 3px 8px; }
+    }
   </style>
 </head>
 <body>
@@ -269,7 +274,7 @@
       <div class="container">
         <div class="sec-head">
           <h2>Interactive examples</h2>
-          <p>Switch between five fictional businesses below. Every reply comes strictly from that business's approved knowledge base.</p>
+          <p>Switch between six fictional businesses below. Every reply comes strictly from that business's approved knowledge base.</p>
         </div>
 
         <div class="demo-tabs" role="tablist" aria-label="Example businesses" data-ec-keep-open>
@@ -539,6 +544,7 @@
     window.EMBEDDABLE_CHATBOT_CONFIG = {
       configId: 'noir-vogue',
       title: 'Noir Vogue',
+      businessName: 'Noir Vogue',
       subtitle: 'Sizing, styling & orders',
       welcomeMessage: 'Welcome to Noir Vogue! Ask about sizing, outfit pairings, shipping, or new arrivals.',
       placeholder: 'Ask about sizing, styling, or orders...',
