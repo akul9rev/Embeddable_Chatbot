@@ -40,7 +40,7 @@ function parseCsvToRecords(csvText) {
   if (lines.length < 2) return [];
   const headers = parseCsvRow(lines[0]).map(h => h.trim());
   const rows = [];
-  for (let i = 1; i < lines.length && rows.length < 1000; i += 1) {
+  for (let i = 1; i < lines.length && rows.length < 10000; i += 1) {
     const vals = parseCsvRow(lines[i]);
     const rec = {};
     for (let j = 0; j < headers.length; j += 1) {

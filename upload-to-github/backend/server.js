@@ -38,7 +38,7 @@ const { discoverPostgresSchema } = require('./understanding/schema-discovery');
 const { detectSchemaChanges } = require('./understanding/schema-monitor');
 const { BUSINESS_TEMPLATES } = require('./understanding/entity-detector');
 const { compileKnowledgeProfile } = require('./understanding/knowledge-compiler');
-const { analyzeSpreadsheetCsv, normalizeSpreadsheetRecords, buildHumanDiscoverySummary } = require('./understanding/business-discovery');
+const { analyzeSpreadsheetCsv, normalizeSpreadsheetRecords, applyBusinessRulesToRecords, buildHumanDiscoverySummary } = require('./understanding/business-discovery');
 
 const PACKAGE_JSON = require(path.join(__dirname, '..', 'package.json'));
 
@@ -76,7 +76,7 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '384kb' }));
+app.use(express.json({ limit: '3mb' }));
 app.use(express.urlencoded({ extended: false }));
 
 // Scoped CORS honoring ALLOWED_ORIGINS / WIDGET_ORIGINS.
@@ -1086,55 +1086,18 @@ app.post('/api/understanding/spreadsheet', authenticateAdmin, rateLimit, async (
       if (!val.ok) {
         return res.status(400).json({ success: false, error: val.errors.join(' '), validation: val });
       }
-      // Preserve distinct price fields & compute effective selling price safely
-      let { normalizedRows, allowedFields } = normalizeSpreadsheetRecords(allRecords, userMappings, analysis.currency);
-
-      // Apply validated owner natural-language rules directly to imported records!
-      const incomingRules = Array.isArray(req.body?.rules) ? req.body.rules : [];
-      const appliedRules = [];
-      for (const rule of incomingRules) {
-        if (!rule || typeof rule !== 'object' || !rule.operator) continue;
-        if (rule.operator === 'price_unit_scale' && Number(rule.scale) > 1) {
-          const scale = Number(rule.scale);
-          normalizedRows = normalizedRows.map(r => {
-            const copy = { ...r };
-            for (const pk of ['price', 'sellingPrice', 'originalPrice', 'discountedPrice', 'taxInclusivePrice', 'taxExclusivePrice']) {
-              if (typeof copy[pk] === 'number' && Number.isFinite(copy[pk])) copy[pk] = copy[pk] / scale;
-            }
-            if (rule.currency) copy.currency = rule.currency;
-            return copy;
-          });
-          appliedRules.push(rule);
-        } else if (rule.operator === 'exclude_when_equals' && rule.field) {
-          const targetVal = String(rule.value ?? '').toLowerCase();
-          normalizedRows = normalizedRows.filter(r => String(r[rule.field] ?? '').toLowerCase() !== targetVal);
-          appliedRules.push(rule);
-        } else if (rule.operator === 'require_field_gt' && rule.field) {
-          const minVal = Number(rule.value ?? 0);
-          normalizedRows = normalizedRows.filter(r => Number(r[rule.field] ?? 0) > minVal);
-          appliedRules.push(rule);
-        } else if (rule.operator === 'hide_field' && rule.field) {
-          const fLow = String(rule.field).toLowerCase();
-          allowedFields = allowedFields.filter(f => f.toLowerCase() !== fLow);
-          normalizedRows = normalizedRows.map(r => {
-            const copy = { ...r };
-            for (const k of Object.keys(copy)) {
-              if (k.toLowerCase() === fLow) delete copy[k];
-            }
-            return copy;
-          });
-          appliedRules.push(rule);
-        } else if (rule.operator === 'use_field_as' && rule.field && rule.targetRole === 'selling_price') {
-          normalizedRows = normalizedRows.map((r, i) => {
-            const rawVal = allRecords[i]?.[rule.field];
-            if (typeof rawVal === 'number' && Number.isFinite(rawVal)) {
-              return { ...r, sellingPrice: rawVal, price: rawVal };
-            }
-            return r;
-          });
-          appliedRules.push(rule);
-        }
-      }
+      // Preserve distinct price fields & apply owner rules atomically on paired `{ raw, norm }` entries!
+      const baseNorm = normalizeSpreadsheetRecords(allRecords, userMappings, analysis.currency);
+      const ruled = applyBusinessRulesToRecords(
+        allRecords,
+        baseNorm.normalizedRows,
+        baseNorm.allowedFields,
+        Array.isArray(req.body?.rules) ? req.body.rules : []
+      );
+      const normalizedRows = ruled.rows;
+      const allowedFields = ruled.allowedFields;
+      const appliedRules = ruled.appliedRules;
+      const ruleWarnings = ruled.warnings;
 
       if (appliedRules.length > 0) {
         const existingProf = (await profileStore.getAsync(configId)) || profileStore.createDefaultProfile(configId);
@@ -1181,6 +1144,9 @@ app.post('/api/understanding/spreadsheet', authenticateAdmin, rateLimit, async (
         success: true,
         ...publicAnalysis,
         validation: val,
+        importedRowCount: normalizedRows.length,
+        appliedRules,
+        ruleWarnings,
         replacedExisting: Boolean(existingMatch),
         version: nextVersion,
         savedConnector: saved

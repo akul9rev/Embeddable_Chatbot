@@ -3,27 +3,40 @@
 const SECRET_LEAK_RE = /\b(?:AIza[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z]{20,}|GEMINI_API_KEY|CLOUDFLARE_API_TOKEN|GROQ_API_KEY|ADMIN_API_KEY|CUSTOMER_TOKEN_SECRET|DATABASE_URL|process\.env|default\.json|noir-vogue\.json)\b/i;
 
 const CURRENCY_MAP = {
-  '₹': 'INR', 'rs': 'INR', 'rs.': 'INR', 'inr': 'INR',
-  '$': 'USD', 'usd': 'USD',
-  '€': 'EUR', 'eur': 'EUR',
-  '£': 'GBP', 'gbp': 'GBP'
+  '₹': 'INR', 'rs': 'INR', 'rs.': 'INR', 'inr': 'INR', 'rupee': 'INR', 'rupees': 'INR',
+  '$': 'USD', 'usd': 'USD', 'dollar': 'USD', 'dollars': 'USD',
+  '€': 'EUR', 'eur': 'EUR', 'euro': 'EUR', 'euros': 'EUR',
+  '£': 'GBP', 'gbp': 'GBP', 'pound': 'GBP', 'pounds': 'GBP'
 };
 
 /**
- * Extracts `{ amount, currency, raw, index }` tuples from text (including zero prices!).
+ * Extracts `{ amount, currency, raw, index }` tuples from text, supporting
+ * BOTH prefix symbols (`$799`, `USD 799`, `₹799`) AND spoken suffix words (`100 dollars`, `500 rupees`).
+ * Includes zero prices (`$0`, `₹0`).
  */
 function extractCurrencyMentions(text) {
+  const s = String(text || '');
   const out = [];
-  const re = /(₹|rs\.?|inr|\$|usd|€|eur|£|gbp)\s*(\d[\d,]*(?:\.\d+)?)/gi;
+
+  const prefixRe = /(₹|rs\.?|inr|\$|usd|€|eur|£|gbp)\s*(\d[\d,]*(?:\.\d+)?)/gi;
   let m;
-  while ((m = re.exec(String(text || ''))) !== null) {
+  while ((m = prefixRe.exec(s)) !== null) {
     const amount = Number(m[2].replace(/,/g, ''));
-    const curKey = m[1].toLowerCase();
-    const currency = CURRENCY_MAP[curKey] || 'INR';
+    const currency = CURRENCY_MAP[m[1].toLowerCase()] || 'INR';
     if (Number.isFinite(amount) && amount >= 0) {
       out.push({ amount, currency, raw: m[0], index: m.index });
     }
   }
+
+  const suffixRe = /\b(\d[\d,]*(?:\.\d+)?)\s*(dollars?|rupees?|euros?|pounds?|usd|inr|eur|gbp)\b/gi;
+  while ((m = suffixRe.exec(s)) !== null) {
+    const amount = Number(m[1].replace(/,/g, ''));
+    const currency = CURRENCY_MAP[m[2].toLowerCase()] || 'INR';
+    if (Number.isFinite(amount) && amount >= 0) {
+      out.push({ amount, currency, raw: m[0], index: m.index });
+    }
+  }
+
   return out;
 }
 
@@ -50,7 +63,6 @@ function buildEntityEvidence(records = []) {
       currency
     });
   }
-  // Sort longest names first so entity boundaries match accurately
   return entities.sort((a, b) => b.name.length - a.name.length);
 }
 
@@ -58,26 +70,28 @@ function escapeRe(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function hasEntityBoundaryMatch(sentenceLow, nameLow) {
+function hasEntityBoundaryMatch(clauseLow, nameLow) {
   const re = new RegExp(`(?:^|[^a-z0-9])${escapeRe(nameLow)}(?:$|[^a-z0-9])`, 'i');
-  return re.test(sentenceLow);
+  return re.test(clauseLow);
 }
 
-function isOriginalPriceContext(sentenceLow) {
-  return /\b(original|mrp|was|regular|list\s+price|originally|compare\s+at)\b/i.test(sentenceLow);
+function isOriginalPriceContext(clauseLow) {
+  return /\b(original|mrp|was|regular|list\s+price|originally|compare\s+at)\b/i.test(clauseLow);
 }
 
 /**
- * Validates outgoing AI replies BEFORE any chunk is emitted to visitors.
- * Checks:
- *   1. Non-empty output
- *   2. Zero secret / env var / internal filename leaks
- *   3. Entity-specific price & currency verification (incl. zero price $0 / ₹0!):
- *      - "Nova costs $499" when Orbit is $499 and Nova is $799 -> REJECTED!
- *      - "Nova costs $999" when $999 is MRP/originalPrice (not framed as original/MRP) -> REJECTED!
- *      - "Nova costs $0" when Nova is $799 -> REJECTED!
- *      - "Nova costs USD 7999" -> REJECTED!
+ * Splits text into entity-local clauses so multi-product sentences such as:
+ *   "Nova costs $799 and Orbit costs $499." -> ACCEPT
+ *   "Nova costs $499 and Orbit costs $499." -> REJECT!
+ * validate each product strictly against its own price and currency.
  */
+function splitIntoEntityClauses(text) {
+  return String(text || '')
+    .split(/(?<=[.!?])\s+|\n+|\s+(?:and|while|whereas|vs\.?|versus)\s+|;\s*|,\s+(?=[A-Z])/i)
+    .map(c => c.trim())
+    .filter(Boolean);
+}
+
 function validateModelResponse(text, context = {}) {
   const raw = String(text || '').trim();
   if (!raw) return { ok: false, reason: 'empty', text: '' };
@@ -85,20 +99,18 @@ function validateModelResponse(text, context = {}) {
 
   const records = Array.isArray(context.evidenceRecords) ? context.evidenceRecords : [];
   const entities = buildEntityEvidence(records);
-  const sentences = raw.split(/(?<=[.!?])\s+|\n+/).filter(Boolean);
 
   if (entities.length > 0) {
-    for (const sentence of sentences) {
-      const mentions = extractCurrencyMentions(sentence);
+    const clauses = splitIntoEntityClauses(raw);
+    for (const clause of clauses) {
+      const mentions = extractCurrencyMentions(clause);
       if (!mentions.length) continue;
-      const sLow = sentence.toLowerCase();
+      const cLow = clause.toLowerCase();
 
-      // Match the specific entity referenced in this sentence (longest boundary match)
-      const matchedEntity = entities.find(e => e.nameLow && hasEntityBoundaryMatch(sLow, e.nameLow));
+      const matchedEntity = entities.find(e => e.nameLow && hasEntityBoundaryMatch(cLow, e.nameLow));
       if (matchedEntity) {
-        const allowOriginal = isOriginalPriceContext(sLow);
+        const allowOriginal = isOriginalPriceContext(cLow);
         for (const m of mentions) {
-          // Currency must match when entity has explicit currency
           if (matchedEntity.currency && m.currency !== matchedEntity.currency) {
             return { ok: false, reason: 'currency_mismatch', offendingPrice: m.raw, text: '' };
           }
@@ -112,12 +124,11 @@ function validateModelResponse(text, context = {}) {
           }
         }
       } else {
-        // Sentence mentions a price without naming a specific entity -> verify against global entity prices
         const allowed = new Set();
         for (const e of entities) {
           if (e.sellingPrice !== null) allowed.add(`${e.currency}:${e.sellingPrice}`);
           if (e.discountedPrice !== null) allowed.add(`${e.currency}:${e.discountedPrice}`);
-          if (isOriginalPriceContext(sLow) && e.originalPrice !== null) allowed.add(`${e.currency}:${e.originalPrice}`);
+          if (isOriginalPriceContext(cLow) && e.originalPrice !== null) allowed.add(`${e.currency}:${e.originalPrice}`);
         }
         for (const m of mentions) {
           if (allowed.size > 0 && !allowed.has(`${m.currency}:${m.amount}`)) {
@@ -129,7 +140,6 @@ function validateModelResponse(text, context = {}) {
     return { ok: true, text: raw };
   }
 
-  // Fallback for KB-only businesses (no structured connector records)
   const kbText = String(context.knowledgeText || '');
   const kbMentions = extractCurrencyMentions(kbText);
   if (kbMentions.length > 0) {
@@ -148,5 +158,6 @@ module.exports = {
   validateModelResponse,
   SECRET_LEAK_RE,
   extractCurrencyMentions,
-  extractCurrencyNumbers
+  extractCurrencyNumbers,
+  splitIntoEntityClauses
 };

@@ -34,7 +34,7 @@ const FIELD_PATTERNS = [
   // Core entity identity
   { role: 'sku', visibility: 'public', confidence: 'high', re: /^(sku|item_?code|product_?code|model_?no|model_?number|part_?no|barcode)$/i, reason: 'Matches product identifier / SKU naming' },
   { role: 'id', visibility: 'private', confidence: 'high', re: /^(id|product_?id|prod_?id|item_?id|variant_?id|course_?id|dish_?id|service_?id|order_?id)$/i, reason: 'Matches identifier / primary key naming' },
-  { role: 'name', visibility: 'public', confidence: 'high', re: /^(name|product_?name|prod_?name|product_?title|prod_?title|p_?title|item_?name|item_?title|dish_?name|dish|course_?name|course_?title|service_?name|display_?name|title|item|naam)$/i, reason: 'Matches primary item/product name' },
+  { role: 'name', visibility: 'public', confidence: 'high', re: /^(name|product|product_?name|prod_?name|product_?title|prod_?title|p_?title|item_?name|item_?title|dish_?name|dish|course_?name|course_?title|service_?name|display_?name|title|item|naam)$/i, reason: 'Matches primary item/product name' },
   { role: 'description', visibility: 'public', confidence: 'high', re: /^(description|item_?desc|prod_?desc|product_?description|public_?description|short_?desc|summary|details|about|overview)$/i, reason: 'Matches descriptive text column' },
   { role: 'category', visibility: 'public', confidence: 'high', re: /^(category|category_?name|cat_?name|cat|type|product_?type|item_?type|department|section|course_?category|group)$/i, reason: 'Matches category/type classification' },
   { role: 'brand', visibility: 'public', confidence: 'high', re: /^(brand|brand_?name|manufacturer|make|vendor|label)$/i, reason: 'Matches brand/manufacturer naming' },

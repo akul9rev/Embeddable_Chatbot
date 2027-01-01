@@ -16,7 +16,8 @@ const { validateFieldMappings } = require('./mapping-validator');
 const { compileKnowledgeProfile } = require('./knowledge-compiler');
 const { inferSchemaFromRecords } = require('./schema-discovery');
 
-const MAX_SPREADSHEET_BYTES = 512 * 1024;
+const MAX_SPREADSHEET_BYTES = 2 * 1024 * 1024;
+const MAX_SPREADSHEET_ROWS = 10000;
 
 function parseCsvLine(line) {
   const cols = [];
@@ -89,10 +90,19 @@ function analyzeSpreadsheetCsv(csvText, { sourceName = 'Uploaded Spreadsheet' } 
   }
 
   const headers = dedupeHeaders(parseCsvLine(allLines[headerIdx]));
+  const dataLines = allLines.slice(headerIdx + 1);
+  if (dataLines.length > MAX_SPREADSHEET_ROWS) {
+    throw new Error(`Spreadsheet has ${dataLines.length.toLocaleString()} rows, exceeding the maximum supported limit of ${MAX_SPREADSHEET_ROWS.toLocaleString()} rows per upload. Split the file or connect a read-only database.`);
+  }
+
   const records = [];
-  for (let i = headerIdx + 1; i < allLines.length && records.length < 1000; i += 1) {
-    const vals = parseCsvLine(allLines[i]);
-    if (vals.every(v => !String(v).trim())) continue;
+  let skippedRowCount = 0;
+  for (let i = 0; i < dataLines.length; i += 1) {
+    const vals = parseCsvLine(dataLines[i]);
+    if (vals.every(v => !String(v).trim())) {
+      skippedRowCount += 1;
+      continue;
+    }
     const rec = {};
     for (let j = 0; j < headers.length; j += 1) {
       rec[headers[j]] = cleanCellValue(vals[j]);
@@ -125,6 +135,10 @@ function analyzeSpreadsheetCsv(csvText, { sourceName = 'Uploaded Spreadsheet' } 
     ok: true,
     sourceName,
     rowCount: records.length,
+    detectedRowCount: dataLines.length,
+    importedRowCount: records.length,
+    skippedRowCount,
+    truncated: false,
     headerRowIndex: headerIdx,
     headers,
     currency,
@@ -227,6 +241,137 @@ function normalizeSpreadsheetRecords(records = [], mappings = [], defaultCurrenc
 }
 
 /**
+ * Applies validated owner business rules atomically using paired `{ raw, norm }`
+ * entries so filtering NEVER shifts indices between original and normalized rows!
+ *
+ * Guarantees:
+ * - Deduplicates equivalent rules (idempotent unit conversions: paise entered twice divides ONCE!).
+ * - Evaluates internal filter fields (`status`, `stock`, `final_amount`) against `raw`
+ *   even when those columns aren't publicly exposed to visitors.
+ * - Reports unexecutable rules in `warnings` instead of silently claiming success.
+ */
+function findRawFieldValue(rawRow, targetName) {
+  if (!rawRow || typeof rawRow !== 'object' || !targetName) return { found: false, value: undefined };
+  if (Object.prototype.hasOwnProperty.call(rawRow, targetName)) return { found: true, value: rawRow[targetName] };
+  const tLow = String(targetName).toLowerCase().replace(/[^a-z0-9]/g, '');
+  for (const [k, v] of Object.entries(rawRow)) {
+    if (String(k).toLowerCase().replace(/[^a-z0-9]/g, '') === tLow) {
+      return { found: true, value: v };
+    }
+  }
+  return { found: false, value: undefined };
+}
+
+function applyBusinessRulesToRecords(rawRecords = [], normalizedRows = [], allowedFields = [], rules = []) {
+  const paired = rawRecords.map((raw, i) => ({ raw, norm: { ...(normalizedRows[i] || {}) } }));
+  const nextAllowed = new Set(allowedFields);
+  const warnings = [];
+  const appliedRules = [];
+  const seenKeys = new Set();
+
+  // Deduplicate rules + enforce single idempotent unit conversion per currency scale
+  const uniqueRules = [];
+  let appliedPriceScale = false;
+  for (const r of (Array.isArray(rules) ? rules : [])) {
+    if (!r || typeof r !== 'object' || !r.operator) continue;
+    const key = r.operator === 'price_unit_scale'
+      ? `price_unit_scale:${Number(r.scale) || 100}`
+      : `${r.operator}:${String(r.field || '').toLowerCase()}:${String(r.targetRole || '').toLowerCase()}:${String(r.value ?? '').toLowerCase()}`;
+    if (seenKeys.has(key)) continue;
+    if (r.operator === 'price_unit_scale' && appliedPriceScale) continue;
+    seenKeys.add(key);
+    if (r.operator === 'price_unit_scale') appliedPriceScale = true;
+    uniqueRules.push(r);
+  }
+
+  // Apply field-mapping / override rules BEFORE row filtering & scaling!
+  const ordered = [
+    ...uniqueRules.filter(r => r.operator === 'use_field_as' || r.operator === 'use_field_when_true'),
+    ...uniqueRules.filter(r => r.operator === 'price_unit_scale'),
+    ...uniqueRules.filter(r => r.operator === 'exclude_when_equals' || r.operator === 'require_field_gt'),
+    ...uniqueRules.filter(r => r.operator === 'hide_field')
+  ];
+
+  let activePairs = paired;
+  const sampleRaw = rawRecords[0] || {};
+
+  for (const rule of ordered) {
+    if (rule.operator === 'use_field_as' && rule.field && rule.targetRole === 'selling_price') {
+      const check = findRawFieldValue(sampleRaw, rule.field);
+      if (!check.found) {
+        warnings.push(`Rule skipped: column "${rule.field}" was not found in the spreadsheet.`);
+        continue;
+      }
+      for (const entry of activePairs) {
+        const hit = findRawFieldValue(entry.raw, rule.field);
+        if (hit.found && typeof hit.value === 'number' && Number.isFinite(hit.value)) {
+          entry.norm.sellingPrice = hit.value;
+          entry.norm.price = hit.value;
+        }
+      }
+      nextAllowed.add('sellingPrice');
+      nextAllowed.add('price');
+      appliedRules.push(rule);
+    } else if (rule.operator === 'price_unit_scale' && Number(rule.scale) > 1) {
+      const scale = Number(rule.scale);
+      for (const entry of activePairs) {
+        for (const pk of ['price', 'sellingPrice', 'originalPrice', 'discountedPrice', 'taxInclusivePrice', 'taxExclusivePrice']) {
+          if (typeof entry.norm[pk] === 'number' && Number.isFinite(entry.norm[pk])) {
+            entry.norm[pk] = Number((entry.norm[pk] / scale).toFixed(2));
+          }
+        }
+        if (rule.currency) entry.norm.currency = rule.currency;
+      }
+      appliedRules.push(rule);
+    } else if (rule.operator === 'exclude_when_equals' && rule.field) {
+      const targetVal = String(rule.value ?? '').toLowerCase();
+      const check = findRawFieldValue(sampleRaw, rule.field);
+      if (!check.found && !(rule.field in (activePairs[0]?.norm || {}))) {
+        warnings.push(`Rule skipped: field "${rule.field}" was not found in the spreadsheet.`);
+        continue;
+      }
+      activePairs = activePairs.filter(entry => {
+        const rawHit = findRawFieldValue(entry.raw, rule.field);
+        const val = rawHit.found ? rawHit.value : entry.norm[rule.field];
+        return String(val ?? '').trim().toLowerCase() !== targetVal;
+      });
+      appliedRules.push(rule);
+    } else if (rule.operator === 'require_field_gt' && rule.field) {
+      const minVal = Number(rule.value ?? 0);
+      activePairs = activePairs.filter(entry => {
+        const rawHit = findRawFieldValue(entry.raw, rule.field);
+        const normVal = entry.norm[rule.field];
+        const candidate = normVal !== undefined ? normVal : (rawHit.found ? rawHit.value : undefined);
+        // Also check common aliases ("qty" / "available" / "stock") when rule references "stock"
+        const resolved = candidate !== undefined
+          ? candidate
+          : (rule.field === 'stock' ? (findRawFieldValue(entry.raw, 'qty').value ?? findRawFieldValue(entry.raw, 'available_quantity').value) : undefined);
+        return Number(resolved ?? 0) > minVal;
+      });
+      appliedRules.push(rule);
+    } else if (rule.operator === 'hide_field' && rule.field) {
+      const fLow = String(rule.field).toLowerCase();
+      for (const f of [...nextAllowed]) {
+        if (f.toLowerCase() === fLow) nextAllowed.delete(f);
+      }
+      for (const entry of activePairs) {
+        for (const k of Object.keys(entry.norm)) {
+          if (k.toLowerCase() === fLow) delete entry.norm[k];
+        }
+      }
+      appliedRules.push(rule);
+    }
+  }
+
+  return {
+    rows: activePairs.map(p => p.norm),
+    allowedFields: [...nextAllowed],
+    appliedRules,
+    warnings
+  };
+}
+
+/**
  * Generates a human-readable discovery summary from config + connectors + optional discovery info.
  */
 function buildHumanDiscoverySummary({ config = {}, connectors = [], profile = null, rowCounts = {} }) {
@@ -262,9 +407,11 @@ function buildHumanDiscoverySummary({ config = {}, connectors = [], profile = nu
 module.exports = {
   analyzeSpreadsheetCsv,
   normalizeSpreadsheetRecords,
+  applyBusinessRulesToRecords,
   resolveEffectivePrice,
   buildHumanDiscoverySummary,
   cleanCellValue,
   dedupeHeaders,
-  MAX_SPREADSHEET_BYTES
+  MAX_SPREADSHEET_BYTES,
+  MAX_SPREADSHEET_ROWS
 };

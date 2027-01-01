@@ -12,6 +12,7 @@ const { extractPriceBounds, extractDietary, extractCategory, extractExcludeCateg
 const { isFollowUpRefinement } = require('../intelligence/intent-classifier');
 const { buildQueryPlan, toConnectorParams } = require('../intelligence/query-planner');
 const { resolveReferencedProduct } = require('../intelligence/conversation-state');
+const { filterRecords, matchesPriceBounds } = require('../connectors/json-connector');
 const { resolveAuthoritativeSources } = require('../understanding/source-priority');
 const { queryRelationalCatalog } = require('../understanding/relationship-resolver');
 const {
@@ -45,39 +46,116 @@ function hasStrictEntityBoundary(textLow, entityNameLow) {
   return re.test(textLow);
 }
 
+// Lightweight entity index cache keyed by connector (id + version + updatedAt)
+const _entityIndexCache = new Map();
+
+function getIndexedRecords(conn, records = []) {
+  const cacheKey = `${conn.id}::${conn.version || 1}::${conn.updatedAt || ''}`;
+  const cached = _entityIndexCache.get(cacheKey);
+  if (cached && cached.count === records.length) return cached;
+
+  const bySku = new Map();
+  const byName = [];
+  for (const rec of records) {
+    const sku = String(rec.sku || '').trim().toUpperCase();
+    if (sku) bySku.set(sku, rec);
+    const name = String(rec.name || rec.dish || '').trim();
+    if (name.length >= 3) {
+      byName.push({ rec, name, nameLow: name.toLowerCase(), len: name.length });
+    }
+  }
+  byName.sort((a, b) => b.len - a.len);
+  const entry = { count: records.length, bySku, byName };
+  if (_entityIndexCache.size > 64) _entityIndexCache.clear();
+  _entityIndexCache.set(cacheKey, entry);
+  return entry;
+}
+
 /**
- * Merges results across ALL complementary enabled connectors for a capability,
- * deduplicating by `(sku || normalized name)` with higher priority / newer winning.
+ * Authoritative multi-source pipeline (matches P0-3 architecture):
+ *   1. Fetch UNFILTERED records from enabled complementary local sources (priority DESC, updatedAt DESC).
+ *   2. Deduplicate by `(sku || normalized name)` FIRST — authoritative record WINS unconditionally!
+ *      (So an updated L-001 at ₹899/stock:0 completely replaces an older L-001 at ₹499/stock:3!)
+ *   3. THEN apply customer filters (`filterRecords`) on the single authoritative catalog.
+ *   4. THEN sort & limit!
+ *
+ * Remote connectors (postgres/rest-api) run parameterized queries directly with `params`.
  */
 async function queryMergedConnectors(conns = [], params = {}, context = {}) {
-  const merged = [];
+  const ordered = conns.slice().sort((a, b) =>
+    ((Number(b.priority) || 0) - (Number(a.priority) || 0)) ||
+    String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
+  );
+
+  const localConns = ordered.filter(c => c.type === 'json' || c.type === 'csv');
+  const remoteConns = ordered.filter(c => c.type !== 'json' && c.type !== 'csv');
+
+  const authoritative = [];
   const seenKeys = new Set();
   const sources = [];
-  let totalMatched = 0;
-  let anyOk = false;
   const usedIds = [];
-  const mergeParams = { ...params, unbounded: params.sortBy ? true : false, limit: params.sortBy ? 200 : Math.max(Number(params.limit) || 6, 20) };
+  let anyOk = false;
 
-  for (const conn of conns) {
-    const res = await conn.query(mergeParams, context);
+  // Step 1 & 2: Resolve authoritative local records BEFORE filtering!
+  for (const conn of localConns) {
+    let rawRows;
+    try {
+      rawRows = typeof conn.loadRecords === 'function' ? conn.loadRecords() : [];
+    } catch {
+      continue;
+    }
+    anyOk = true;
+    usedIds.push(conn.id);
+    sources.push({ label: conn.name, type: conn.type });
+    for (const rec of rawRows) {
+      const key = String(rec.sku || rec.orderId || rec.name || rec.dish || rec.id || '').trim().toLowerCase();
+      if (key && seenKeys.has(key)) continue; // Higher-priority/newer authoritative source WINS!
+      if (key) seenKeys.add(key);
+      authoritative.push({ ...rec, _ecConn: conn });
+    }
+  }
+
+  // Step 3: Apply ALL customer filters on the resolved authoritative catalog!
+  let merged = [];
+  let totalMatched = 0;
+  if (authoritative.length > 0) {
+    const pseudoConnector = {
+      requiresCustomerAuth: false,
+      allowedFields: []
+    };
+    const filtered = filterRecords(
+      authoritative,
+      { ...params, unbounded: true },
+      pseudoConnector,
+      context
+    );
+    merged = filtered.records.map(r => {
+      const { _ecConn, ...clean } = r;
+      return clean;
+    });
+    totalMatched = filtered.totalMatched;
+  }
+
+  // Merge remote connectors (parameterized SQL / REST) respecting same authoritative key precedence
+  let remoteTotal = 0;
+  for (const conn of remoteConns) {
+    const res = await conn.query(params, context);
     if (!res.ok) continue;
     anyOk = true;
     usedIds.push(conn.id);
     if (Array.isArray(res.sources)) sources.push(...res.sources);
-    let addedHere = 0;
     for (const rec of res.records || []) {
       const key = String(rec.sku || rec.orderId || rec.name || rec.dish || rec.id || '').trim().toLowerCase();
       if (key && seenKeys.has(key)) continue;
       if (key) seenKeys.add(key);
       merged.push(rec);
-      addedHere += 1;
     }
-    totalMatched += (res.totalMatched > (res.records || []).length ? res.totalMatched : addedHere);
+    remoteTotal += Number(res.totalMatched) || (res.records || []).length;
   }
 
   if (!anyOk) return { ok: false, records: [], totalMatched: 0, sources: [], usedIds: [] };
 
-  // Global sort AFTER merging complementary sources!
+  // Step 4: Global sort & limit AFTER merging!
   if (params.sortBy === 'price_asc') {
     merged.sort((a, b) => (Number(a.price ?? Infinity)) - (Number(b.price ?? Infinity)));
   } else if (params.sortBy === 'price_desc') {
@@ -88,6 +166,7 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
     merged.sort((a, b) => (Number(b.batteryHours) || 0) - (Number(a.batteryHours) || 0));
   }
 
+  const finalTotal = remoteConns.length > 0 ? Math.max(merged.length, totalMatched + remoteTotal) : merged.length;
   const finalLimit = Math.min(200, Math.max(1, Number(params.limit) || 6));
   const uniqueSources = [];
   const seenSrc = new Set();
@@ -99,55 +178,92 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
   return {
     ok: true,
     records: merged.slice(0, finalLimit),
-    totalMatched: Math.max(merged.length, totalMatched === 0 ? 0 : (conns.length === 1 ? totalMatched : merged.length)),
+    totalMatched: finalTotal,
     sources: uniqueSources,
     usedIds,
-    primaryId: usedIds[0] || conns[0]?.id
+    primaryId: usedIds[0] || ordered[0]?.id
   };
 }
 
 /**
- * Finds exact product/dish names (or SKU) mentioned inside the user's message across ALL
- * records of ALL complementary product/menu connectors using strict word/numeric boundaries.
- * Longest exact match always wins ("Lamp Model 34" never matches "Lamp Model 3"!).
+ * Finds exact product/dish names (or SKU) using non-overlapping character spans!
+ *   - "How much is Lamp Model 34?" -> ONLY Lamp Model 34 (never Lamp Model 3!)
+ *   - "Compare Pocket Torch and Pocket Torch Pro" -> BOTH distinct spans!
+ *   - "How much is Pocket Torch Max?" -> REJECTED as nonexistent variant!
+ * Uses cached SKU/name index per connector to avoid rescanning unindexed regexes.
  */
+const VARIANT_MODIFIER_RE = /^\s+(?:pro|plus|max|ultra|mini|lite|air|se|neo|prime|turbo|xl|202\d|\d+)\b/i;
+
+function findNonOverlappingSpans(textLow, nameLow) {
+  const spans = [];
+  const re = new RegExp(`(?:^|[^a-z0-9])(${escapeRegex(nameLow)})(?:$|[^a-z0-9])`, 'gi');
+  let m;
+  while ((m = re.exec(textLow)) !== null) {
+    const idx = m.index + m[0].indexOf(m[1]);
+    spans.push([idx, idx + m[1].length]);
+  }
+  return spans;
+}
+
 async function findMentionedProducts(plan, connectors, context) {
   const candidates = connectors
     .filter(c => c.enabled && (c.capability === 'products' || c.capability === 'menu'))
     .sort((a, b) => ((Number(b.priority) || 0) - (Number(a.priority) || 0)) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   const lowerText = plan.normalized.toLowerCase();
+  const occupied = []; // [[start, end], ...]
+  const isOccupied = (s, e) => occupied.some(([os, oe]) => s < oe && e > os);
   const found = [];
-  const seenNames = new Set();
+  const seenKeys = new Set();
 
+  // Gather authoritative records indexed by connector (longest names first globally!)
+  const allIndexed = [];
   for (const conn of candidates) {
-    // Full targeted scan for local JSON/CSV; fallback to query-scoped lookup on remote connectors
-    const res = (conn.type === 'json' || conn.type === 'csv')
-      ? await conn.query({ unbounded: true }, context)
-      : await conn.query({ query: plan.sku || plan.query || plan.raw, limit: 20 }, context);
-    if (!res.ok) continue;
-    for (const rec of res.records || []) {
-      const name = String(rec.name || rec.dish || '').trim();
-      const nameLow = name.toLowerCase();
-      const sku = String(rec.sku || '').toUpperCase();
-      if (nameLow && seenNames.has(nameLow)) continue;
-      const skuHit = Boolean(plan.sku && sku && sku === plan.sku);
-      const nameHit = nameLow.length >= 3 && hasStrictEntityBoundary(lowerText, nameLow);
-      if (skuHit || nameHit) {
-        seenNames.add(nameLow);
-        found.push({ rec, conn, matchLen: skuHit ? 1000 : nameLow.length });
+    let rawRows = [];
+    if (conn.type === 'json' || conn.type === 'csv') {
+      try { rawRows = typeof conn.loadRecords === 'function' ? conn.loadRecords() : []; } catch { continue; }
+    } else {
+      const res = await conn.query({ query: plan.sku || plan.query || plan.raw, limit: 20 }, context);
+      if (res.ok) rawRows = res.records || [];
+    }
+    const idx = getIndexedRecords(conn, rawRows);
+
+    // O(1) SKU lookup first!
+    if (plan.sku && idx.bySku.has(plan.sku)) {
+      const rec = idx.bySku.get(plan.sku);
+      const k = String(rec.sku || rec.name || '').toLowerCase();
+      if (!seenKeys.has(k)) {
+        seenKeys.add(k);
+        found.push({ rec, conn, matchLen: 1000, start: 0 });
       }
+      continue;
+    }
+
+    for (const item of idx.byName) {
+      const key = String(item.rec.sku || item.nameLow).toLowerCase();
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      allIndexed.push({ ...item, conn });
     }
   }
 
-  // Longest exact match wins (e.g. "iPhone 15 Pro" over "iPhone 15")
-  found.sort((a, b) => b.matchLen - a.matchLen);
-  if (found.length > 1 && found[0].matchLen > found[1].matchLen) {
-    // Check if shorter match is strictly contained inside the longest match
-    const topName = String(found[0].rec.name || found[0].rec.dish || '').toLowerCase();
-    const filtered = found.filter((f, idx) => idx === 0 || !topName.includes(String(f.rec.name || f.rec.dish || '').toLowerCase()));
-    return filtered;
+  // Match longest names first, claiming non-overlapping character spans!
+  allIndexed.sort((a, b) => b.len - a.len);
+  for (const item of allIndexed) {
+    const spans = findNonOverlappingSpans(lowerText, item.nameLow);
+    for (const [s, e] of spans) {
+      if (isOccupied(s, e)) continue;
+      // Reject regular base product when user explicitly asked for a nonexistent variant modifier (e.g. "Pocket Torch Max")!
+      const trailing = plan.normalized.slice(e);
+      if (!plan.asksCompare && VARIANT_MODIFIER_RE.test(trailing)) {
+        continue;
+      }
+      occupied.push([s, e]);
+      found.push({ rec: item.rec, conn: item.conn, matchLen: item.len, start: s });
+      break;
+    }
   }
-  return found;
+
+  return found.sort((a, b) => a.start - b.start);
 }
 
 /**
@@ -355,12 +471,12 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
   if (!plan.isFollowUp) {
     const mentioned = await findMentionedProducts(plan, connectors, context);
     if (mentioned.length === 0) {
-      const modelMatch = plan.raw.match(/\b([a-z][a-z\s]{1,24}\s+model\s+\d+[a-z]?)\b/i);
-      if (modelMatch && (plan.asksPrice || plan.asksStock)) {
-        const missingName = modelMatch[1].replace(/^(?:how\s+much\s+is|price\s+of|is|the)\s+/i, '').trim();
+      const explicitNamedAsk = plan.raw.match(/(?:how\s+much\s+is|price\s+of|cost\s+of|is)\s+(?:the\s+)?([a-z][a-z0-9\s-]{2,40}?\s+(?:model\s+)?(?:\d+[a-z]?|pro|plus|max|ultra|mini|lite|air|se))\s*(?:\?|$|in\s+stock)/i);
+      if (explicitNamedAsk && (plan.asksPrice || plan.asksStock)) {
+        const missingName = explicitNamedAsk[1].trim();
         return {
           handled: true,
-          answer: `I couldn't find **${missingName}** in the catalog. Please double-check the model number or ask to browse available options.`,
+          answer: `I couldn't find **${missingName}** in the catalog. Please double-check the product name or model number.`,
           cards: [],
           toolUsed: 'exact_lookup',
           records: [],
@@ -402,29 +518,30 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     }
   }
 
-  // 5. Multi-turn refinement ("What about under ₹3,000?", "Only mains please", "Anything cheaper?")
-  if (plan.isFollowUp && prevState?.connectorId) {
-    const targetConn = connectors.find(c => c.id === prevState.connectorId && c.enabled);
-    if (targetConn) {
+  // 5. Multi-turn refinement ("What about under ₹3,000?", "Only under ₹970", "Which is the cheapest?")
+  // Routes across ALL complementary connectors for the active capability (NOT just single connectorId!)
+  if (plan.isFollowUp && prevState?.capability) {
+    const capConns = byCap(prevState.capability);
+    if (capConns.length) {
       const params = toConnectorParams(plan);
-      const res = await targetConn.query(params, context);
+      const res = await queryMergedConnectors(capConns, params, context);
       if (res.ok) {
         const composed = plan.asksCount
           ? { text: composeCountReply(res.totalMatched ?? res.records.length, plan), cards: [] }
-          : composeRecordsReply(res.records, { ...plan, capability: targetConn.capability });
+          : composeRecordsReply(res.records, { ...plan, capability: prevState.capability });
         return {
           handled: true,
           answer: composed.text,
           cards: composed.cards,
-          toolUsed: targetConn.id,
+          toolUsed: res.primaryId,
           records: res.records,
           totalMatched: res.totalMatched,
           sources: res.sources,
           matched: true,
-          intent: `${targetConn.capability}_followup`,
+          intent: `${prevState.capability}_followup`,
           nextQueryState: {
-            capability: targetConn.capability,
-            connectorId: targetConn.id,
+            capability: prevState.capability,
+            connectorId: res.primaryId,
             ...params,
             selectedProduct: res.records.length === 1 ? res.records[0] : null,
             lastRecords: res.records
@@ -521,6 +638,8 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         size: plan.size,
         minPrice: plan.minPrice,
         maxPrice: plan.maxPrice,
+        minPriceInclusive: plan.minPriceInclusive,
+        maxPriceInclusive: plan.maxPriceInclusive,
         inStockOnly: plan.inStockOnly
       });
       const composed = composeRecordsReply(matched, { ...plan, capability: 'products' }, { intentLabel: 'matching variants' });

@@ -78,14 +78,20 @@ class PostgresConnector extends BaseConnector {
       where.push(`${quoteIdent(cidCol)} = ${pushParam(String(context.verifiedCustomerId))}`);
     }
 
-    if (params.orderId && this.orderIdColumn) {
+    if (params.orderId) {
+      if (!this.orderIdColumn) throw new Error('UNSUPPORTED_FILTER: orderId');
       const col = assertSafeIdentifier(this.orderIdColumn, this.allowedFields, 'orderIdColumn');
       where.push(`${quoteIdent(col)} = ${pushParam(String(params.orderId))}`);
     }
 
-    if (params.category && this.categoryColumn) {
+    if (params.category) {
+      if (!this.categoryColumn) throw new Error('UNSUPPORTED_FILTER: category');
       const col = assertSafeIdentifier(this.categoryColumn, this.allowedFields, 'categoryColumn');
       where.push(`${quoteIdent(col)} ILIKE ${pushParam(`%${String(params.category).slice(0, 80)}%`)}`);
+    }
+
+    if (params.dietary) {
+      throw new Error('UNSUPPORTED_FILTER: dietary');
     }
 
     if (params.brand) {
@@ -106,7 +112,8 @@ class PostgresConnector extends BaseConnector {
       where.push(`${quoteIdent(col)}::text ILIKE ${pushParam(String(params.size).slice(0, 30))}`);
     }
 
-    if (params.excludeCategory && this.categoryColumn) {
+    if (params.excludeCategory) {
+      if (!this.categoryColumn) throw new Error('UNSUPPORTED_FILTER: excludeCategory');
       const col = assertSafeIdentifier(this.categoryColumn, this.allowedFields, 'categoryColumn');
       const exList = Array.isArray(params.excludeCategory) ? params.excludeCategory : [params.excludeCategory];
       for (const ex of exList) {
@@ -115,16 +122,14 @@ class PostgresConnector extends BaseConnector {
       }
     }
 
-    if (params.excludeCategory && !this.categoryColumn) {
-      throw new Error('UNSUPPORTED_FILTER: excludeCategory');
-    }
-
-    if (params.date && this.dateColumn) {
+    if (params.date) {
+      if (!this.dateColumn) throw new Error('UNSUPPORTED_FILTER: date');
       const col = assertSafeIdentifier(this.dateColumn, this.allowedFields, 'dateColumn');
       where.push(`${quoteIdent(col)}::text ILIKE ${pushParam(`%${String(params.date).slice(0, 40)}%`)}`);
     }
 
-    if (params.maxPrice != null && params.maxPrice !== '' && this.priceColumn) {
+    if (params.maxPrice != null && params.maxPrice !== '') {
+      if (!this.priceColumn) throw new Error('UNSUPPORTED_FILTER: maxPrice');
       const maxP = Number(params.maxPrice);
       if (Number.isFinite(maxP)) {
         const col = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
@@ -133,7 +138,8 @@ class PostgresConnector extends BaseConnector {
       }
     }
 
-    if (params.minPrice != null && params.minPrice !== '' && this.priceColumn) {
+    if (params.minPrice != null && params.minPrice !== '') {
+      if (!this.priceColumn) throw new Error('UNSUPPORTED_FILTER: minPrice');
       const minP = Number(params.minPrice);
       if (Number.isFinite(minP)) {
         const col = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
@@ -142,7 +148,8 @@ class PostgresConnector extends BaseConnector {
       }
     }
 
-    if (params.inStockOnly && this.stockColumn) {
+    if (params.inStockOnly) {
+      if (!this.stockColumn) throw new Error('UNSUPPORTED_FILTER: inStockOnly');
       const col = assertSafeIdentifier(this.stockColumn, this.allowedFields, 'stockColumn');
       where.push(`${quoteIdent(col)} > 0`);
     }

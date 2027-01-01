@@ -103,9 +103,10 @@ class CloudflareProvider extends BaseProvider {
     const hasTools = Array.isArray(tools) && tools.length > 0 && typeof executeTool === 'function';
     const toolsCalled = [];
     const collectedSources = [];
-    const usage = { inputTokens: 0, outputTokens: 0 };
+    const usage = { inputTokens: 0, outputTokens: 0, providerRequests: 0 };
 
     const addUsage = result => {
+      usage.providerRequests += 1;
       if (result?.usage) {
         usage.inputTokens += Number(result.usage.prompt_tokens) || 0;
         usage.outputTokens += Number(result.usage.completion_tokens) || 0;

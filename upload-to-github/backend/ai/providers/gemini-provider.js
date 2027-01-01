@@ -46,7 +46,7 @@ class GeminiProvider extends BaseProvider {
     const contents = this.toGeminiContents(messages);
     const toolsCalled = [];
     const collectedSources = [];
-    const usage = { inputTokens: 0, outputTokens: 0 };
+    const usage = { inputTokens: 0, outputTokens: 0, providerRequests: 0 };
 
     const addUsage = meta => {
       if (!meta) return;
@@ -84,6 +84,7 @@ class GeminiProvider extends BaseProvider {
               tools: [{ functionDeclarations: declarations }]
             }
           });
+          usage.providerRequests += 1;
           addUsage(res?.usageMetadata);
 
           const calls = res?.functionCalls || [];
@@ -109,6 +110,7 @@ class GeminiProvider extends BaseProvider {
       }
 
       if (typeof onChunk === 'function') {
+        usage.providerRequests += 1;
         const stream = await Promise.race([
           client.models.generateContentStream({
             model: this.model,
@@ -143,6 +145,7 @@ class GeminiProvider extends BaseProvider {
           if (signal) signal.addEventListener('abort', () => { clearTimeout(t); reject(new ProviderError('timeout', 'Cancelled.', { provider: 'gemini', status: 499 })); }, { once: true });
         })
       ]);
+      usage.providerRequests += 1;
       addUsage(finalRes?.usageMetadata);
       return {
         text: String(finalRes?.text || '').trim(),

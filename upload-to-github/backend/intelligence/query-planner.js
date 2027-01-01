@@ -16,9 +16,9 @@ function buildQueryPlan(message, prevState = null, options = {}) {
   const classified = classifyIntent(message, { entities });
   const isFollowUp = Boolean(
     !entities.asksReset &&
-    (classified.isFollowUp || entities.brand || entities.minRamGb != null || entities.asksBattery || entities.ordinalRef !== null || entities.asksSameBudget || /^actually\s+show/i.test(entities.normalized)) &&
+    (classified.isFollowUp || entities.brand || entities.minRamGb != null || entities.asksBattery || entities.ordinalRef !== null || entities.asksSameBudget || (entities.sortBy && !entities.category && !/product|item|all/i.test(entities.normalized)) || /^actually\s+show/i.test(entities.normalized)) &&
     prevState &&
-    prevState.connectorId
+    (prevState.connectorId || prevState.capability)
   );
 
   // Explicit "Actually show me tablets instead" switches category & resets incompatible filters!

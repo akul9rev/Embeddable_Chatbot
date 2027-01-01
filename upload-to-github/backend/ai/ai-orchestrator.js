@@ -235,7 +235,7 @@ class AiOrchestrator {
               configId,
               inputTokens: result.usage?.inputTokens || 0,
               outputTokens: result.usage?.outputTokens || 0,
-              providerRounds: (result.toolsCalled?.length ? 1 + result.toolsCalled.length : 1),
+              providerRounds: Number(result.usage?.providerRequests) || 1,
               toolCalls: result.toolsCalled?.length || 0
             });
             if (typeof onChunk === 'function') {
