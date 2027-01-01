@@ -399,7 +399,8 @@ app.post('/api/chat', chatRateLimit, async (req, res) => {
   const verifiedCustomer = verifyCustomerToken(rawCustomerToken, config.id);
   const agentContext = {
     verifiedCustomerId: verifiedCustomer ? verifiedCustomer.customerId : null,
-    configId: config.id
+    configId: config.id,
+    lastQueryState: session.lastQueryState || null
   };
 
   session.messages.push({ role: 'user', content: message, timestamp: new Date().toISOString() });
@@ -407,6 +408,7 @@ app.post('/api/chat', chatRateLimit, async (req, res) => {
   const runFallbackOrTool = async (sourceTag) => {
     const toolHit = await routeWithDeterministicAgent(message, connectors, agentContext);
     if (toolHit && toolHit.handled) {
+      if (toolHit.nextQueryState) session.lastQueryState = toolHit.nextQueryState;
       await recordChatOutcome({
         config, session, message,
         replyText: toolHit.answer,
@@ -500,7 +502,8 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
   const verifiedCustomer = verifyCustomerToken(rawCustomerToken, config.id);
   const agentContext = {
     verifiedCustomerId: verifiedCustomer ? verifiedCustomer.customerId : null,
-    configId: config.id
+    configId: config.id,
+    lastQueryState: session.lastQueryState || null
   };
 
   session.messages.push({ role: 'user', content: message, timestamp: new Date().toISOString() });
@@ -546,6 +549,7 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
   const streamFallback = async (sourceTag) => {
     const toolHit = await routeWithDeterministicAgent(message, connectors, agentContext);
     if (toolHit && toolHit.handled) {
+      if (toolHit.nextQueryState) session.lastQueryState = toolHit.nextQueryState;
       return streamText(toolHit.answer, {
         isAI: false,
         source: `${sourceTag}-tool`,
@@ -574,24 +578,36 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
   try {
     const systemInstruction = buildSystemInstruction(config, pageContext);
     if (connectors.length > 0) {
-      // Run tool-calling loop cleanly, then stream the grounded final reply
+      // Emit status updates immediately & stream live Gemini tokens on final synthesis!
       const agentOut = await runGeminiAgentWithTools({
         aiClient,
         model: GEMINI_MODEL,
         contents: buildGeminiContents(session.messages),
         systemInstruction,
         connectors,
-        context: agentContext
+        context: agentContext,
+        onStatus: statusText => sendEvent('status', { text: statusText }),
+        onChunk: chunkText => {
+          if (!clientClosed) {
+            fullText += chunkText;
+            sendEvent('chunk', { text: chunkText });
+          }
+        }
       });
-      if (!agentOut.text) return streamFallback('fallback');
-      return streamText(agentOut.text, {
+      const finalText = (agentOut.text || fullText).trim();
+      if (!finalText) return streamFallback('fallback');
+      await recordChatOutcome({ config, session, message, replyText: finalText, matched: true, isAI: true, source: 'gemini' });
+      sendEvent('done', {
+        sessionId,
         isAI: true,
         source: 'gemini',
         toolsCalled: agentOut.toolsCalled,
         matched: true,
         sources: agentOut.sources || [],
-        offerLead: false
+        offerLead: false,
+        response: finalText
       });
+      return res.end();
     }
 
     const stream = await aiClient.models.generateContentStream({

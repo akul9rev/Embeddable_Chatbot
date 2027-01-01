@@ -84,6 +84,15 @@ class PostgresConnector extends BaseConnector {
       where.push(`${quoteIdent(col)} ILIKE ${pushParam(`%${String(params.category).slice(0, 80)}%`)}`);
     }
 
+    if (params.excludeCategory && this.categoryColumn) {
+      const col = assertSafeIdentifier(this.categoryColumn, this.allowedFields, 'categoryColumn');
+      const exList = Array.isArray(params.excludeCategory) ? params.excludeCategory : [params.excludeCategory];
+      for (const ex of exList) {
+        if (!ex) continue;
+        where.push(`${quoteIdent(col)} NOT ILIKE ${pushParam(`%${String(ex).slice(0, 80)}%`)}`);
+      }
+    }
+
     if (params.date && this.dateColumn) {
       const col = assertSafeIdentifier(this.dateColumn, this.allowedFields, 'dateColumn');
       where.push(`${quoteIdent(col)}::text ILIKE ${pushParam(`%${String(params.date).slice(0, 40)}%`)}`);
@@ -122,9 +131,15 @@ class PostgresConnector extends BaseConnector {
       }
     }
 
+    let orderBySql = '';
+    if ((params.sortBy === 'price_asc' || params.sortBy === 'price_desc') && this.priceColumn) {
+      const col = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
+      orderBySql = ` ORDER BY ${quoteIdent(col)} ${params.sortBy === 'price_asc' ? 'ASC' : 'DESC'}`;
+    }
+
     const limit = Math.min(20, Math.max(1, Number(params.limit) || 6));
     const limitPh = pushParam(limit);
-    const sql = `SELECT ${sqlCols} FROM ${quoteIdent(table)}${where.length ? ' WHERE ' + where.join(' AND ') : ''} LIMIT ${limitPh}`;
+    const sql = `SELECT ${sqlCols} FROM ${quoteIdent(table)}${where.length ? ' WHERE ' + where.join(' AND ') : ''}${orderBySql} LIMIT ${limitPh}`;
     return { sql, values };
   }
 

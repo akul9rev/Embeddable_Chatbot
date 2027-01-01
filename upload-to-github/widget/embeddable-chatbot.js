@@ -1271,7 +1271,12 @@
           if (line.startsWith('data:')) {
             let payload;
             try { payload = JSON.parse(line.slice(5).trim()); } catch { continue; }
-            if (currentEvent === 'chunk' && typeof payload.text === 'string') {
+            if (currentEvent === 'status' && typeof payload.text === 'string') {
+              const typingEl = this.shadow.getElementById('ec-typing-el');
+              if (typingEl) {
+                typingEl.innerHTML = `<span style="width:auto;height:auto;border-radius:0;background:none;animation:none;font-size:12px;color:var(--ec-muted);">${escapeHtml(payload.text)}</span>`;
+              }
+            } else if (currentEvent === 'chunk' && typeof payload.text === 'string') {
               ensureBubble();
               accumulated += payload.text;
               msgRef.bubble.innerHTML = renderMarkdown(accumulated);

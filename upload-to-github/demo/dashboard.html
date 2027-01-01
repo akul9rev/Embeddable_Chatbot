@@ -337,15 +337,49 @@
         </div>
         <div class="card">
           <h2>Add a read-only connector</h2>
+          <p class="card-sub">No JSON required — pick your data source and fill the plain-English fields below.</p>
           <div class="grid-2">
             <div class="field"><label for="cn-name">Display name</label><input id="cn-name" placeholder="e.g. Live Product Catalog" /></div>
-            <div class="field"><label for="cn-type">Connector type</label><select id="cn-type"><option value="postgres">PostgreSQL</option><option value="supabase">Supabase (PostgreSQL)</option><option value="rest-api">REST API (GET)</option><option value="website">Website Content</option><option value="json">JSON Dataset</option><option value="csv">CSV File</option><option value="docs">Docs / Markdown / PDF</option></select></div>
-            <div class="field"><label for="cn-cap">Capability</label><select id="cn-cap"><option value="products">Products &amp; Inventory</option><option value="menu">Restaurant Menu</option><option value="appointments">Appointments</option><option value="docs">Documentation / PDF</option><option value="orders">Customer Orders (auth required)</option><option value="website">Website Content</option><option value="general">General</option></select></div>
-            <div class="field"><label for="cn-fields">Approved fields (comma-separated)</label><input id="cn-fields" placeholder="name, price, stock, category" /></div>
-            <div class="field" style="grid-column:1/-1;"><label for="cn-settings">Connector settings (JSON — reference env vars, never paste secrets here)</label><textarea id="cn-settings" rows="3" placeholder='{"table":"products","allowedTables":["products"],"connectionStringEnv":"SHOP_DB_URL","priceColumn":"price","stockColumn":"stock"}'></textarea></div>
+            <div class="field"><label for="cn-type">Source type</label><select id="cn-type"><option value="postgres">PostgreSQL</option><option value="supabase">Supabase (PostgreSQL)</option><option value="rest-api">REST API (GET)</option><option value="website">Website Content</option><option value="json">JSON File</option><option value="csv">CSV File</option><option value="docs">Docs / Markdown / PDF</option></select></div>
+            <div class="field"><label for="cn-cap">What is this data for?</label><select id="cn-cap"><option value="products">Products &amp; Inventory</option><option value="menu">Restaurant Menu</option><option value="appointments">Appointments</option><option value="docs">Documentation / PDF</option><option value="orders">Customer Orders (login required)</option><option value="website">Website Content</option><option value="general">General</option></select></div>
+            <div class="field"><label for="cn-fields">Approved fields to share (comma-separated)</label><input id="cn-fields" placeholder="name, price, stock, category, description" /></div>
           </div>
+
+          <div id="cn-guided-pg" class="grid-2">
+            <div class="field"><label for="cn-pg-table">Table or view name</label><input id="cn-pg-table" placeholder="products" /></div>
+            <div class="field"><label for="cn-pg-env">Server env var holding DB URL</label><input id="cn-pg-env" placeholder="SHOP_DATABASE_URL" /></div>
+            <div class="field"><label for="cn-pg-search">Searchable name/text columns</label><input id="cn-pg-search" placeholder="name, description, category" /></div>
+            <div class="field"><label for="cn-pg-price">Price column (optional)</label><input id="cn-pg-price" placeholder="price" /></div>
+            <div class="field"><label for="cn-pg-stock">Stock / quantity column (optional)</label><input id="cn-pg-stock" placeholder="stock" /></div>
+            <div class="field"><label for="cn-pg-cat">Category column (optional)</label><input id="cn-pg-cat" placeholder="category" /></div>
+          </div>
+
+          <div id="cn-guided-api" class="grid-2 hidden">
+            <div class="field"><label for="cn-api-url">Read-only GET endpoint URL</label><input id="cn-api-url" type="url" placeholder="https://api.yoursite.com/products?max_price={maxPrice}" /></div>
+            <div class="field"><label for="cn-api-path">Response array path (optional)</label><input id="cn-api-path" placeholder="data.items" /></div>
+            <div class="field"><label for="cn-api-env">Optional API key env var name</label><input id="cn-api-env" placeholder="SHOP_API_KEY" /></div>
+          </div>
+
+          <div id="cn-guided-web" class="grid-2 hidden">
+            <div class="field"><label for="cn-web-url">Website URL</label><input id="cn-web-url" type="url" placeholder="https://yoursite.com" /></div>
+          </div>
+
+          <div id="cn-guided-file" class="grid-2 hidden">
+            <div class="field"><label for="cn-file-path">File path inside data/ (optional)</label><input id="cn-file-path" placeholder="demo-datasets/noir-vogue-products.json" /></div>
+            <div class="field" style="grid-column:1/-1;"><label for="cn-inline-text">Or paste CSV / Markdown / text directly</label><textarea id="cn-inline-text" rows="3" placeholder="Optional inline content if not using a file path"></textarea></div>
+          </div>
+
+          <div class="grid-2" id="cn-auth-row">
+            <div class="field" style="justify-content:center;"><label style="display:flex;gap:6px;align-items:center;font-size:12.5px;cursor:pointer;"><input type="checkbox" id="cn-auth" style="width:auto;" /> Require signed customer login token</label></div>
+            <div class="field hidden" id="cn-cid-wrap"><label for="cn-cid-field">Customer ID field / column</label><input id="cn-cid-field" placeholder="customer_id" /></div>
+          </div>
+
+          <details style="margin:10px 0 14px;font-size:12.5px;color:var(--muted);">
+            <summary style="cursor:pointer;">Advanced JSON override (optional)</summary>
+            <div class="field" style="margin-top:8px;"><label for="cn-settings">Raw settings JSON</label><textarea id="cn-settings" rows="3" placeholder="Leave empty to use the guided fields above"></textarea></div>
+          </details>
+
           <div class="btn-row">
-            <label style="display:flex;gap:6px;align-items:center;font-size:12.5px;"><input type="checkbox" id="cn-auth" style="width:auto;" /> Requires signed customer token</label>
             <button type="button" class="btn btn-dark" id="cn-add-btn">Save connector</button>
           </div>
         </div>
@@ -575,18 +609,67 @@
       ).join('');
     }
 
+    function updateConnectorFormFields() {
+      const t = document.getElementById('cn-type').value;
+      document.getElementById('cn-guided-pg').classList.toggle('hidden', t !== 'postgres' && t !== 'supabase');
+      document.getElementById('cn-guided-api').classList.toggle('hidden', t !== 'rest-api');
+      document.getElementById('cn-guided-web').classList.toggle('hidden', t !== 'website');
+      document.getElementById('cn-guided-file').classList.toggle('hidden', !['json', 'csv', 'docs'].includes(t));
+      document.getElementById('cn-cid-wrap').classList.toggle('hidden', !document.getElementById('cn-auth').checked);
+    }
+    document.getElementById('cn-type').addEventListener('change', updateConnectorFormFields);
+    document.getElementById('cn-auth').addEventListener('change', updateConnectorFormFields);
+    updateConnectorFormFields();
+
     document.getElementById('cn-add-btn').addEventListener('click', async () => {
       try {
-        const settings = JSON.parse(document.getElementById('cn-settings').value.trim() || '{}');
+        const type = document.getElementById('cn-type').value;
+        const rawOverride = document.getElementById('cn-settings').value.trim();
+        let settings = {};
+        if (rawOverride) {
+          settings = JSON.parse(rawOverride);
+        } else if (type === 'postgres' || type === 'supabase') {
+          const tbl = document.getElementById('cn-pg-table').value.trim();
+          settings = {
+            table: tbl,
+            allowedTables: tbl ? [tbl] : [],
+            connectionStringEnv: document.getElementById('cn-pg-env').value.trim(),
+            searchableColumns: document.getElementById('cn-pg-search').value.split(',').map(s => s.trim()).filter(Boolean),
+            priceColumn: document.getElementById('cn-pg-price').value.trim(),
+            stockColumn: document.getElementById('cn-pg-stock').value.trim(),
+            categoryColumn: document.getElementById('cn-pg-cat').value.trim()
+          };
+        } else if (type === 'rest-api') {
+          settings = {
+            endpoint: document.getElementById('cn-api-url').value.trim(),
+            dataPath: document.getElementById('cn-api-path').value.trim(),
+            apiKeyEnv: document.getElementById('cn-api-env').value.trim()
+          };
+        } else if (type === 'website') {
+          settings = { url: document.getElementById('cn-web-url').value.trim() };
+        } else if (type === 'csv') {
+          const fp = document.getElementById('cn-file-path').value.trim();
+          const inline = document.getElementById('cn-inline-text').value;
+          settings = fp ? { filePath: fp } : { csvText: inline };
+        } else if (type === 'docs') {
+          const fp = document.getElementById('cn-file-path').value.trim();
+          const inline = document.getElementById('cn-inline-text').value;
+          settings = fp ? { filePath: fp } : { text: inline };
+        } else if (type === 'json') {
+          const fp = document.getElementById('cn-file-path').value.trim();
+          settings = { filePath: fp };
+        }
+
         await api('/api/admin/connectors', {
           method: 'POST',
           body: JSON.stringify({
             configId: activeBiz,
             name: document.getElementById('cn-name').value.trim(),
-            type: document.getElementById('cn-type').value,
+            type,
             capability: document.getElementById('cn-cap').value,
             allowedFields: document.getElementById('cn-fields').value.split(',').map(s => s.trim()).filter(Boolean),
             requiresCustomerAuth: document.getElementById('cn-auth').checked,
+            customerIdField: document.getElementById('cn-cid-field').value.trim(),
             settings
           })
         });

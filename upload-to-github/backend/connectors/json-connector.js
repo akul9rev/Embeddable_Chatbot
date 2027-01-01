@@ -6,6 +6,32 @@ const { BaseConnector, tokenizeSimple, projectRecord } = require('./base-connect
 
 const ALLOWED_DATA_ROOT = path.resolve(__dirname, '..', '..', 'data');
 
+const NOISE_WORDS = new Set([
+  'under', 'below', 'less', 'than', 'above', 'over', 'more', 'between', 'within', 'upto', 'max', 'min',
+  'price', 'prices', 'cost', 'how', 'much', 'show', 'find', 'have', 'has', 'what', 'which', 'when',
+  'where', 'who', 'with', 'your', 'only', 'please', 'plz', 'pls', 'give', 'list', 'get', 'tell',
+  'all', 'any', 'are', 'you', 'can', 'for', 'the', 'and', 'but', 'from', 'about', 'that', 'this',
+  'item', 'items', 'product', 'products', 'dish', 'dishes', 'food', 'menu', 'option', 'options',
+  'stock', 'inventory', 'available', 'availability', 'left', 'out', 'inr', 'usd', 'rs', 'rupees',
+  'cheapest', 'cheap', 'lowest', 'affordable', 'expensive', 'priciest', 'highest', 'most', 'least',
+  'sort', 'sorted', 'order', 'compare', 'excluding', 'exclude', 'without', 'except', 'not',
+  'vegan', 'vegetarian', 'veg', 'non', 'gluten', 'free', 'slot', 'slots', 'appointment', 'appointments',
+  'tomorrow', 'today', 'mein', 'hain', 'hai', 'kya', 'ke', 'andar', 'se', 'kam', 'dikhao', 'batao'
+]);
+
+const KNOWN_CATEGORY_ALIASES = {
+  jacket: 'jacket', jackets: 'jacket',
+  coat: 'outerwear', coats: 'outerwear', outerwear: 'outerwear',
+  tee: 'essentials', tees: 'essentials', tshirt: 'essentials', tshirts: 'essentials', shirt: 'essentials', shirts: 'essentials',
+  trouser: 'trousers', trousers: 'trousers', pant: 'trousers', pants: 'trousers',
+  knit: 'knitwear', knits: 'knitwear', knitwear: 'knitwear', sweater: 'knitwear', sweaters: 'knitwear',
+  bag: 'accessories', bags: 'accessories', tote: 'accessories', totes: 'accessories', accessories: 'accessories', jewelry: 'accessories',
+  main: 'mains', mains: 'mains', entree: 'mains', entrees: 'mains',
+  starter: 'starters', starters: 'starters', appetizer: 'starters', appetizers: 'starters',
+  drink: 'drinks', drinks: 'drinks', beverage: 'drinks', beverages: 'drinks', coffee: 'drinks', chai: 'drinks',
+  dessert: 'desserts', desserts: 'desserts'
+};
+
 function resolveSafeLocalPath(filePath) {
   const resolved = path.resolve(ALLOWED_DATA_ROOT, String(filePath || ''));
   if (!resolved.startsWith(ALLOWED_DATA_ROOT + path.sep)) {
@@ -22,6 +48,45 @@ function parsePriceValue(value) {
   return Number.isFinite(n) ? n : null;
 }
 
+function singularize(word) {
+  const w = String(word || '').toLowerCase();
+  if (w.length <= 3) return w;
+  if (w.endsWith('ies')) return w.slice(0, -3) + 'y';
+  if (w.endsWith('es') && /(ches|shes|xes|sses)$/.test(w)) return w.slice(0, -2);
+  if (w.endsWith('s') && !w.endsWith('ss')) return w.slice(0, -1);
+  return w;
+}
+
+function matchesCategoryText(recordCat, requestedCat) {
+  const rc = String(recordCat || '').toLowerCase();
+  const q = String(requestedCat || '').toLowerCase();
+  if (!rc || !q) return false;
+  const canonical = KNOWN_CATEGORY_ALIASES[q] || q;
+  return (
+    rc.includes(canonical) ||
+    rc.includes(q) ||
+    singularize(rc) === singularize(q) ||
+    singularize(rc) === singularize(canonical)
+  );
+}
+
+function extractProductTypeTokens(text) {
+  const cleaned = String(text || '')
+    .replace(/,/g, '')
+    .replace(/\b(?:exclude|excluding|without|except|no)\s+[a-z]+/gi, ' ');
+  return tokenizeSimple(cleaned)
+    .map(t => t.replace(/['’]s\b/g, ''))
+    .filter(t => t.length >= 3 && !/^\d+$/.test(t) && !NOISE_WORDS.has(t));
+}
+
+function isInStockRecord(r) {
+  if (typeof r.inStock === 'boolean') return r.inStock;
+  if (typeof r.available === 'boolean') return r.available;
+  if (typeof r.stock === 'number') return r.stock > 0;
+  if (typeof r.quantity === 'number') return r.quantity > 0;
+  return true;
+}
+
 function filterRecords(records, params = {}, connector, context = {}) {
   let rows = records.slice();
 
@@ -32,7 +97,7 @@ function filterRecords(records, params = {}, connector, context = {}) {
     rows = rows.filter(r => String(r[cidField] || '') === targetCustomer);
   }
 
-  // Exact lookup (SKU / Order ID)
+  // Exact lookups (SKU / Order ID)
   if (params.sku) {
     const sku = String(params.sku).trim().toLowerCase();
     rows = rows.filter(r => String(r.sku || r.id || '').toLowerCase() === sku);
@@ -42,10 +107,24 @@ function filterRecords(records, params = {}, connector, context = {}) {
     rows = rows.filter(r => String(r.orderId || r.id || '').toLowerCase() === oid);
   }
 
-  // Category filter
+  // Explicit category include filter (strict!)
   if (params.category) {
-    const cat = String(params.category).trim().toLowerCase();
-    rows = rows.filter(r => String(r.category || '').toLowerCase().includes(cat));
+    const reqCat = String(params.category).trim().toLowerCase();
+    rows = rows.filter(r => {
+      if (matchesCategoryText(r.category, reqCat)) return true;
+      // Also allow matching product name if category field uses a broader label (e.g. "coat" in outerwear)
+      const nameLow = String(r.name || r.dish || '').toLowerCase();
+      return nameLow.includes(reqCat) || nameLow.includes(singularize(reqCat));
+    });
+  }
+
+  // Explicit category exclude filter (e.g. "exclude drinks")
+  if (params.excludeCategory) {
+    const exList = Array.isArray(params.excludeCategory) ? params.excludeCategory : [params.excludeCategory];
+    for (const ex of exList) {
+      if (!ex) continue;
+      rows = rows.filter(r => !matchesCategoryText(r.category, ex));
+    }
   }
 
   // Dietary filter (restaurant menus)
@@ -65,14 +144,14 @@ function filterRecords(records, params = {}, connector, context = {}) {
   }
 
   // Budget / price range filters
-  if (Number.isFinite(Number(params.maxPrice)) && params.maxPrice !== null && params.maxPrice !== '') {
+  if (params.maxPrice !== null && params.maxPrice !== undefined && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice))) {
     const maxP = Number(params.maxPrice);
     rows = rows.filter(r => {
       const p = parsePriceValue(r.price);
       return p !== null && p <= maxP;
     });
   }
-  if (Number.isFinite(Number(params.minPrice)) && params.minPrice !== null && params.minPrice !== '') {
+  if (params.minPrice !== null && params.minPrice !== undefined && params.minPrice !== '' && Number.isFinite(Number(params.minPrice))) {
     const minP = Number(params.minPrice);
     rows = rows.filter(r => {
       const p = parsePriceValue(r.price);
@@ -80,39 +159,61 @@ function filterRecords(records, params = {}, connector, context = {}) {
     });
   }
 
-  // Inventory filter
+  // Inventory / availability filter
   if (params.inStockOnly) {
-    rows = rows.filter(r => {
-      if (typeof r.inStock === 'boolean') return r.inStock;
-      if (typeof r.available === 'boolean') return r.available;
-      if (typeof r.stock === 'number') return r.stock > 0;
-      if (typeof r.quantity === 'number') return r.quantity > 0;
-      return true;
-    });
+    rows = rows.filter(isInStockRecord);
   }
 
-  // Keyword relevance scoring
-  const queryTokens = tokenizeSimple(params.query || '').filter(
-    t => !['under', 'below', 'less', 'than', 'above', 'over', 'between', 'price', 'show', 'find', 'have', 'what', 'with', 'your', 'menu', 'stock', 'available', 'item', 'items', 'product', 'products', 'dish', 'dishes', 'order', 'slot', 'slots', 'for', 'the', 'and', 'any', 'are', 'you', 'can', 'get', 'list', 'give', 'me', 'all', 'inr', 'usd', 'rs'].includes(t)
-  );
-
+  // Strict semantic keyword matching — NEVER silently drop unmatched product terms!
+  const queryTokens = extractProductTypeTokens(params.query || '');
   if (queryTokens.length > 0) {
     const scored = rows.map(r => {
-      const hay = JSON.stringify(projectRecord(r, connector.allowedFields)).toLowerCase();
+      const nameLow = String(r.name || r.dish || r.service || '').toLowerCase();
+      const catLow = String(r.category || '').toLowerCase();
+      const descLow = String(r.description || '').toLowerCase();
+      const skuLow = String(r.sku || r.orderId || '').toLowerCase();
+      const wordSet = new Set(
+        tokenizeSimple(`${nameLow} ${catLow} ${descLow} ${skuLow}`).flatMap(w => [w, singularize(w)])
+      );
+
       let score = 0;
-      for (const t of queryTokens) {
-        if (hay.includes(t)) score += 2;
-        else if (t.length >= 4 && hay.includes(t.slice(0, 4))) score += 1;
+      let tokenHits = 0;
+      for (const tok of queryTokens) {
+        const sTok = singularize(tok);
+        const alias = KNOWN_CATEGORY_ALIASES[tok];
+        if (nameLow.includes(tok) || nameLow.includes(sTok)) {
+          score += 4;
+          tokenHits += 1;
+        } else if (catLow.includes(tok) || catLow.includes(sTok) || (alias && catLow.includes(alias))) {
+          score += 3;
+          tokenHits += 1;
+        } else if (skuLow === tok) {
+          score += 6;
+          tokenHits += 1;
+        } else if (wordSet.has(tok) || wordSet.has(sTok)) {
+          score += 1.5;
+          tokenHits += 1;
+        }
       }
-      return { r, score };
+      return { r, score, tokenHits };
     });
-    const matched = scored.filter(s => s.score > 0).sort((a, b) => b.score - a.score);
-    // Keep filtered rows if a structured filter (price/dietary/date) already narrowed them down
-    if (matched.length > 0) {
-      rows = matched.map(s => s.r);
-    } else if (!params.maxPrice && !params.minPrice && !params.category && !params.dietary && !params.date && !params.orderId && !params.sku) {
-      rows = [];
-    }
+
+    const matched = scored
+      .filter(s => s.tokenHits > 0 && s.score >= 1.5)
+      .sort((a, b) => b.score - a.score);
+
+    // STRICT FIX: If user asked for a specific item/type (e.g. "shoes", "jackets")
+    // and ZERO rows matched, return [] instead of unrelated price-matched items!
+    rows = matched.map(s => s.r);
+  }
+
+  // Deterministic sorting (cheapest, most expensive, highest rated)
+  if (params.sortBy === 'price_asc') {
+    rows = rows.slice().sort((a, b) => (parsePriceValue(a.price) ?? Infinity) - (parsePriceValue(b.price) ?? Infinity));
+  } else if (params.sortBy === 'price_desc') {
+    rows = rows.slice().sort((a, b) => (parsePriceValue(b.price) ?? -Infinity) - (parsePriceValue(a.price) ?? -Infinity));
+  } else if (params.sortBy === 'rating_desc') {
+    rows = rows.slice().sort((a, b) => (Number(b.rating) || 0) - (Number(a.rating) || 0));
   }
 
   const limit = Math.min(20, Math.max(1, Number(params.limit) || 6));
@@ -126,9 +227,7 @@ class JsonConnector extends BaseConnector {
   }
 
   loadRecords() {
-    if (Array.isArray(this.settings.records)) {
-      return this.settings.records;
-    }
+    if (Array.isArray(this.settings.records)) return this.settings.records;
     if (this.settings.filePath) {
       const safePath = resolveSafeLocalPath(this.settings.filePath);
       if (!fs.existsSync(safePath)) throw new Error('JSON dataset file not found.');
@@ -146,11 +245,7 @@ class JsonConnector extends BaseConnector {
     const start = Date.now();
     try {
       const rows = this.loadRecords();
-      return {
-        ok: true,
-        latencyMs: Date.now() - start,
-        summary: `Connected — ${rows.length} structured JSON record(s) readable.`
-      };
+      return { ok: true, latencyMs: Date.now() - start, summary: `Connected — ${rows.length} structured JSON record(s) readable.` };
     } catch (err) {
       return { ok: false, latencyMs: Date.now() - start, error: err.message };
     }
@@ -180,5 +275,8 @@ module.exports = {
   filterRecords,
   resolveSafeLocalPath,
   parsePriceValue,
+  singularize,
+  extractProductTypeTokens,
+  KNOWN_CATEGORY_ALIASES,
   ALLOWED_DATA_ROOT
 };
