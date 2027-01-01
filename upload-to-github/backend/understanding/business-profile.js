@@ -17,6 +17,28 @@ const DEFAULT_PROFILE_DIR = path.join(__dirname, '..', '..', 'data', 'store', 'p
 class BusinessProfileStore {
   constructor(options = {}) {
     this.dir = options.dir || DEFAULT_PROFILE_DIR;
+    this.storage = options.storage || null;
+  }
+
+  async getAsync(configId) {
+    if (this.storage) return this.storage.getBusinessProfile(configId);
+    return this.get(configId);
+  }
+
+  async saveAsync(configId, profileData, note = 'Updated profile') {
+    if (this.storage?.mode === 'postgres') {
+      const existing = await this.storage.getBusinessProfile(configId);
+      const nextVersion = existing ? (Number(existing.version) || 1) + 1 : 1;
+      const base = this.createDefaultProfile(configId, profileData);
+      const saved = {
+        ...base,
+        version: nextVersion,
+        note: String(note || '').slice(0, 120),
+        updatedAt: new Date().toISOString()
+      };
+      return this.storage.saveBusinessProfile(configId, saved);
+    }
+    return this.save(configId, profileData, note);
   }
 
   profilePath(configId) {

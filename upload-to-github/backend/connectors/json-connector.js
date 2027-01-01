@@ -209,9 +209,10 @@ function filterRecords(records, params = {}, connector, context = {}) {
   }
   if (params.minPrice !== null && params.minPrice !== undefined && params.minPrice !== '' && Number.isFinite(Number(params.minPrice))) {
     const minP = Number(params.minPrice);
+    const inclusive = params.minPriceInclusive !== false;
     rows = rows.filter(r => {
       const p = parsePriceValue(r.price);
-      return p !== null && p >= minP;
+      return p !== null && (inclusive ? p >= minP : p > minP);
     });
   }
 

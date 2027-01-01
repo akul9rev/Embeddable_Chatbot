@@ -50,6 +50,18 @@ class ConnectorRegistry {
   constructor(options = {}) {
     this.connectorsFile = options.connectorsFile || CONNECTORS_FILE;
     this.seedFile = options.seedFile || DEMO_CONNECTORS_FILE;
+    this.storage = options.storage || null;
+    this.memoryCache = null; // hydrated from durable DB when storage.mode === 'postgres'
+  }
+
+  attachStorage(storage) {
+    this.storage = storage;
+  }
+
+  async hydrateFromStorage() {
+    if (!this.storage) return;
+    const defs = await this.storage.listConnectorDefs();
+    this.memoryCache = Array.isArray(defs) ? defs : [];
   }
 
   loadSeedDefs() {
@@ -58,6 +70,9 @@ class ConnectorRegistry {
   }
 
   loadCustomDefs() {
+    if (this.storage?.mode === 'postgres' && Array.isArray(this.memoryCache)) {
+      return this.memoryCache;
+    }
     const custom = readJsonSafe(this.connectorsFile, []);
     return Array.isArray(custom) ? custom : [];
   }
@@ -71,7 +86,12 @@ class ConnectorRegistry {
       const cid = String(configId).toLowerCase();
       list = list.filter(d => String(d.configId || '').toLowerCase() === cid);
     }
-    return list;
+    // Authoritative ordering: explicit priority DESC, then newest updatedAt DESC
+    return list.sort((a, b) => {
+      const pDiff = (Number(b.priority) || 0) - (Number(a.priority) || 0);
+      if (pDiff !== 0) return pDiff;
+      return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+    });
   }
 
   getConnectorsForConfig(configId, { enabledOnly = true } = {}) {
@@ -108,11 +128,14 @@ class ConnectorRegistry {
       id,
       configId: String(rawDef.configId || 'default').toLowerCase(),
       name: String(rawDef.name || `${type} connector`).trim().slice(0, 80),
+      sourceKey: String(rawDef.sourceKey || '').trim(),
       type,
       capability: String(rawDef.capability || 'general').toLowerCase(),
       description: String(rawDef.description || '').slice(0, 240),
       enabled: rawDef.enabled !== false,
       readOnly: true, // Enforced read-only by default
+      priority: Number.isFinite(Number(rawDef.priority)) ? Number(rawDef.priority) : 0,
+      version: Math.max(1, Number(rawDef.version) || 1),
       requiresCustomerAuth: Boolean(rawDef.requiresCustomerAuth),
       customerIdField: String(rawDef.customerIdField || '').trim(),
       allowedFields: Array.isArray(rawDef.allowedFields) ? rawDef.allowedFields.map(String) : [],
@@ -127,16 +150,66 @@ class ConnectorRegistry {
     const idx = list.findIndex(d => d.id === id);
     if (idx === -1) list.push(clean);
     else list[idx] = clean;
-    writeJsonAtomic(this.connectorsFile, list);
+    if (Array.isArray(this.memoryCache)) this.memoryCache = list;
+    if (this.storage?.mode !== 'postgres') {
+      writeJsonAtomic(this.connectorsFile, list);
+    }
     return instantiateConnector(clean).toPublicSummary();
+  }
+
+  async saveConnectorAsync(rawDef) {
+    const type = String(rawDef.type || '').toLowerCase();
+    if (!SUPPORTED_IMPLEMENTED_TYPES.has(type)) {
+      throw new Error(`Connector type "${type}" is planned but not yet implemented.`);
+    }
+    const id = String(rawDef.id || `conn_${crypto.randomBytes(5).toString('hex')}`).trim();
+    const clean = {
+      id,
+      configId: String(rawDef.configId || 'default').toLowerCase(),
+      name: String(rawDef.name || `${type} connector`).trim().slice(0, 80),
+      sourceKey: String(rawDef.sourceKey || '').trim(),
+      type,
+      capability: String(rawDef.capability || 'general').toLowerCase(),
+      description: String(rawDef.description || '').slice(0, 240),
+      enabled: rawDef.enabled !== false,
+      readOnly: true,
+      priority: Number.isFinite(Number(rawDef.priority)) ? Number(rawDef.priority) : 0,
+      version: Math.max(1, Number(rawDef.version) || 1),
+      requiresCustomerAuth: Boolean(rawDef.requiresCustomerAuth),
+      customerIdField: String(rawDef.customerIdField || '').trim(),
+      allowedFields: Array.isArray(rawDef.allowedFields) ? rawDef.allowedFields.map(String) : [],
+      settings: rawDef.settings && typeof rawDef.settings === 'object' ? rawDef.settings : {},
+      updatedAt: new Date().toISOString()
+    };
+
+    instantiateConnector(clean);
+
+    if (this.storage) {
+      await this.storage.saveConnectorDef(clean);
+      await this.hydrateFromStorage();
+      return instantiateConnector(clean).toPublicSummary();
+    }
+    return this.saveConnector(clean);
   }
 
   deleteConnector(connectorId) {
     const list = this.loadCustomDefs();
     const next = list.filter(d => d.id !== connectorId);
     if (next.length === list.length) return false;
-    writeJsonAtomic(this.connectorsFile, next);
+    if (Array.isArray(this.memoryCache)) this.memoryCache = next;
+    if (this.storage?.mode !== 'postgres') {
+      writeJsonAtomic(this.connectorsFile, next);
+    }
     return true;
+  }
+
+  async deleteConnectorAsync(connectorId) {
+    if (this.storage) {
+      const ok = await this.storage.deleteConnectorDef(connectorId);
+      await this.hydrateFromStorage();
+      return ok;
+    }
+    return this.deleteConnector(connectorId);
   }
 
   listSupportedTypes() {

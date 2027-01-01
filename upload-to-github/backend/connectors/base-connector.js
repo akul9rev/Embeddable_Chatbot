@@ -57,6 +57,10 @@ class BaseConnector {
     this.requiresCustomerAuth = Boolean(def.requiresCustomerAuth);
     this.customerIdField = String(def.customerIdField || '').trim();
     this.allowedFields = Array.isArray(def.allowedFields) ? def.allowedFields.map(String) : [];
+    this.priority = Number.isFinite(Number(def.priority)) ? Number(def.priority) : 0;
+    this.version = Math.max(1, Number(def.version) || 1);
+    this.sourceKey = String(def.sourceKey || '').trim();
+    this.updatedAt = def.updatedAt || null;
     this.settings = def.settings && typeof def.settings === 'object' ? def.settings : {};
   }
 
@@ -98,7 +102,11 @@ class BaseConnector {
       enabled: this.enabled,
       readOnly: this.readOnly,
       requiresCustomerAuth: this.requiresCustomerAuth,
-      allowedFields: this.allowedFields
+      allowedFields: this.allowedFields,
+      priority: this.priority,
+      version: this.version,
+      sourceKey: this.sourceKey || undefined,
+      updatedAt: this.updatedAt || undefined
     };
   }
 }

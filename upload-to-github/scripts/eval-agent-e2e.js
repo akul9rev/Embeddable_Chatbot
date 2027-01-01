@@ -29,11 +29,11 @@ const SCENARIOS = [
   { id: 'rev_05', biz: 'noir-vogue', sid: 's_shoe', q: 'Do you have shoes under ₹3,000?', must: ['couldn\'t find', 'shoe'], mustNot: ['Heavyweight Organic Tee', 'Merino Rib Knit'] },
   { id: 'rev_06', biz: 'noir-vogue', sid: 's_chp', q: 'Show me the cheapest product', must: ['Heavyweight Organic Tee', '1,499'] },
   { id: 'rev_07', biz: 'noir-vogue', sid: 's_tote', q: 'How much is the Minimal Leather Tote?', must: ['Minimal Leather Tote', '2,499'] },
-  { id: 'rev_08', biz: 'spice-garden', sid: 'eval_veg_01', q: 'Show vegan dishes under ₹450', must: ['Malabar Coconut Curry', 'Charred Cauliflower Bowl', 'Cardamom Cold Brew'] },
+  { id: 'rev_08', biz: 'spice-garden', sid: 'eval_veg_01', q: 'Show vegan dishes under ₹450', must: ['Malabar Coconut Curry', 'Charred Cauliflower Bowl'], mustNot: ['Cardamom Cold Brew'] },
   { id: 'rev_09', biz: 'spice-garden', sid: 'eval_veg_01', q: 'Only mains please', must: ['Malabar Coconut Curry', 'Charred Cauliflower Bowl'], mustNot: ['Cardamom Cold Brew', 'Masala Chai'] },
   { id: 'rev_10', biz: 'spice-garden', sid: 's_vm', q: 'Show vegan mains under ₹400', must: ['Charred Cauliflower Bowl'], mustNot: ['Cardamom Cold Brew', 'Malabar Coconut Curry'] },
   { id: 'rev_11', biz: 'spice-garden', sid: 's_v150', q: 'Vegan food under ₹150?', must: ['couldn\'t find'] },
-  { id: 'rev_12', biz: 'spice-garden', sid: 's_vchp', q: 'What is your cheapest vegan dish?', must: ['cheapest', 'Cardamom Cold Brew', '220'] },
+  { id: 'rev_12', biz: 'spice-garden', sid: 's_vchp', q: 'What is your cheapest vegan dish?', must: ['cheapest', 'Charred Cauliflower Bowl', '380'], mustNot: ['Cardamom Cold Brew'] },
 
   // Extra reasoning & multi-turn scenarios
   { id: 'ext_01', biz: 'noir-vogue', sid: 's_exp', q: 'What is your most expensive product?', must: ['Double-Breasted Wool Coat', '7,999'] },

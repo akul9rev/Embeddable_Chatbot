@@ -44,7 +44,8 @@ function buildQueryPlan(message, prevState = null, options = {}) {
 
   let minPrice = entities.minPrice;
   let maxPrice = entities.maxPrice;
-  let maxPriceInclusive = entities.maxPriceInclusive;
+  let minPriceInclusive = entities.minPriceInclusive !== false;
+  let maxPriceInclusive = entities.maxPriceInclusive !== false;
 
   if (entities.asksCheaper && isFollowUp && prevState?.lastRecords?.length > 0) {
     const lowestShown = Math.min(...prevState.lastRecords.map(r => Number(r.price)).filter(Number.isFinite));
@@ -61,9 +62,14 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     maxPrice = null;
   }
 
+  const isFoodDishAsk = /\b(dish|dishes|food|meal|meals|khana)\b/i.test(entities.normalized)
+    && !/\b(drink|drinks|beverage|beverages|coffee|chai|tea)\b/i.test(entities.normalized);
   const excludeCategory = entities.excludeCategory.length
     ? [...new Set([...(isFollowUp ? (prevState.excludeCategory || []) : []), ...entities.excludeCategory])]
     : (isFollowUp ? (prevState.excludeCategory || []) : []);
+  if (isFoodDishAsk && !category && !excludeCategory.includes('drinks')) {
+    excludeCategory.push('drinks');
+  }
 
   const excludeKeywords = entities.excludeKeywords.length
     ? [...new Set([...(isFollowUp ? (prevState.excludeKeywords || []) : []), ...entities.excludeKeywords])]
@@ -114,6 +120,7 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     date: entities.date || null,
     minPrice,
     maxPrice,
+    minPriceInclusive,
     maxPriceInclusive,
     currency: entities.currency,
     inStockOnly,
@@ -141,6 +148,8 @@ function toConnectorParams(plan) {
     date: plan.date || undefined,
     minPrice: plan.minPrice,
     maxPrice: plan.maxPrice,
+    minPriceInclusive: plan.minPriceInclusive,
+    maxPriceInclusive: plan.maxPriceInclusive,
     maxPriceInclusive: plan.maxPriceInclusive,
     inStockOnly: Boolean(plan.inStockOnly),
     sortBy: plan.sortBy || undefined,

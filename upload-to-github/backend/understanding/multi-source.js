@@ -38,7 +38,7 @@ function composeMultiSourceSupplement({ message, config = {}, existingText = '',
     const map = { small: 'S', medium: 'M', large: 'L' };
     const code = map[sizeMatch[1].toLowerCase()] || sizeMatch[1].toUpperCase();
     const hasSize = record.sizes.map(s => String(s).toUpperCase()).includes(code);
-    if (!new RegExp(`size\\s+${code}\\b`, 'i').test(existingText)) {
+    if (!new RegExp(`size\\s+\\*{0,2}${code}\\*{0,2}\\b|isn't listed|is listed`, 'i').test(existingText)) {
       extraParts.unshift(
         hasSize
           ? `Size **${code}** is listed as available (sizes: ${record.sizes.join(', ')}).`

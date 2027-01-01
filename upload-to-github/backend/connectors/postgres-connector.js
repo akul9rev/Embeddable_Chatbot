@@ -102,7 +102,8 @@ class PostgresConnector extends BaseConnector {
       const maxP = Number(params.maxPrice);
       if (Number.isFinite(maxP)) {
         const col = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
-        where.push(`${quoteIdent(col)} <= ${pushParam(maxP)}`);
+        const op = params.maxPriceInclusive === false ? '<' : '<=';
+        where.push(`${quoteIdent(col)} ${op} ${pushParam(maxP)}`);
       }
     }
 
@@ -110,7 +111,8 @@ class PostgresConnector extends BaseConnector {
       const minP = Number(params.minPrice);
       if (Number.isFinite(minP)) {
         const col = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
-        where.push(`${quoteIdent(col)} >= ${pushParam(minP)}`);
+        const op = params.minPriceInclusive === false ? '>' : '>=';
+        where.push(`${quoteIdent(col)} ${op} ${pushParam(minP)}`);
       }
     }
 

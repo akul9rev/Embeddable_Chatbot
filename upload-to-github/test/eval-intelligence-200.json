@@ -313,8 +313,8 @@
     "mode": "json",
     "message": "What is the cheapest vegan dish?",
     "mustContainAll": [
-      "Cardamom Cold Brew",
-      "220"
+      "Charred Cauliflower Bowl",
+      "380"
     ]
   },
   {
@@ -1121,6 +1121,9 @@
     "mode": "json",
     "message": "Show vegan dishes under ₹500",
     "mustContainAll": [
+      "Malabar Coconut Curry"
+    ],
+    "mustNotContain": [
       "Cardamom Cold Brew"
     ]
   },
@@ -1980,8 +1983,8 @@
     "mode": "json",
     "message": "Sabse sasta vegan dish kaunsa hai?",
     "mustContainAll": [
-      "Cardamom Cold Brew",
-      "220"
+      "Charred Cauliflower Bowl",
+      "380"
     ]
   },
   {
@@ -2088,7 +2091,7 @@
     "mode": "json",
     "message": "cheepest vegan dish",
     "mustContainAll": [
-      "Cardamom Cold Brew"
+      "Charred Cauliflower Bowl"
     ]
   },
   {

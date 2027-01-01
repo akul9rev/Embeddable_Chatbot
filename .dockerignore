@@ -1,0 +1,17 @@
+node_modules
+**/node_modules
+.git
+.gitignore
+.env
+**/.env
+*.log
+upload-to-github/data/store
+upload-to-github/data/leads.json
+upload-to-github/data/models
+upload-to-github/data/*.tmp
+project_ss.png
+docs
+skills
+test
+**/test
+*.md

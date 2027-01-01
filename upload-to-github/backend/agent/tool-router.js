@@ -12,6 +12,8 @@ const { extractPriceBounds, extractDietary, extractCategory, extractExcludeCateg
 const { isFollowUpRefinement } = require('../intelligence/intent-classifier');
 const { buildQueryPlan, toConnectorParams } = require('../intelligence/query-planner');
 const { resolveReferencedProduct } = require('../intelligence/conversation-state');
+const { resolveAuthoritativeSources } = require('../understanding/source-priority');
+const { queryRelationalCatalog } = require('../understanding/relationship-resolver');
 const {
   composeRecordsReply,
   composeCountReply,
@@ -21,20 +23,39 @@ const {
 } = require('../intelligence/response-composer');
 
 /**
+ * Selects authoritative connector(s) for a capability ordered by explicit
+ * priority DESC and newest updatedAt DESC (replaces brittle `conns[0]`).
+ */
+function pickByPriority(connectors, topic, fallbackCap) {
+  const ranked = resolveAuthoritativeSources(topic, connectors).sources;
+  const filtered = fallbackCap ? ranked.filter(c => c.capability === fallbackCap) : ranked;
+  return filtered.sort((a, b) => {
+    const pDiff = (Number(b.priority) || 0) - (Number(a.priority) || 0);
+    if (pDiff !== 0) return pDiff;
+    return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+  });
+}
+
+/**
  * Finds exact product/dish names (or SKU) mentioned inside the user's message across connectors.
  */
 async function findMentionedProducts(plan, connectors, context) {
-  const candidates = connectors.filter(c => c.enabled && (c.capability === 'products' || c.capability === 'menu'));
+  const candidates = connectors
+    .filter(c => c.enabled && (c.capability === 'products' || c.capability === 'menu'))
+    .sort((a, b) => ((Number(b.priority) || 0) - (Number(a.priority) || 0)) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   const lowerText = plan.normalized.toLowerCase();
   const found = [];
+  const seenNames = new Set();
 
   for (const conn of candidates) {
-    const res = await conn.query({ limit: 20 }, context);
+    const res = await conn.query({ limit: 50 }, context);
     if (!res.ok) continue;
     for (const rec of res.records || []) {
       const name = String(rec.name || rec.dish || '').toLowerCase();
       const sku = String(rec.sku || '').toUpperCase();
+      if (name && seenNames.has(name)) continue;
       if ((plan.sku && sku && sku === plan.sku) || (name.length >= 4 && lowerText.includes(name))) {
+        seenNames.add(name);
         found.push({ rec, conn });
       }
     }
@@ -49,7 +70,14 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
   if (!connectors.length) return null;
   const prevState = context.conversationState || context.lastQueryState || null;
   const plan = buildQueryPlan(message, prevState);
-  const byCap = cap => connectors.filter(c => c.capability === cap && c.enabled);
+  const byCap = cap => {
+    const topicMap = { products: 'prices', menu: 'prices', orders: 'orders', appointments: 'appointments', docs: 'docs', variants: 'inventory' };
+    const authList = pickByPriority(connectors, topicMap[cap] || cap, cap);
+    if (authList.length) return authList;
+    return connectors
+      .filter(c => c.capability === cap && c.enabled)
+      .sort((a, b) => ((Number(b.priority) || 0) - (Number(a.priority) || 0)) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  };
 
   // Handle explicit "start over" filter reset
   if (plan.asksReset) {
@@ -377,7 +405,36 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     }
   }
 
-  // 8. Products: budget, category, sorting, cheapest/most expensive, count, colours, sizes, inventory
+  // 8. Relational Variant Connectors (strict variant-level atomicity via relationship-resolver!)
+  const variantConns = byCap('variants');
+  if (variantConns.length && (plan.color || plan.size || plan.brand) && ['product_search', 'inventory', 'attribute_check'].includes(plan.intent)) {
+    const vc = variantConns[0];
+    const dataset = vc.settings?.dataset || (typeof vc.loadRecords === 'function' ? vc.settings?.records : null);
+    if (dataset && Array.isArray(dataset.products) && Array.isArray(dataset.variants)) {
+      const matched = queryRelationalCatalog(dataset, {
+        category: plan.category,
+        brand: plan.brand,
+        color: plan.color,
+        size: plan.size,
+        minPrice: plan.minPrice,
+        maxPrice: plan.maxPrice,
+        inStockOnly: plan.inStockOnly
+      });
+      const composed = composeRecordsReply(matched, { ...plan, capability: 'products' }, { intentLabel: 'matching variants' });
+      return {
+        handled: true,
+        answer: composed.text,
+        cards: composed.cards,
+        toolUsed: vc.id,
+        records: matched,
+        sources: [{ label: vc.name, type: vc.type }],
+        matched: true,
+        intent: 'products_relational'
+      };
+    }
+  }
+
+  // 9. Products: budget, category, sorting, cheapest/most expensive, count, colours, sizes, inventory
   if (['product_search', 'product_price', 'inventory', 'count'].includes(plan.intent) || (plan.asksStock && byCap('products').length)) {
     const prodConns = byCap('products');
     if (prodConns.length) {

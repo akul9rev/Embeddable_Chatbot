@@ -72,11 +72,14 @@ function describeSingleProductNatural(r, lang = 'en') {
 
   if (price) {
     parts.push(`Our **${name}** is **${price}**${stockClause}.`);
+  } else if (stockClause) {
+    const cleanStock = stockClause.replace(/^\s*and\s+/, '');
+    parts.push(`The **${name}** is ${cleanStock}, but its price hasn't been provided yet. Would you like to contact the store?`);
   } else {
-    parts.push(`**${name}** is${stockClause || ' listed in our catalog'}.`);
+    parts.push(`The **${name}** is listed in our catalog, though its price hasn't been provided yet.`);
   }
 
-  if (r.description) parts.push(r.description);
+  if (r.description) parts.push(String(r.description).replace(/\.+$/, '') + '.');
   const follow = [];
   if (Array.isArray(r.sizes) && r.sizes.length && r.sizes[0] !== 'One Size') follow.push(`available sizes (${r.sizes.join(', ')})`);
   if (Array.isArray(r.colors) && r.colors.length) follow.push(`listed colours (${r.colors.join(', ')})`);
@@ -229,7 +232,7 @@ function composeRecordsReply(records = [], plan, options = {}) {
     const price = formatMoney(top.price, top.currency);
     const qual = [plan.dietary, plan.category].filter(Boolean).join(' ');
     const subject = qual ? `${plan.superlative} ${qual} option` : `${plan.superlative} option`;
-    const desc = top.description ? ` — ${top.description}` : '';
+    const desc = top.description ? ` — ${String(top.description).replace(/\.+$/, '')}` : '';
     const text = isHinglishOrHindi(lang)
       ? `Sabse ${plan.superlative === 'cheapest' ? 'sasta' : 'mehenga'} option **${name}** hai${price ? ` (**${price}**)` : ''}${desc}.`
       : `Our ${subject} is **${name}**${price ? ` at **${price}**` : ''}${desc}.`;

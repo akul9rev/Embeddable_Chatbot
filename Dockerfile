@@ -5,7 +5,9 @@ COPY upload-to-github/package*.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
 COPY upload-to-github/ ./
-RUN npm run build
+RUN npm run build \
+  && mkdir -p data/store/profiles data/models \
+  && chown -R node:node /app
 
 ENV NODE_ENV=production
 ENV PORT=3000

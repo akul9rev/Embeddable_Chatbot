@@ -15,7 +15,7 @@
     "benchmark": "node scripts/benchmark.js",
     "benchmark:scale": "node scripts/benchmark-scale.js",
     "preload:model": "node scripts/preload-embeddings.js",
-    "test": "node --test test/server.test.js test/connectors.test.js test/providers.test.js test/understanding.test.js"
+    "test": "node --test test/server.test.js test/connectors.test.js test/providers.test.js test/understanding.test.js test/review-fixes.test.js"
   },
   "keywords": [
     "chatbot",

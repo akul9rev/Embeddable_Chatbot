@@ -38,7 +38,7 @@ const { discoverPostgresSchema } = require('./understanding/schema-discovery');
 const { detectSchemaChanges } = require('./understanding/schema-monitor');
 const { BUSINESS_TEMPLATES } = require('./understanding/entity-detector');
 const { compileKnowledgeProfile } = require('./understanding/knowledge-compiler');
-const { analyzeSpreadsheetCsv, buildHumanDiscoverySummary } = require('./understanding/business-discovery');
+const { analyzeSpreadsheetCsv, normalizeSpreadsheetRecords, buildHumanDiscoverySummary } = require('./understanding/business-discovery');
 
 const PACKAGE_JSON = require(path.join(__dirname, '..', 'package.json'));
 
@@ -55,8 +55,8 @@ const MAX_HISTORY_TURNS = 20;
 const MAX_SESSIONS = 2000;
 
 const storage = new StorageAdapter();
-const connectorRegistry = new ConnectorRegistry();
-const profileStore = new BusinessProfileStore();
+const connectorRegistry = new ConnectorRegistry({ storage });
+const profileStore = new BusinessProfileStore({ storage });
 const providerRegistry = new ProviderRegistry();
 const usageTracker = new UsageTracker({ dailyGlobalCap: DAILY_AI_REQUEST_CAP });
 const embeddingService = new EmbeddingService();
@@ -980,13 +980,14 @@ app.get('/api/admin/connectors', authenticateAdmin, (req, res) => {
   res.json({ success: true, count: connectors.length, connectors });
 });
 
-app.post('/api/admin/connectors', authenticateAdmin, (req, res) => {
+app.post('/api/admin/connectors', authenticateAdmin, async (req, res) => {
   try {
     const configId = sanitizeConfigId(req.body?.configId || 'default');
     if (!canAccessConfig(req.auth, configId)) {
       return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
     }
-    const saved = connectorRegistry.saveConnector({ ...req.body, configId });
+    const saved = await connectorRegistry.saveConnectorAsync({ ...req.body, configId });
+    hybridRetriever.queryCache.invalidatePrefix(`${configId}::`);
     res.status(201).json({ success: true, connector: saved });
   } catch (error) {
     res.status(400).json({ success: false, error: error.message });
@@ -1002,15 +1003,16 @@ app.post('/api/admin/connectors/:id/test', authenticateAdmin, async (req, res) =
   res.status(result.ok ? 200 : 502).json({ success: result.ok, ...result });
 });
 
-app.delete('/api/admin/connectors/:id', authenticateAdmin, (req, res) => {
+app.delete('/api/admin/connectors/:id', authenticateAdmin, async (req, res) => {
   const found = connectorRegistry.getConnectorById(req.params.id);
   if (!found || !canAccessConfig(req.auth, found.def.configId)) {
     return res.status(404).json({ success: false, error: 'Connector not found.' });
   }
-  const deleted = connectorRegistry.deleteConnector(req.params.id);
+  const deleted = await connectorRegistry.deleteConnectorAsync(req.params.id);
   if (!deleted) {
     return res.status(400).json({ success: false, error: 'Built-in demo seed connectors cannot be deleted.' });
   }
+  hybridRetriever.queryCache.invalidatePrefix(`${found.def.configId}::`);
   res.json({ success: true, deleted: true });
 });
 
@@ -1037,7 +1039,7 @@ app.get('/api/understanding/templates', authenticateAdmin, (req, res) => {
   res.json({ success: true, templates: BUSINESS_TEMPLATES });
 });
 
-app.post('/api/understanding/spreadsheet', authenticateAdmin, rateLimit, (req, res) => {
+app.post('/api/understanding/spreadsheet', authenticateAdmin, rateLimit, async (req, res) => {
   try {
     const analysis = analyzeSpreadsheetCsv(req.body?.csvText || req.body?.content || '', {
       sourceName: req.body?.sourceName || 'Uploaded Spreadsheet'
@@ -1054,39 +1056,53 @@ app.post('/api/understanding/spreadsheet', authenticateAdmin, rateLimit, (req, r
       if (!val.ok) {
         return res.status(400).json({ success: false, error: val.errors.join(' '), validation: val });
       }
-      // Build canonical normalized rows using ONLY owner-approved public columns
-      const lookup = {};
-      for (const m of userMappings) {
-        if (m.visibility === 'public' && m.confirmed !== false && m.semanticRole && m.semanticRole !== 'unknown') {
-          const target = ['selling_price', 'discounted_price', 'price_in_minor_units', 'tax_inclusive_price', 'original_price'].includes(m.semanticRole)
-            ? 'price'
-            : (m.semanticRole === 'available_stock' ? 'stock' : m.semanticRole);
-          lookup[target] = { col: m.sourceField, scale: m.minorScale || 1 };
-        }
-      }
-      const normalizedRows = allRecords.map(r => {
-        const out = { currency: analysis.currency };
-        for (const [role, info] of Object.entries(lookup)) {
-          let v = r[info.col];
-          if (role === 'price' && typeof v === 'number' && info.scale > 1) v = v / info.scale;
-          out[role] = v;
-        }
-        return out;
-      });
+      // Preserve distinct price fields & compute effective selling price safely
+      const { normalizedRows, allowedFields } = normalizeSpreadsheetRecords(allRecords, userMappings, analysis.currency);
       const capability = analysis.detectedBusinessType.primary === 'restaurant' ? 'menu'
         : analysis.detectedBusinessType.primary === 'education' ? 'courses'
           : 'products';
-      const saved = connectorRegistry.saveConnector({
-        id: `sheet_${configId}_${Date.now().toString(36)}`,
+      const sourceName = String(req.body?.sourceName || 'Spreadsheet Catalog').slice(0, 80);
+      const sourceSlug = sourceName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 36) || 'sheet';
+      const mode = String(req.body?.mode || 'replace').toLowerCase();
+      const sourceKey = `${configId}:${sourceSlug}`;
+      const existingDefs = connectorRegistry.loadAllDefs(configId);
+      const existingMatch = mode === 'replace'
+        ? existingDefs.find(d => !d.isDemoSeed && (d.sourceKey === sourceKey || String(d.name || '').toLowerCase() === sourceName.toLowerCase()))
+        : null;
+      const connectorId = existingMatch ? existingMatch.id : (mode === 'add' ? `sheet_${configId}_${sourceSlug}_${Date.now().toString(36)}` : `sheet_${configId}_${sourceSlug}`);
+      const nextVersion = existingMatch ? (Number(existingMatch.version) || 1) + 1 : 1;
+
+      const saved = await connectorRegistry.saveConnectorAsync({
+        id: connectorId,
         configId,
-        name: String(req.body?.sourceName || 'Spreadsheet Catalog').slice(0, 80),
+        name: sourceName,
+        sourceKey,
         type: 'json',
         capability,
-        description: `Imported spreadsheet (${normalizedRows.length} rows, approved public columns only).`,
-        allowedFields: Object.keys(lookup).concat(['currency']),
+        priority: Number.isFinite(Number(req.body?.priority)) ? Number(req.body.priority) : 10,
+        version: nextVersion,
+        description: `Imported spreadsheet v${nextVersion} (${normalizedRows.length} rows, approved public columns only).`,
+        allowedFields,
         settings: { records: normalizedRows }
       });
-      return res.status(201).json({ success: true, ...publicAnalysis, validation: val, savedConnector: saved });
+
+      // Invalidate retrieval cache & stale query states for this business atomically
+      hybridRetriever.queryCache.invalidatePrefix(`${configId}::`);
+      for (const s of chatSessions.values()) {
+        if (s.configId === configId) {
+          s.conversationState = null;
+          s.lastQueryState = null;
+        }
+      }
+
+      return res.status(existingMatch ? 200 : 201).json({
+        success: true,
+        ...publicAnalysis,
+        validation: val,
+        replacedExisting: Boolean(existingMatch),
+        version: nextVersion,
+        savedConnector: saved
+      });
     }
     return res.json({ success: true, ...publicAnalysis });
   } catch (error) {
@@ -1125,7 +1141,7 @@ app.get('/api/understanding/profile/:configId', authenticateAdmin, requireConfig
   const configId = sanitizeConfigId(req.params.configId);
   const config = await storage.getWidgetConfig(configId, { includeDraft: true });
   const connectors = connectorRegistry.getConnectorsForConfig(configId, { enabledOnly: true });
-  const stored = profileStore.get(configId);
+  const stored = await profileStore.getAsync(configId);
   const summary = buildHumanDiscoverySummary({ config, connectors, profile: stored });
   return res.json({ success: true, profile: stored, summary });
 });
@@ -1136,7 +1152,7 @@ app.put('/api/understanding/profile/:configId', authenticateAdmin, requireConfig
     const config = await storage.getWidgetConfig(configId, { includeDraft: true });
     const connectors = connectorRegistry.getConnectorsForConfig(configId, { enabledOnly: true });
     const compiled = compileKnowledgeProfile({ config, connectors, profile: req.body || {} });
-    const saved = profileStore.save(configId, compiled, req.body?.note || 'Saved from dashboard');
+    const saved = await profileStore.saveAsync(configId, compiled, req.body?.note || 'Saved from dashboard');
     return res.json({ success: true, profile: saved });
   } catch (error) {
     return res.status(400).json({ success: false, error: error.message });
@@ -1465,7 +1481,8 @@ app.use((req, res) => {
 if (require.main === module) {
   storage
     .init()
-    .then(() => {
+    .then(async () => {
+      await connectorRegistry.hydrateFromStorage();
       app.listen(PORT, () => {
         const aiStatus = providerRegistry.getPublicStatus();
         console.log(`Embeddable Chatbot Server v${PACKAGE_JSON.version} listening on http://localhost:${PORT}`);

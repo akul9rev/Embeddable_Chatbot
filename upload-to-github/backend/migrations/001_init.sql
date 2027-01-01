@@ -100,3 +100,23 @@ CREATE TABLE IF NOT EXISTS ec_analytics_events (
 
 CREATE INDEX IF NOT EXISTS idx_ec_analytics_config_created
   ON ec_analytics_events (config_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ec_connectors (
+  id TEXT PRIMARY KEY,
+  config_id TEXT NOT NULL,
+  source_key TEXT NOT NULL DEFAULT '',
+  version INTEGER NOT NULL DEFAULT 1,
+  priority INTEGER NOT NULL DEFAULT 0,
+  definition_json JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ec_connectors_config
+  ON ec_connectors (config_id, priority DESC, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ec_business_profiles (
+  config_id TEXT PRIMARY KEY,
+  version INTEGER NOT NULL DEFAULT 1,
+  profile_json JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

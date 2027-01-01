@@ -201,23 +201,33 @@ class AiOrchestrator {
       for (let i = 0; i < candidates.length; i += 1) {
         const provider = candidates[i];
         try {
-          let streamedAny = false;
+          const collectedEvidence = [...(toolHit?.records || [])];
+          const bufferedChunks = [];
           const result = await provider.generate({
             messages,
             systemInstruction,
             tools: defs,
-            executeTool,
+            executeTool: async (fnName, fnArgs) => {
+              const out = await executeTool(fnName, fnArgs);
+              if (Array.isArray(out?.records)) collectedEvidence.push(...out.records);
+              return out;
+            },
             signal,
             onStatus,
+            // Buffer provider chunks until FULL validation succeeds so rejected/leaked/unverified
+            // output NEVER reaches visitors and fallback text is NEVER appended to rejected partials!
             onChunk: chunk => {
-              if (chunk) {
-                streamedAny = true;
-                if (typeof onChunk === 'function') onChunk(chunk);
-              }
+              if (chunk) bufferedChunks.push(chunk);
             }
           });
 
-          const check = validateModelResponse(result.text, { configId });
+          const candidateText = String(result.text || bufferedChunks.join('')).trim();
+          const knowledgeText = retrieval.hits.map(h => h.doc.text || '').join(' ');
+          const check = validateModelResponse(candidateText, {
+            configId,
+            evidenceRecords: collectedEvidence,
+            knowledgeText
+          });
           if (check.ok) {
             this.registry.recordSuccess(provider.name);
             this.usageTracker.recordCloudCall({
@@ -226,7 +236,13 @@ class AiOrchestrator {
               inputTokens: result.usage?.inputTokens || 0,
               outputTokens: result.usage?.outputTokens || 0
             });
-            if (!streamedAny) emitTextIfStreaming(check.text);
+            if (typeof onChunk === 'function') {
+              if (bufferedChunks.length > 0 && bufferedChunks.join('').trim() === check.text) {
+                for (const piece of bufferedChunks) onChunk(piece);
+              } else {
+                onChunk(check.text);
+              }
+            }
             return {
               response: check.text,
               cards: toolHit?.cards || [],
@@ -243,8 +259,9 @@ class AiOrchestrator {
               latencyMs: Date.now() - startMs
             };
           }
-          // Invalid or leaked output — fall through without exposing text
+          // Invalid, leaked, or factually mismatched output — discard buffer cleanly & fall through!
           this.registry.recordFailure(provider.name);
+          this.usageTracker.recordProviderFailure(provider.name, configId, check.reason || 'validation_failed');
         } catch (err) {
           this.registry.recordFailure(provider.name);
           this.usageTracker.recordProviderFailure(provider.name, configId, err?.code || 'unknown');

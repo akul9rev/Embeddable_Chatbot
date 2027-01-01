@@ -69,6 +69,8 @@ function normalizeText(text) {
   const unicode = String(text || '').normalize('NFKC').trim();
   const replaced = unicode
     .replace(/\u20B9/g, '₹')
+    .replace(/\bin[-–]stock\b/gi, 'in stock')
+    .replace(/\bout[-–]of[-–]stock\b/gi, 'out of stock')
     .replace(/\s+/g, ' ');
   return replaced
     .split(' ')
@@ -112,14 +114,14 @@ function extractPriceBounds(text) {
     }
   }
 
-  // Strictly below / under / less than / cheaper than
+  // Strictly below / under / less than / cheaper than -> exclusive (<)
   const strictUnder = s.match(/(?:under|below|less\s+than|cheaper\s+than|se\s+kam)\s*(?:₹|rs\.?|\$|usd|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b/i);
   if (strictUnder) {
     maxPrice = normalizeNumberToken(strictUnder[1], strictUnder[2]);
-    maxPriceInclusive = /\bunder\s*₹?\d/.test(s) ? true : false;
+    maxPriceInclusive = false;
   }
 
-  // Inclusive up to / max / within / budget of
+  // Inclusive up to / max / within / budget of -> inclusive (<=)
   if (maxPrice === null) {
     const inclusiveUnder = s.match(/(?:max|upto|up\s+to|within|budget\s+(?:of|is))\s*(?:₹|rs\.?|\$|usd|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b/i);
     if (inclusiveUnder) {
@@ -137,11 +139,12 @@ function extractPriceBounds(text) {
     }
   }
 
-  // Above / over / more than / minimum / starting from
-  const above = s.match(/(?:above|over|more\s+than|min|minimum|starting\s+from|greater\s+than|se\s+zyada|se\s+upar)\s*(?:₹|rs\.?|\$|usd|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b/i);
+  // Strictly above / over / more than / greater than -> exclusive (>)
+  // Inclusive at least / min / minimum / starting from -> inclusive (>=)
+  const above = s.match(/(?:above|over|more\s+than|at\s+least|min|minimum|starting\s+from|greater\s+than|se\s+zyada|se\s+upar)\s*(?:₹|rs\.?|\$|usd|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b/i);
   if (above) {
     minPrice = normalizeNumberToken(above[1], above[2]);
-    minPriceInclusive = !/(?:above|over|more\s+than|greater\s+than|se\s+zyada|se\s+upar)/i.test(above[0]);
+    minPriceInclusive = /(?:at\s+least|min|minimum|starting\s+from)/i.test(above[0]);
   }
 
   return { minPrice, maxPrice, minPriceInclusive, maxPriceInclusive, currency };
@@ -307,7 +310,8 @@ function extractEntities(text) {
     asksBattery,
     asksCount: /\b(how\s+many|count|number\s+of|kitn[aei]\s+(?:hai|hain|options?|items?|products?|jackets?|dishes?|slots?)|total\s+(?:available|in\s+stock))\b/i.test(normalized),
     asksCheaper: /\b(anything\s+cheaper|cheaper\s+option|lower\s+price|thoda\s+sasta|aur\s+sasta|sasta\s+dikhao|less\s+expensive)\b/i.test(normalized),
-    asksInStockOnly: /\b(in\s+stock\s+only|only\s+in\s+stock|only\s+available|available\s+only|sirf\s+available)\b/i.test(normalized),
+    asksInStockOnly: /\b(?:in\s+stock\s+only|only\s+in\s+stock|only\s+available|available\s+only|sirf\s+available|cheapest\s+in\s+stock|most\s+expensive\s+in\s+stock|show\s+(?:me\s+)?(?:only\s+)?(?:in\s+stock|available))\b/i.test(normalized)
+      || (/\b(?:in\s+stock|available)\s+(?:jackets?|coats?|tees?|trousers?|knits?|bags?|shoes?|items?|products?|lamps?|dishes?)\b/i.test(normalized) && !/^(?:is|are)\s+/i.test(normalized)),
     asksStock: /\b(in\s+stock|out\s+of\s+stock|stock|inventory|available|availability|stock\s+mein|milega|mil\s+jayega|उपलब्ध)\b/i.test(normalized),
     asksPrice: /\b(how\s+much|price|cost|pricing|rate|kitn[aei]\s+ka|kya\s+price|daam|kimat|कीमत|कितने)\b/i.test(normalized),
     asksColor: /\b(colou?r|colou?rs|rang|shade|shades)\b/i.test(normalized) || Boolean(extractColor(normalized)),

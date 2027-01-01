@@ -113,21 +113,10 @@ function analyzeSpreadsheetCsv(csvText, { sourceName = 'Uploaded Spreadsheet' } 
     textSample: records.slice(0, 5).map(r => Object.values(r).join(' ')).join(' ')
   });
 
-  // Normalize records to canonical field names for immediate connector preview
-  const fieldLookup = {};
-  for (const m of mappings) {
-    if (m.visibility === 'public' && m.semanticRole !== 'unknown') {
-      const target = m.semanticRole === 'selling_price' || m.semanticRole === 'discounted_price' || m.semanticRole === 'price_in_minor_units'
-        ? 'price'
-        : m.semanticRole === 'available_stock'
-          ? 'stock'
-          : m.semanticRole;
-      if (!fieldLookup[target]) fieldLookup[target] = m.sourceField;
-    }
-  }
-
+  // Normalize records preserving DISTINCT price fields (never letting originalPrice overwrite sellingPrice!)
   const hasCurrencyRupee = text.includes('₹') || /\binr\b/i.test(text);
   const currency = hasCurrencyRupee ? 'INR' : (text.includes('$') ? 'USD' : 'INR');
+  const { normalizedRows: sampleNorm, fieldLookup } = normalizeSpreadsheetRecords(records.slice(0, 5), mappings, currency);
 
   stages.push({ id: 'preparing', label: 'Preparing your preview', done: true });
   stages.push({ id: 'ready', label: 'Ready for your review', done: true });
@@ -144,16 +133,94 @@ function analyzeSpreadsheetCsv(csvText, { sourceName = 'Uploaded Spreadsheet' } 
     fieldLookup,
     validation,
     previewRows: records.slice(0, 5),
-    normalizedRecordsSample: records.slice(0, 5).map(r => {
-      const out = { currency };
-      for (const [role, col] of Object.entries(fieldLookup)) {
-        out[role] = r[col];
-      }
-      return out;
-    }),
+    normalizedRecordsSample: sampleNorm,
     allRecords: records,
     stages
   };
+}
+
+/**
+ * Resolves the customer-facing effective price from distinct price fields.
+ * Precedence:
+ *   1. discountedPrice (only when sale active or explicitly lower than sellingPrice)
+ *   2. sellingPrice
+ *   3. taxInclusivePrice
+ *   4. priceInMinorUnits (divided by scale, usually 100)
+ *   5. originalPrice (ONLY if no customer-facing selling/discounted/tax-inclusive price exists!)
+ * Never lets originalPrice/MRP overwrite sellingPrice!
+ */
+function resolveEffectivePrice(row = {}) {
+  const num = v => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const disc = num(row.discountedPrice);
+  const sell = num(row.sellingPrice);
+  const taxIncl = num(row.taxInclusivePrice);
+  const orig = num(row.originalPrice);
+
+  const saleActive = row.saleActive === true || (disc !== null && (sell === null || disc < sell));
+  if (disc !== null && saleActive) return disc;
+  if (sell !== null) return sell;
+  if (taxIncl !== null) return taxIncl;
+  if (orig !== null) return orig;
+  return null;
+}
+
+const ROLE_TO_CANONICAL = {
+  selling_price: 'sellingPrice',
+  original_price: 'originalPrice',
+  discounted_price: 'discountedPrice',
+  tax_inclusive_price: 'taxInclusivePrice',
+  price_in_minor_units: 'sellingPrice',
+  available_stock: 'stock',
+  availability: 'available',
+  name: 'name',
+  sku: 'sku',
+  category: 'category',
+  brand: 'brand',
+  color: 'color',
+  size: 'size',
+  description: 'description',
+  dietary: 'dietary',
+  rating: 'rating',
+  image: 'image',
+  url: 'url',
+  date: 'date',
+  time: 'time',
+  currency: 'currency'
+};
+
+function normalizeSpreadsheetRecords(records = [], mappings = [], defaultCurrency = 'INR') {
+  const fieldLookup = {};
+  const allowedFields = new Set(['currency']);
+
+  for (const m of mappings) {
+    if (!m || m.visibility !== 'public' || m.confirmed === false || !m.semanticRole || m.semanticRole === 'unknown') continue;
+    const canonical = ROLE_TO_CANONICAL[m.semanticRole];
+    if (!canonical) continue;
+    // Never overwrite sellingPrice with a lower-precedence or duplicate mapping
+    if (!fieldLookup[canonical]) {
+      fieldLookup[canonical] = { col: m.sourceField, scale: Number(m.minorScale) || 1 };
+      allowedFields.add(canonical);
+    }
+  }
+
+  const hasAnyPrice = Boolean(fieldLookup.sellingPrice || fieldLookup.discountedPrice || fieldLookup.taxInclusivePrice || fieldLookup.originalPrice);
+  if (hasAnyPrice) allowedFields.add('price');
+
+  const normalizedRows = records.map(r => {
+    const out = { currency: defaultCurrency };
+    for (const [canonical, info] of Object.entries(fieldLookup)) {
+      let v = r[info.col];
+      if ((canonical === 'sellingPrice' || canonical === 'originalPrice' || canonical === 'discountedPrice' || canonical === 'taxInclusivePrice') && typeof v === 'number' && info.scale > 1) {
+        v = v / info.scale;
+      }
+      out[canonical] = v;
+    }
+    const eff = resolveEffectivePrice(out);
+    out.price = eff;
+    return out;
+  });
+
+  return { normalizedRows, fieldLookup, allowedFields: [...allowedFields] };
 }
 
 /**
@@ -191,6 +258,8 @@ function buildHumanDiscoverySummary({ config = {}, connectors = [], profile = nu
 
 module.exports = {
   analyzeSpreadsheetCsv,
+  normalizeSpreadsheetRecords,
+  resolveEffectivePrice,
   buildHumanDiscoverySummary,
   cleanCellValue,
   dedupeHeaders,

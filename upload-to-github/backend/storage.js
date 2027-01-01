@@ -1048,6 +1048,116 @@ class StorageAdapter {
       storageMode: this.mode
     };
   }
+
+  // -------------------------------------------------------------------
+  // Persistent Connector Definitions & Business Profiles (Postgres / Local)
+  // -------------------------------------------------------------------
+
+  async listConnectorDefs() {
+    if (this.mode === 'postgres' && this.pool) {
+      const { rows } = await this.pool.query(
+        'SELECT definition_json FROM ec_connectors ORDER BY priority DESC, updated_at DESC'
+      );
+      return rows.map(r => r.definition_json).filter(Boolean);
+    }
+    const file = path.join(this.storeDir || STORE_DIR, 'connectors.json');
+    if (!fs.existsSync(file)) return [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async saveConnectorDef(def) {
+    if (this.mode === 'postgres' && this.pool) {
+      await this.pool.query(
+        `INSERT INTO ec_connectors (id, config_id, source_key, version, priority, definition_json, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, NOW())
+         ON CONFLICT (id) DO UPDATE SET
+           config_id = EXCLUDED.config_id,
+           source_key = EXCLUDED.source_key,
+           version = EXCLUDED.version,
+           priority = EXCLUDED.priority,
+           definition_json = EXCLUDED.definition_json,
+           updated_at = NOW()`,
+        [
+          String(def.id),
+          String(def.configId || 'default'),
+          String(def.sourceKey || ''),
+          Number(def.version) || 1,
+          Number(def.priority) || 0,
+          JSON.stringify(def)
+        ]
+      );
+      return def;
+    }
+    const dir = this.storeDir || STORE_DIR;
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'connectors.json');
+    const list = await this.listConnectorDefs();
+    const idx = list.findIndex(d => d.id === def.id);
+    if (idx === -1) list.push(def);
+    else list[idx] = def;
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(list, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, file);
+    return def;
+  }
+
+  async deleteConnectorDef(id) {
+    if (this.mode === 'postgres' && this.pool) {
+      const res = await this.pool.query('DELETE FROM ec_connectors WHERE id = $1', [String(id)]);
+      return res.rowCount > 0;
+    }
+    const file = path.join(this.storeDir || STORE_DIR, 'connectors.json');
+    if (!fs.existsSync(file)) return false;
+    const list = await this.listConnectorDefs();
+    const next = list.filter(d => d.id !== id);
+    if (next.length === list.length) return false;
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, file);
+    return true;
+  }
+
+  async getBusinessProfile(configId) {
+    const safe = String(configId || 'default').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    if (this.mode === 'postgres' && this.pool) {
+      const { rows } = await this.pool.query(
+        'SELECT profile_json FROM ec_business_profiles WHERE config_id = $1',
+        [safe]
+      );
+      return rows[0]?.profile_json || null;
+    }
+    const file = path.join(this.storeDir || STORE_DIR, 'profiles', `${safe}.json`);
+    if (!fs.existsSync(file)) return null;
+    try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+  }
+
+  async saveBusinessProfile(configId, profile) {
+    const safe = String(configId || 'default').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    if (this.mode === 'postgres' && this.pool) {
+      await this.pool.query(
+        `INSERT INTO ec_business_profiles (config_id, version, profile_json, updated_at)
+         VALUES ($1, $2, $3::jsonb, NOW())
+         ON CONFLICT (config_id) DO UPDATE SET
+           version = EXCLUDED.version,
+           profile_json = EXCLUDED.profile_json,
+           updated_at = NOW()`,
+        [safe, Number(profile.version) || 1, JSON.stringify(profile)]
+      );
+      return profile;
+    }
+    const dir = path.join(this.storeDir || STORE_DIR, 'profiles');
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${safe}.json`);
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(profile, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, file);
+    return profile;
+  }
 }
 
 module.exports = {
