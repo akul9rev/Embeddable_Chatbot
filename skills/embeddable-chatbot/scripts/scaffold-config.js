@@ -27,14 +27,14 @@ const rawId = String(args.id || 'my-brand').toLowerCase().replace(/[^a-z0-9_-]/g
 const id = rawId || 'my-brand';
 const name = String(args.name || 'My Brand');
 const email = String(args.email || '');
-const primary = /^#[0-9a-f]{3,8}$/i.test(String(args.primary || '')) ? args.primary : '#6366f1';
-const secondary = /^#[0-9a-f]{3,8}$/i.test(String(args.secondary || '')) ? args.secondary : '#06b6d4';
-const theme = args.theme === 'light' ? 'light' : 'dark';
+const primary = /^#[0-9a-f]{3,8}$/i.test(String(args.primary || '')) ? args.primary : '#18181b';
+const secondary = /^#[0-9a-f]{3,8}$/i.test(String(args.secondary || '')) ? args.secondary : '#3f3f46';
+const theme = ['light', 'dark', 'system'].includes(args.theme) ? args.theme : 'light';
 const position = ['bottom-right', 'bottom-left', 'top-right', 'top-left'].includes(args.position)
   ? args.position
   : 'bottom-right';
 const rating = String(args.rating || '');
-const description = String(args.description || `${name} website assistant powered by Google Gemini.`);
+const description = String(args.description || `${name} website assistant.`);
 const outPath = path.resolve(process.cwd(), String(args.out || `${id}.json`));
 
 const config = {
@@ -72,7 +72,7 @@ const config = {
     description,
     services: [],
     pricing: '',
-    hours: '24/7 AI support',
+    hours: '',
     faqs: []
   }
 };

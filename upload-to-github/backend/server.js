@@ -820,7 +820,8 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
           if (prevRecord?.published) {
             await storage.rollbackWidgetConfig(configId, prevRecord.version);
           } else if (prevRecord?.draft) {
-            await storage.saveWidgetConfig(configId, prevRecord.draft);
+            await storage.deleteWidgetConfig(configId);
+            await storage.saveDraftConfig(configId, prevRecord.draft);
           } else {
             await storage.deleteWidgetConfig(configId);
           }

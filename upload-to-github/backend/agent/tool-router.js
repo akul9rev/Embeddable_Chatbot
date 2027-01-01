@@ -472,6 +472,7 @@ async function findMentionedProducts(plan, connectors, context) {
         if (!isSafeCatalogSku(key)) continue;
         const rowIdx = catIdx.bySku.get(key);
         if (rowIdx === undefined) continue;
+        catIdx.stats.skuHits += 1;
         const rec = catIdx.records[rowIdx];
         if (!rec || seen.has(rec)) continue;
         const hit = hasStrictSkuBoundary(lowerText, key);

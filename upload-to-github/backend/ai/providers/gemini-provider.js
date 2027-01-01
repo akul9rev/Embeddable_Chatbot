@@ -109,19 +109,39 @@ class GeminiProvider extends BaseProvider {
         }
       }
 
+      const withTimeout = (promise, label) => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new ProviderError('timeout', label, { provider: 'gemini', status: 504, retryable: true }));
+        }, this.timeoutMs);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new ProviderError('timeout', 'Cancelled.', { provider: 'gemini', status: 499 }));
+        };
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        Promise.resolve(promise).then(
+          val => {
+            clearTimeout(timer);
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve(val);
+          },
+          err => {
+            clearTimeout(timer);
+            if (signal) signal.removeEventListener('abort', onAbort);
+            reject(err);
+          }
+        );
+      });
+
       if (typeof onChunk === 'function') {
         usage.providerRequests += 1;
-        const stream = await Promise.race([
+        const stream = await withTimeout(
           client.models.generateContentStream({
             model: this.model,
             contents,
             config: { systemInstruction, temperature: 0.4, maxOutputTokens: maxTokens }
           }),
-          new Promise((_, reject) => {
-            const t = setTimeout(() => reject(new ProviderError('timeout', 'Gemini stream timed out.', { provider: 'gemini', status: 504, retryable: true })), this.timeoutMs);
-            if (signal) signal.addEventListener('abort', () => { clearTimeout(t); reject(new ProviderError('timeout', 'Cancelled.', { provider: 'gemini', status: 499 })); }, { once: true });
-          })
-        ]);
+          'Gemini stream timed out.'
+        );
         let text = '';
         for await (const chunk of stream) {
           if (signal?.aborted) break;
@@ -134,17 +154,14 @@ class GeminiProvider extends BaseProvider {
         return { text: text.trim(), toolsCalled, sources: collectedSources, usage, model: this.model, provider: 'gemini' };
       }
 
-      const finalRes = await Promise.race([
+      const finalRes = await withTimeout(
         client.models.generateContent({
           model: this.model,
           contents,
           config: { systemInstruction, temperature: 0.4, maxOutputTokens: maxTokens }
         }),
-        new Promise((_, reject) => {
-          const t = setTimeout(() => reject(new ProviderError('timeout', 'Gemini request timed out.', { provider: 'gemini', status: 504, retryable: true })), this.timeoutMs);
-          if (signal) signal.addEventListener('abort', () => { clearTimeout(t); reject(new ProviderError('timeout', 'Cancelled.', { provider: 'gemini', status: 499 })); }, { once: true });
-        })
-      ]);
+        'Gemini request timed out.'
+      );
       usage.providerRequests += 1;
       addUsage(finalRes?.usageMetadata);
       return {

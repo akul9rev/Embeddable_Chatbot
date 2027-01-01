@@ -67,7 +67,7 @@ function analyzeSpreadsheetCsv(csvText, { sourceName = 'Uploaded Spreadsheet' } 
   const text = String(csvText || '');
   if (!text.trim()) throw new Error('Spreadsheet content is empty.');
   if (Buffer.byteLength(text, 'utf8') > MAX_SPREADSHEET_BYTES) {
-    throw new Error('Spreadsheet is too large (max 512 KB for direct upload).');
+    throw new Error('Spreadsheet is too large (max 2 MB for direct upload).');
   }
 
   const stages = [
