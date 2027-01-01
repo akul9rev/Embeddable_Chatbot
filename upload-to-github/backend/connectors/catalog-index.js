@@ -80,6 +80,8 @@ class CatalogIndex {
 
       const sku = String(r.sku || '').trim().toLowerCase();
       if (sku) this.bySku.set(sku, i);
+      const id = String(r.id || '').trim().toLowerCase();
+      if (id && !this.bySku.has(id)) this.bySku.set(id, i);
 
       const cat = String(r.category || '').trim().toLowerCase();
       if (cat) {
@@ -91,8 +93,12 @@ class CatalogIndex {
       const brand = String(r.brand || '').trim().toLowerCase();
       if (brand) addPosting(this.byBrand, brand, i);
 
-      const price = typeof r.price === 'number' ? r.price : Number(String(r.price ?? '').replace(/[^0-9.]/g, ''));
-      if (Number.isFinite(price) && String(r.price ?? '') !== '') {
+      const rawPrice = r.price;
+      const priceStr = rawPrice === null || rawPrice === undefined ? '' : String(rawPrice).replace(/[^0-9.]/g, '');
+      const price = typeof rawPrice === 'number'
+        ? (Number.isFinite(rawPrice) ? rawPrice : NaN)
+        : (priceStr ? Number(priceStr) : NaN);
+      if (Number.isFinite(price)) {
         this.sortedPrices.push({ price, idx: i });
       }
 
@@ -160,18 +166,9 @@ class CatalogIndex {
       }
     }
 
-    // 4. Token posting intersection for selective query words
-    if (params.query) {
-      const tokens = tokenizeSimple(params.query).filter(t => t.length >= 3);
-      for (const tok of tokens) {
-        const norm = normalizeToken(tok);
-        const p = this.postings.get(tok) || this.postings.get(norm);
-        if (p && p.length > 0 && p.length <= this.records.length * 0.5) {
-          sets.push(p);
-          break;
-        }
-      }
-    }
+    // Note: Do NOT narrow substring-capable `params.query` with exact-token postings,
+    // because filterRecords() supports partial substring matches (e.g. "wire" -> "wireless").
+    // SKU, sorted-price range, and brand postings are exact and never cause false negatives.
 
     if (!sets.length) return null; // caller does normal scan
 

@@ -140,7 +140,8 @@ class HybridRetriever {
     const idx = this.getIndex(config, KnowledgeIndexClass);
     if (!idx.documents.length) return { hits: [], mode: 'lite', cached: false, corrected: false };
 
-    const cacheKey = `${idx.configId}::${idx.contentHash}::${topK}::${String(query || '').trim().toLowerCase()}`;
+    const activeMode = this.embeddingService?.getActiveProfile?.() === 'smart' ? 'smart' : 'lite';
+    const cacheKey = `${idx.configId}::${idx.contentHash}::${activeMode}::${topK}::${String(query || '').trim().toLowerCase()}`;
     const cached = this.queryCache.get(cacheKey);
     if (cached) return { ...cached, cached: true };
 

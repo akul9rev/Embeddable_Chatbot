@@ -46,8 +46,8 @@ function extractCurrencyMentions(text) {
     }
   }
 
-  // Bare prices after explicit pricing phrases ("Nova is priced at 499", "costs 499")
-  const barePriceRe = /\b(?:priced\s+at|price\s+(?:is|of)|costs?|retails?\s+(?:at|for)|selling\s+(?:at|for))\s+(\d[\d,]*(?:\.\d+)?)\b/gi;
+  // Bare prices after explicit pricing phrases ("Nova is priced at 499", "costs around 499", "is 499")
+  const barePriceRe = /\b(?:priced\s+(?:at|around|about)|price\s+(?:is|of)|costs?(?:\s+(?:around|about|approx\.?|approximately|roughly|only|just))?|retails?\s+(?:at|for|around)|selling\s+(?:at|for))\s+(\d[\d,]*(?:\.\d+)?)\b/gi;
   while ((m = barePriceRe.exec(s)) !== null) {
     const numStr = m[1];
     const start = m.index + m[0].indexOf(numStr);
@@ -62,6 +62,13 @@ function extractCurrencyMentions(text) {
   return out;
 }
 
+function toFinitePriceOrNull(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'string' && val.trim() === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
 function extractCurrencyNumbers(text) {
   return extractCurrencyMentions(text).map(m => m.amount);
 }
@@ -71,9 +78,13 @@ function buildEntityEvidence(records = []) {
   for (const r of records) {
     if (!r || typeof r !== 'object') continue;
     const name = String(r.name || r.dish || r.title || '').trim();
-    const selling = r.sellingPrice != null ? Number(r.sellingPrice) : (r.price != null ? Number(r.price) : null);
-    const original = r.originalPrice != null ? Number(r.originalPrice) : null;
-    const discounted = (r.discountedPrice != null && (r.saleActive === true || r.discountActive === true)) ? Number(r.discountedPrice) : null;
+    const selling = r.sellingPrice != null && String(r.sellingPrice).trim() !== ''
+      ? toFinitePriceOrNull(r.sellingPrice)
+      : toFinitePriceOrNull(r.price);
+    const original = toFinitePriceOrNull(r.originalPrice);
+    const discounted = (toFinitePriceOrNull(r.discountedPrice) !== null && (r.saleActive === true || r.discountActive === true))
+      ? toFinitePriceOrNull(r.discountedPrice)
+      : null;
     const currency = String(r.currency || 'INR').toUpperCase();
     const inStock = typeof r.stock === 'number'
       ? r.stock > 0
@@ -82,9 +93,9 @@ function buildEntityEvidence(records = []) {
     entities.push({
       name,
       nameLow: name.toLowerCase(),
-      sellingPrice: Number.isFinite(selling) ? selling : null,
-      originalPrice: Number.isFinite(original) ? original : null,
-      discountedPrice: Number.isFinite(discounted) ? discounted : null,
+      sellingPrice: selling,
+      originalPrice: original,
+      discountedPrice: discounted,
       currency,
       inStock
     });
@@ -132,7 +143,8 @@ function splitIntoSentences(text) {
  * ("Nova and Orbit both cost $499") together so BOTH entities are validated against $499!
  */
 function splitSentenceIntoClauses(sentence) {
-  if (/\bboth\b/i.test(sentence)) return [sentence];
+  // Keep collective quantifiers together so EVERY mentioned entity is validated against shared claims!
+  if (/\b(?:both|each|all|every|apiece|per\s+item)\b/i.test(sentence)) return [sentence];
   return String(sentence || '')
     .split(/\s+(?:and|while|whereas|vs\.?|versus)\s+|;\s*|,\s+(?=[A-Z])/i)
     .map(c => c.trim())
@@ -161,11 +173,17 @@ function validateModelResponse(text, context = {}) {
 
     for (const sentence of sentences) {
       const clauses = splitSentenceIntoClauses(sentence);
-      for (const clause of clauses) {
+      for (let cIdx = 0; cIdx < clauses.length; cIdx += 1) {
+        const clause = clauses[cIdx];
         const cLow = clause.toLowerCase();
         const explicitEntities = findMatchingEntitiesInClause(cLow, entities);
+        // Inherit previous entity for pronouns ("It is in stock.") OR subjectless continuation
+        // clauses in the same sentence ("Nova costs $799 and is currently out of stock.").
+        const isContinuation = cIdx > 0 && /^(?:is|are|costs?|priced|currently|now|still|sold\s+out|out\s+of\s+stock|in\s+stock|available|unavailable|not\s+available|not\s+in\s+stock)\b/i.test(cLow);
         const pronounRef = explicitEntities.length === 0 && lastEntity && /\b(it|this|that|the\s+item|the\s+product)\b/i.test(cLow);
-        const activeEntities = explicitEntities.length > 0 ? explicitEntities : (pronounRef ? [lastEntity] : []);
+        const activeEntities = explicitEntities.length > 0
+          ? explicitEntities
+          : ((pronounRef || (isContinuation && lastEntity)) ? [lastEntity] : []);
         if (explicitEntities.length === 1) lastEntity = explicitEntities[0];
 
         // 1. Price & currency validation across ALL active entities in this clause
@@ -183,7 +201,10 @@ function validateModelResponse(text, context = {}) {
                 if (ent.discountedPrice !== null) validAmounts.add(ent.discountedPrice);
                 if (allowOriginal && ent.originalPrice !== null) validAmounts.add(ent.originalPrice);
 
-                if (validAmounts.size > 0 && !validAmounts.has(m.amount)) {
+                if (validAmounts.size === 0) {
+                  return { ok: false, reason: 'unverified_price', entity: ent.name, offendingPrice: m.raw, text: '' };
+                }
+                if (!validAmounts.has(m.amount)) {
                   return { ok: false, reason: 'entity_price_mismatch', entity: ent.name, offendingPrice: m.raw, text: '' };
                 }
               }
@@ -205,10 +226,11 @@ function validateModelResponse(text, context = {}) {
           }
         }
 
-        // 2. Availability / stock contradiction validation (incl. "It is in stock.")
+        // 2. Availability / stock contradiction validation (incl. "It is in stock." & negated phrasing!)
         if (activeEntities.length > 0) {
-          const claimsOutOfStock = /\b(out\s+of\s+stock|sold\s+out|unavailable|currently\s+unavailable|not\s+in\s+stock|not\s+available)\b/i.test(cLow);
-          const claimsInStock = !claimsOutOfStock && /\b(in\s+stock|currently\s+available|is\s+available|available\s+now|ready\s+to\s+ship)\b/i.test(cLow);
+          const negatedOutOfStock = /\b(?:neither|none|not|never)\b.{0,24}\b(?:out\s+of\s+stock|sold\s+out|unavailable)\b/i.test(cLow);
+          const claimsOutOfStock = !negatedOutOfStock && /\b(out\s+of\s+stock|sold\s+out|unavailable|currently\s+unavailable|not\s+in\s+stock|not\s+available)\b/i.test(cLow);
+          const claimsInStock = (!claimsOutOfStock && /\b(in\s+stock|currently\s+available|is\s+available|available\s+now|ready\s+to\s+ship)\b/i.test(cLow)) || negatedOutOfStock;
 
           for (const ent of activeEntities) {
             if (ent.inStock === false && claimsInStock) {

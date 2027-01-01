@@ -6,36 +6,43 @@
  * and audits can verify price, stock, currency, source ID, and freshness timestamp.
  */
 
+function toFiniteOrNull(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'string' && val.trim() === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
 function buildEvidenceRecords(records = [], { sourceId = 'unknown', sourceVersion = 1, maxItems = 10 } = {}) {
   if (!Array.isArray(records) || !records.length) return [];
   const retrievedAt = new Date().toISOString();
 
   return records.slice(0, maxItems).map(r => {
     if (!r || typeof r !== 'object') return null;
-    const selling = r.sellingPrice != null ? Number(r.sellingPrice) : (r.price != null ? Number(r.price) : null);
-    const original = r.originalPrice != null ? Number(r.originalPrice) : null;
-    const discountEligible = Boolean(r.discountedPrice != null && (r.saleActive === true || r.discountActive === true));
+    const selling = r.sellingPrice != null && String(r.sellingPrice).trim() !== ''
+      ? toFiniteOrNull(r.sellingPrice)
+      : toFiniteOrNull(r.price);
+    const original = toFiniteOrNull(r.originalPrice);
+    const discountEligible = Boolean(toFiniteOrNull(r.discountedPrice) !== null && (r.saleActive === true || r.discountActive === true));
     const stock = typeof r.stock === 'number' && Number.isFinite(r.stock) ? r.stock : null;
     const available = stock !== null
       ? stock > 0
       : (typeof r.available === 'boolean' ? r.available : (typeof r.inStock === 'boolean' ? r.inStock : null));
 
-    const item = {
+    return {
       entityId: String(r.sku || r.orderId || r.id || r.name || r.dish || 'item'),
       sourceId: String(r._sourceId || sourceId),
       sourceVersion: Number(r._sourceVersion || sourceVersion) || 1,
       name: String(r.name || r.dish || r.title || r.heading || '').trim() || undefined,
-      price: Number.isFinite(selling) ? selling : null,
+      price: selling,
       currency: r.currency ? String(r.currency).toUpperCase() : 'INR',
-      originalPrice: Number.isFinite(original) ? original : null,
+      originalPrice: original,
       discountEligible,
       stock,
       available,
       date: r.date || undefined,
       retrievedAt
     };
-
-    return item;
   }).filter(Boolean);
 }
 

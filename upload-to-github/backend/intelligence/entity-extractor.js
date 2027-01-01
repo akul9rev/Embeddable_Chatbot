@@ -116,8 +116,10 @@ function extractPriceBounds(text) {
     }
   }
 
+  const NON_PRICE_UNIT_RE = '(?!\\s*(?:gb|tb|mb|mah|hrs?|hours?|days?|nights?|years?|months?|cm|mm|inch(?:es)?|kg|ml|hz|fps|%|percent)\\b)';
+
   // Strictly below / under / less than / cheaper than -> exclusive (<)
-  const strictUnder = s.match(/(?:under|below|less\s+than|cheaper\s+than|se\s+kam)\s*(?:₹|rs\.?|\$|usd|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b/i);
+  const strictUnder = s.match(new RegExp(`(?:under|below|less\\s+than|cheaper\\s+than|se\\s+kam)\\s*(?:₹|rs\\.?|\\$|usd|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
   if (strictUnder) {
     maxPrice = normalizeNumberToken(strictUnder[1], strictUnder[2]);
     maxPriceInclusive = false;
@@ -125,7 +127,7 @@ function extractPriceBounds(text) {
 
   // Inclusive up to / at most / max / within / budget of -> inclusive (<=)
   if (maxPrice === null) {
-    const inclusiveUnder = s.match(/(?:max|upto|up\s+to|at\s+most|within|budget\s+(?:of|is))\s*(?:₹|rs\.?|\$|usd|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b/i);
+    const inclusiveUnder = s.match(new RegExp(`(?:max|upto|up\\s+to|at\\s+most|within|budget\\s+(?:of|is))\\s*(?:₹|rs\\.?|\\$|usd|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
     if (inclusiveUnder) {
       maxPrice = normalizeNumberToken(inclusiveUnder[1], inclusiveUnder[2]);
       maxPriceInclusive = true;
@@ -143,7 +145,7 @@ function extractPriceBounds(text) {
 
   // Strictly above / over / more than / greater than -> exclusive (>)
   // Inclusive at least / min / minimum / starting from -> inclusive (>=)
-  const above = s.match(/(?:above|over|more\s+than|at\s+least|min|minimum|starting\s+from|greater\s+than|se\s+zyada|se\s+upar)\s*(?:₹|rs\.?|\$|usd|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b/i);
+  const above = s.match(new RegExp(`(?:above|over|more\\s+than|at\\s+least|min|minimum|starting\\s+from|greater\\s+than|se\\s+zyada|se\\s+upar)\\s*(?:₹|rs\\.?|\\$|usd|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
   if (above) {
     minPrice = normalizeNumberToken(above[1], above[2]);
     minPriceInclusive = /(?:at\s+least|min|minimum|starting\s+from)/i.test(above[0]);
@@ -209,7 +211,7 @@ function extractColor(text) {
 
 function extractSize(text) {
   const s = String(text || '');
-  const explicit = s.match(/\bsize\s+(xxs|xs|xxl|xl|s|m|l|\d{2})\b/i);
+  const explicit = s.match(/\bsize\s+(xxs|xs|xxl|xl|s|m|l|\d{1,2}(?:\.5)?)\b/i);
   if (explicit) return explicit[1].toUpperCase();
   const inSize = s.match(/\bin\s+(xxs|xs|xxl|xl)\b/i);
   if (inSize) return inSize[1].toUpperCase();
@@ -272,8 +274,10 @@ function extractBrand(text) {
 }
 
 function extractMinRamGb(text) {
-  const m = normalizeText(text).match(/(?:at\s+least|min|minimum)?\s*(\d{1,3})\s*gb\s*(?:ram|memory)?/i);
-  return m ? Number(m[1]) : null;
+  const m = normalizeText(text).match(/(?:at\s+least|min|minimum)?\s*(\d{1,3})\s*gb\s*(?:ram|memory)\b/i);
+  if (m) return Number(m[1]);
+  const bare = normalizeText(text).match(/(?:at\s+least|min|minimum)\s*(\d{1,2})\s*gb(?!\s*(?:ssd|hdd|storage|rom|nvme))\b/i);
+  return bare ? Number(bare[1]) : null;
 }
 
 function extractOrdinalRef(text) {

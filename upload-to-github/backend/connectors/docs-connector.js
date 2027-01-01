@@ -36,12 +36,21 @@ function splitIntoChunks(text, sourceLabel = 'Document', { version = '1' } = {})
     if (!cleaned) continue;
 
     const parentId = `${sourceLabel}::sec_${secIdx}`;
-    const parentText = cleaned.slice(0, MAX_PARENT_CHARS);
 
-    const pushUnique = (sliceText, chunkIdx) => {
+    const pushUnique = (sliceText, chunkIdx, windowStart = 0) => {
       const normHash = crypto.createHash('sha256').update(sliceText.toLowerCase()).digest('hex').slice(0, 16);
       if (seenHashes.has(normHash)) return;
       seenHashes.add(normHash);
+      // Center parentText around the child chunk so deep passages always remain inside parentText
+      let parentText;
+      if (cleaned.length <= MAX_PARENT_CHARS) {
+        parentText = cleaned;
+      } else {
+        const pStart = Math.max(0, windowStart - 450);
+        const pEnd = Math.min(cleaned.length, pStart + MAX_PARENT_CHARS);
+        const adjStart = Math.max(0, pEnd - MAX_PARENT_CHARS);
+        parentText = cleaned.slice(adjStart, pEnd).trim();
+      }
       chunks.push({
         text: sliceText,
         heading,
@@ -54,7 +63,7 @@ function splitIntoChunks(text, sourceLabel = 'Document', { version = '1' } = {})
     };
 
     if (cleaned.length <= CHUNK_SIZE) {
-      pushUnique(cleaned, 0);
+      pushUnique(cleaned, 0, 0);
       continue;
     }
 
@@ -62,7 +71,7 @@ function splitIntoChunks(text, sourceLabel = 'Document', { version = '1' } = {})
     let cIdx = 0;
     while (start < cleaned.length && chunks.length < 200) {
       const slice = cleaned.slice(start, start + CHUNK_SIZE).trim();
-      if (slice) pushUnique(slice, cIdx++);
+      if (slice) pushUnique(slice, cIdx++, start);
       if (start + CHUNK_SIZE >= cleaned.length) break;
       start += CHUNK_SIZE - CHUNK_OVERLAP;
     }

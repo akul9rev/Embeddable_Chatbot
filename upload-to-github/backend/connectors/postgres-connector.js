@@ -168,8 +168,13 @@ class PostgresConnector extends BaseConnector {
       }
     }
 
-    // Optional keyset pagination cursor (avoids slow OFFSET on 1M–10M+ row tables)
-    if (params.afterCursor !== undefined && params.afterCursor !== null && params.afterCursor !== '' && this.cursorColumn) {
+    // Optional keyset pagination cursor (avoids slow OFFSET on 1M–10M+ row tables).
+    // Refuse incompatible sortBy values that would break cursor ordering guarantees.
+    const hasCursor = params.afterCursor !== undefined && params.afterCursor !== null && params.afterCursor !== '' && Boolean(this.cursorColumn);
+    if (hasCursor && (params.sortBy === 'price_asc' || params.sortBy === 'price_desc') && this.priceColumn !== this.cursorColumn) {
+      throw new Error('UNSUPPORTED_FILTER: afterCursor cannot be combined with sortBy on a different column');
+    }
+    if (hasCursor) {
       const cCol = assertSafeIdentifier(this.cursorColumn, this.allowedFields, 'cursorColumn');
       where.push(`${quoteIdent(cCol)} > ${pushParam(params.afterCursor)}`);
     }
@@ -178,7 +183,7 @@ class PostgresConnector extends BaseConnector {
     if ((params.sortBy === 'price_asc' || params.sortBy === 'price_desc') && this.priceColumn) {
       const col = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
       orderBySql = ` ORDER BY ${quoteIdent(col)} ${params.sortBy === 'price_asc' ? 'ASC' : 'DESC'}`;
-    } else if (this.cursorColumn && params.afterCursor !== undefined) {
+    } else if (hasCursor) {
       const cCol = assertSafeIdentifier(this.cursorColumn, this.allowedFields, 'cursorColumn');
       orderBySql = ` ORDER BY ${quoteIdent(cCol)} ASC`;
     }
@@ -188,7 +193,7 @@ class PostgresConnector extends BaseConnector {
     const includeTotal = params.includeTotalCount !== false;
     const countExpr = includeTotal ? ', COUNT(*) OVER() AS _ec_total_matched' : '';
     const sql = `SELECT ${sqlCols}${countExpr} FROM ${quoteIdent(table)}${where.length ? ' WHERE ' + where.join(' AND ') : ''}${orderBySql} LIMIT ${limitPh}`;
-    return { sql, values };
+    return { sql, values, includeTotal };
   }
 
   async executeReadOnly(sql, values = []) {
@@ -276,6 +281,7 @@ class PostgresConnector extends BaseConnector {
       capability: this.capability,
       records: cleanRows,
       totalMatched,
+      totalIsExact: built.includeTotal,
       sources: [{ label: `${this.name} (${this.table})`, type: this.type }]
     };
   }

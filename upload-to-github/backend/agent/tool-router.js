@@ -289,12 +289,34 @@ function findNonOverlappingSpans(textLow, nameLow) {
   return spans;
 }
 
+function isSafeCatalogSku(skuRaw) {
+  const s = String(skuRaw || '').trim();
+  if (s.length < 2) return false;
+  // Require a digit, separator (- or _), or length >= 4 so 2-3 letter English words
+  // (e.g. "IN", "IS", "OR", "ON", "NO") can never hijack normal visitor questions.
+  if (/\d/.test(s) || /[-_]/.test(s)) return true;
+  if (s.length < 4) return false;
+  return !/^(?:from|with|that|this|have|your|what|when|will|been|very|some|them|then|than|into|only|also|just|over|such|more|most|like|does|good|show|find|give|tell|cost|much|many|left|size|open|free|sale|sold|item|back|both|each|none|null|true)$/i.test(s);
+}
+
+function extractLookupPhrase(plan) {
+  if (plan.sku) return plan.sku;
+  if (plan.query) return plan.query;
+  const cleaned = String(plan.normalized || plan.raw || '')
+    .replace(/^(?:how\s+much\s+is|what(?:'s|\s+is)\s+the\s+price\s+of|price\s+of|cost\s+of|is|are|tell\s+me\s+about|do\s+you\s+have|show\s+me|find|check)\s+(?:the\s+|a\s+|an\s+)?/i, '')
+    .replace(/\s+(?:in\s+stock|available|price|cost|please|right\s+now)\s*[?.!]*$/i, '')
+    .replace(/[?.!]+$/g, '')
+    .trim();
+  return cleaned || plan.raw;
+}
+
 function extractMissingComparisonTarget(rawMessage, matchedNames = []) {
-  const m = String(rawMessage || '').match(/compare\s+(.+?)\s+(?:and|vs\.?|versus|with|to)\s+([^?.!]+)/i);
-  if (!m) return null;
-  const parts = [m[1].trim().replace(/^the\s+/i, ''), m[2].trim().replace(/^the\s+/i, '')];
+  const m = String(rawMessage || '').match(/(?:compare\s+)?(.+?)\s+(?:and|vs\.?|versus|with|to)\s+([^?.!]+)/i);
+  if (!m || (!/compare/i.test(rawMessage) && !/\b(?:vs\.?|versus)\b/i.test(rawMessage))) return null;
+  const left = m[1].trim().replace(/^compare\s+/i, '').replace(/^the\s+/i, '');
+  const right = m[2].trim().replace(/^the\s+/i, '');
   const matchedLow = matchedNames.map(n => String(n || '').toLowerCase());
-  for (const part of parts) {
+  for (const part of [left, right]) {
     const pLow = part.toLowerCase();
     if (/^(?:those|these|them|both|all)$/i.test(pLow)) continue;
     if (!matchedLow.some(mn => mn === pLow)) return part;
@@ -311,6 +333,7 @@ async function findMentionedProducts(plan, connectors, context) {
   const isOccupied = (s, e) => occupied.some(([os, oe]) => s < oe && e > os);
   const found = [];
   const seenKeys = new Set();
+  const lookupPhrase = extractLookupPhrase(plan);
 
   // Gather fresh records ordered by connector priority (NO stale price/stock cache!)
   const allIndexed = [];
@@ -321,7 +344,7 @@ async function findMentionedProducts(plan, connectors, context) {
       try { rawRows = typeof conn.loadRecords === 'function' ? conn.loadRecords() : []; } catch { continue; }
     } else {
       try {
-        const res = await conn.query({ query: plan.sku || plan.query || plan.raw, limit: 20 }, context);
+        const res = await conn.query({ query: lookupPhrase, limit: 20 }, context);
         if (res && res.ok) rawRows = res.records || [];
       } catch {
         continue;
@@ -329,22 +352,25 @@ async function findMentionedProducts(plan, connectors, context) {
     }
     const idx = buildFreshRecordIndex(rawRows);
 
-    // 1. O(1) extracted SKU lookup first
+    // 1. O(1) extracted SKU lookup (do NOT skip remaining records so "Compare SKU and Name" works!)
     if (plan.sku && idx.bySku.has(plan.sku)) {
       const entry = idx.bySku.get(plan.sku);
       if (!hasAnyIdentityKey(entry.rec, seenKeys)) {
+        const hit = hasStrictSkuBoundary(lowerText, entry.skuLow);
         markIdentityKeys(entry.rec, seenKeys);
-        skuMatches.push({ rec: entry.rec, conn, matchLen: 1000 + entry.skuLow.length, start: 0 });
+        if (hit) occupied.push([hit.start, hit.end]);
+        skuMatches.push({ rec: entry.rec, conn, matchLen: 1000 + entry.skuLow.length, start: hit ? hit.start : 0 });
       }
-      continue;
     }
 
     // 2. Catalog-driven SKU scan — matches A-101, 123456, lamp_black_01, PROD12345, etc.
     for (const entry of idx.bySku.values()) {
+      if (!isSafeCatalogSku(entry.sku)) continue;
       const hit = hasStrictSkuBoundary(lowerText, entry.skuLow);
-      if (!hit) continue;
+      if (!hit || isOccupied(hit.start, hit.end)) continue;
       if (hasAnyIdentityKey(entry.rec, seenKeys)) continue;
       markIdentityKeys(entry.rec, seenKeys);
+      occupied.push([hit.start, hit.end]);
       skuMatches.push({ rec: entry.rec, conn, matchLen: 1000 + entry.skuLow.length, start: hit.start });
     }
 
@@ -355,10 +381,8 @@ async function findMentionedProducts(plan, connectors, context) {
     }
   }
 
-  // Return SKU matches directly when present (exact catalog identifier match)
-  if (skuMatches.length > 0) {
-    return skuMatches.sort((a, b) => a.start - b.start);
-  }
+  // Merge SKU matches with non-overlapping name matches (supports "Compare A-101 and Orbit Lamp"!)
+  found.push(...skuMatches);
 
   // Match longest names first, claiming non-overlapping character spans!
   allIndexed.sort((a, b) => b.len - a.len);
@@ -366,8 +390,6 @@ async function findMentionedProducts(plan, connectors, context) {
     const spans = findNonOverlappingSpans(lowerText, item.nameLow);
     for (const [s, e] of spans) {
       if (isOccupied(s, e)) continue;
-      // Reject regular base product when user explicitly asked for a nonexistent variant modifier
-      // (both for single lookups like "Orbit Lamp Deluxe" AND comparisons like "Compare Orbit Lamp and Orbit Lamp Max")!
       const trailing = plan.normalized.slice(e);
       if (VARIANT_MODIFIER_RE.test(trailing)) {
         continue;
@@ -689,12 +711,12 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     }
   }
 
-  // 6. Restaurant menu / dietary / dish superlatives / exclusions
+  // 6. Restaurant menu / dietary / dish superlatives / exclusions (merged by priority!)
   if (plan.intent === 'menu' || plan.capability === 'menu') {
     const menuConns = byCap('menu');
     if (menuConns.length) {
-      const params = toConnectorParams(plan);
-      const res = await menuConns[0].query(params, context);
+      const params = toConnectorParams({ ...plan, limit: plan.asksCount ? 200 : plan.limit });
+      const res = await queryMergedConnectors(menuConns, params, context);
       if (res.ok) {
         const composed = plan.asksCount
           ? { text: composeCountReply(res.totalMatched ?? res.records.length, plan), cards: [] }
@@ -703,7 +725,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           handled: true,
           answer: composed.text,
           cards: composed.cards,
-          toolUsed: menuConns[0].id,
+          toolUsed: res.primaryId,
           records: res.records,
           totalMatched: res.totalMatched,
           sources: res.sources,
@@ -711,7 +733,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           intent: 'menu',
           nextQueryState: {
             capability: 'menu',
-            connectorId: menuConns[0].id,
+            connectorId: res.primaryId,
             ...params,
             selectedProduct: res.records.length === 1 ? res.records[0] : null,
             lastRecords: res.records
@@ -721,19 +743,19 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     }
   }
 
-  // 7. Appointment slot availability
+  // 7. Appointment slot availability (merged by priority!)
   if (plan.intent === 'appointments') {
     const apptConns = byCap('appointments');
     if (apptConns.length) {
       const params = { query: '', date: plan.date || undefined, inStockOnly: true, limit: 6 };
-      const res = await apptConns[0].query(params, context);
+      const res = await queryMergedConnectors(apptConns, params, context);
       if (res.ok) {
         const composed = composeRecordsReply(res.records, { ...plan, capability: 'appointments' }, { intentLabel: 'available appointment slots', includeCards: false });
         return {
           handled: true,
           answer: composed.text,
           cards: [],
-          toolUsed: apptConns[0].id,
+          toolUsed: res.primaryId,
           records: res.records,
           sources: res.sources,
           matched: true,
@@ -743,22 +765,25 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     }
   }
 
-  // 7b. Courses / Education catalog
+  // 7b. Courses / Education catalog (merged by priority!)
   if (plan.capability === 'courses' && byCap('courses').length) {
-    const params = toConnectorParams(plan);
-    const res = await byCap('courses')[0].query(params, context);
+    const params = toConnectorParams({ ...plan, limit: plan.asksCount ? 200 : plan.limit });
+    const res = await queryMergedConnectors(byCap('courses'), params, context);
     if (res.ok) {
-      const composed = composeRecordsReply(res.records, { ...plan, capability: 'courses' }, { intentLabel: 'courses' });
+      const composed = plan.asksCount
+        ? { text: composeCountReply(res.totalMatched ?? res.records.length, plan), cards: [] }
+        : composeRecordsReply(res.records, { ...plan, capability: 'courses' }, { intentLabel: 'courses' });
       return {
         handled: true,
         answer: composed.text,
         cards: composed.cards,
-        toolUsed: byCap('courses')[0].id,
+        toolUsed: res.primaryId,
         records: res.records,
+        totalMatched: res.totalMatched,
         sources: res.sources,
         matched: true,
         intent: 'courses',
-        nextQueryState: { capability: 'courses', connectorId: byCap('courses')[0].id, ...params, lastRecords: res.records }
+        nextQueryState: { capability: 'courses', connectorId: res.primaryId, ...params, lastRecords: res.records }
       };
     }
   }

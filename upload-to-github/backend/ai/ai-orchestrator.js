@@ -132,11 +132,15 @@ class AiOrchestrator {
           this.usageTracker.recordLocalAvoided(configId);
         }
         // Multi-source composition: supplement live catalog reply with approved return/shipping policy if asked!
+        // Never leak the previously viewed product's context when the asked product was not found.
+        const supplementRecord = toolHit.intent === 'product_not_found'
+          ? null
+          : (toolHit.records?.length === 1 ? toolHit.records[0] : (state?.selectedProduct || null));
         const supplemented = composeMultiSourceSupplement({
           message,
           config,
           existingText: toolHit.answer,
-          record: toolHit.records?.length === 1 ? toolHit.records[0] : (state?.selectedProduct || null)
+          record: supplementRecord
         });
         emitTextIfStreaming(supplemented.text);
         return finish({
@@ -289,7 +293,7 @@ class AiOrchestrator {
             });
           }
           // Invalid, leaked, or factually mismatched output — discard buffer cleanly & fall through!
-          this.registry.recordFailure(provider.name);
+          // Do NOT trip the API-outage circuit breaker on a model content-validation rejection.
           this.usageTracker.recordProviderFailure(provider.name, configId, check.reason || 'validation_failed');
         } catch (err) {
           this.registry.recordFailure(provider.name);

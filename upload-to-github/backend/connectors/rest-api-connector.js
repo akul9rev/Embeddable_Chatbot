@@ -72,7 +72,14 @@ class RestApiConnector extends BaseConnector {
         headers: this.buildHeaders()
       });
       if (!res.ok) throw new Error(`API returned HTTP ${res.status}.`);
-      const text = (await res.text()).slice(0, MAX_RESPONSE_BYTES);
+      const contentLen = Number(res.headers?.get?.('content-length') || 0);
+      if (contentLen > MAX_RESPONSE_BYTES) {
+        throw new Error(`API response exceeds maximum allowed size (${MAX_RESPONSE_BYTES} bytes).`);
+      }
+      const text = await res.text();
+      if (Buffer.byteLength(text, 'utf8') > MAX_RESPONSE_BYTES) {
+        throw new Error(`API response exceeds maximum allowed size (${MAX_RESPONSE_BYTES} bytes).`);
+      }
       const parsed = JSON.parse(text);
       const data = extractAtPath(parsed, this.settings.dataPath);
       if (Array.isArray(data)) return data;

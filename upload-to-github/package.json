@@ -16,7 +16,7 @@
     "benchmark": "node scripts/benchmark.js",
     "benchmark:scale": "node scripts/benchmark-scale.js",
     "preload:model": "node scripts/preload-embeddings.js",
-    "test": "node --test --test-concurrency=1 test/server.test.js test/connectors.test.js test/providers.test.js test/understanding.test.js test/review-fixes.test.js test/independent-invariants.test.js test/independent-v2-fixes.test.js test/independent-v3-fixes.test.js test/independent-v4-fixes.test.js test/architecture-upgrades.test.js"
+    "test": "node --test --test-concurrency=1 test/server.test.js test/connectors.test.js test/providers.test.js test/understanding.test.js test/review-fixes.test.js test/independent-invariants.test.js test/independent-v2-fixes.test.js test/independent-v3-fixes.test.js test/independent-v4-fixes.test.js test/architecture-upgrades.test.js test/deep-audit-fixes.test.js"
   },
   "keywords": [
     "chatbot",
