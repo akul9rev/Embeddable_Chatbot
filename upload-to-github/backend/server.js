@@ -25,6 +25,9 @@ const { importStructuredKnowledge } = require('./knowledge-importer');
 const { StorageAdapter } = require('./storage');
 const { dispatchLeadNotifications } = require('./notifications');
 const { authenticateAdmin, canAccessConfig, requireConfigScope } = require('./auth');
+const { ConnectorRegistry } = require('./connectors/registry');
+const { verifyCustomerToken, signCustomerToken } = require('./agent/customer-auth');
+const { routeWithDeterministicAgent, runGeminiAgentWithTools } = require('./agent/tool-router');
 
 const PACKAGE_JSON = require(path.join(__dirname, '..', 'package.json'));
 
@@ -42,6 +45,7 @@ const MAX_HISTORY_TURNS = 20;
 const MAX_SESSIONS = 2000;
 
 const storage = new StorageAdapter();
+const connectorRegistry = new ConnectorRegistry();
 
 const PLACEHOLDER_KEYS = new Set([
   '',
@@ -390,87 +394,94 @@ app.post('/api/chat', chatRateLimit, async (req, res) => {
   const config = await resolveEffectiveConfig(configId, req.body);
   const session = getOrCreateSession(sessionId, config.id);
   const priorHistory = [...session.messages];
+  const connectors = connectorRegistry.getConnectorsForConfig(config.id, { enabledOnly: true });
+  const rawCustomerToken = req.body?.customerToken || req.get('X-Customer-Token') || '';
+  const verifiedCustomer = verifyCustomerToken(rawCustomerToken, config.id);
+  const agentContext = {
+    verifiedCustomerId: verifiedCustomer ? verifiedCustomer.customerId : null,
+    configId: config.id
+  };
 
   session.messages.push({ role: 'user', content: message, timestamp: new Date().toISOString() });
 
-  const canUseAI = Boolean(aiClient) && consumeDailyAiQuota();
-  if (!canUseAI) {
+  const runFallbackOrTool = async (sourceTag) => {
+    const toolHit = await routeWithDeterministicAgent(message, connectors, agentContext);
+    if (toolHit && toolHit.handled) {
+      await recordChatOutcome({
+        config, session, message,
+        replyText: toolHit.answer,
+        matched: toolHit.matched,
+        isAI: false,
+        source: `${sourceTag}-tool`
+      });
+      return {
+        success: true,
+        response: toolHit.answer,
+        sessionId,
+        isAI: false,
+        source: `${sourceTag}-tool`,
+        toolsCalled: [toolHit.toolUsed],
+        matched: toolHit.matched,
+        intent: toolHit.intent,
+        authRequired: Boolean(toolHit.authRequired),
+        sources: toolHit.sources || [],
+        offerLead: false,
+        timestamp: session.lastActivity
+      };
+    }
     const fb = getStructuredFallbackResponse(message, config, priorHistory);
-    await recordChatOutcome({
-      config,
-      session,
-      message,
-      replyText: fb.answer,
-      matched: fb.matched,
-      isAI: false,
-      source: aiClient ? 'fallback-budget' : 'fallback'
-    });
-    return res.json({
+    await recordChatOutcome({ config, session, message, replyText: fb.answer, matched: fb.matched, isAI: false, source: sourceTag });
+    return {
       success: true,
       response: fb.answer,
       sessionId,
       isAI: false,
-      source: aiClient ? 'fallback-budget' : 'fallback',
+      source: sourceTag,
+      toolsCalled: [],
       matched: fb.matched,
       intent: fb.intent,
       sources: fb.sources,
       offerLead: fb.offerLead,
       timestamp: session.lastActivity
-    });
+    };
+  };
+
+  const canUseAI = Boolean(aiClient) && consumeDailyAiQuota();
+  if (!canUseAI) {
+    return res.json(await runFallbackOrTool(aiClient ? 'fallback-budget' : 'fallback'));
   }
 
   try {
     const systemInstruction = buildSystemInstruction(config, pageContext);
-    const result = await aiClient.models.generateContent({
+    const agentOut = await runGeminiAgentWithTools({
+      aiClient,
       model: GEMINI_MODEL,
       contents: buildGeminiContents(session.messages),
-      config: { systemInstruction, temperature: 0.5, maxOutputTokens: 1024 }
+      systemInstruction,
+      connectors,
+      context: agentContext
     });
 
-    const aiResponse = (result && typeof result.text === 'string' && result.text.trim()) || '';
-    if (!aiResponse) {
-      const fb = getStructuredFallbackResponse(message, config, priorHistory);
-      await recordChatOutcome({ config, session, message, replyText: fb.answer, matched: fb.matched, isAI: false, source: 'fallback' });
-      return res.json({
-        success: true,
-        response: fb.answer,
-        sessionId,
-        isAI: false,
-        source: 'fallback',
-        sources: fb.sources,
-        offerLead: fb.offerLead,
-        timestamp: session.lastActivity
-      });
+    if (!agentOut.text) {
+      return res.json(await runFallbackOrTool('fallback'));
     }
 
-    await recordChatOutcome({ config, session, message, replyText: aiResponse, matched: true, isAI: true, source: 'gemini' });
+    await recordChatOutcome({ config, session, message, replyText: agentOut.text, matched: true, isAI: true, source: 'gemini' });
     return res.json({
       success: true,
-      response: aiResponse,
+      response: agentOut.text,
       sessionId,
       isAI: true,
       source: 'gemini',
       model: GEMINI_MODEL,
+      toolsCalled: agentOut.toolsCalled,
       matched: true,
-      sources: [],
+      sources: agentOut.sources || [],
       offerLead: false,
       timestamp: session.lastActivity
     });
   } catch {
-    // Never leak upstream error details, API keys, or stack traces to visitors!
-    const fb = getStructuredFallbackResponse(message, config, priorHistory);
-    await recordChatOutcome({ config, session, message, replyText: fb.answer, matched: fb.matched, isAI: false, source: 'fallback-recovery' });
-    return res.json({
-      success: true,
-      response: fb.answer,
-      sessionId,
-      isAI: false,
-      source: 'fallback-recovery',
-      matched: fb.matched,
-      sources: fb.sources,
-      offerLead: fb.offerLead,
-      timestamp: session.lastActivity
-    });
+    return res.json(await runFallbackOrTool('fallback-recovery'));
   }
 });
 
@@ -484,6 +495,13 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
   const config = await resolveEffectiveConfig(configId, req.body);
   const session = getOrCreateSession(sessionId, config.id);
   const priorHistory = [...session.messages];
+  const connectors = connectorRegistry.getConnectorsForConfig(config.id, { enabledOnly: true });
+  const rawCustomerToken = req.body?.customerToken || req.get('X-Customer-Token') || '';
+  const verifiedCustomer = verifyCustomerToken(rawCustomerToken, config.id);
+  const agentContext = {
+    verifiedCustomerId: verifiedCustomer ? verifiedCustomer.customerId : null,
+    configId: config.id
+  };
 
   session.messages.push({ role: 'user', content: message, timestamp: new Date().toISOString() });
 
@@ -507,25 +525,45 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
   const canUseAI = Boolean(aiClient) && consumeDailyAiQuota();
   sendEvent('meta', { sessionId, isAI: canUseAI });
 
-  const streamFallback = async (sourceTag) => {
-    const fb = getStructuredFallbackResponse(message, config, priorHistory);
-    const words = fb.answer.split(/(\s+)/);
+  const streamText = async (text, meta) => {
+    const words = text.split(/(\s+)/);
     for (const chunk of words) {
       if (clientClosed) break;
       sendEvent('chunk', { text: chunk });
-      await new Promise(resolve => setTimeout(resolve, 14));
+      await new Promise(resolve => setTimeout(resolve, 12));
     }
-    await recordChatOutcome({ config, session, message, replyText: fb.answer, matched: fb.matched, isAI: false, source: sourceTag });
-    sendEvent('done', {
-      sessionId,
+    await recordChatOutcome({
+      config, session, message,
+      replyText: text,
+      matched: meta.matched,
+      isAI: meta.isAI,
+      source: meta.source
+    });
+    sendEvent('done', { sessionId, ...meta, response: text });
+    return res.end();
+  };
+
+  const streamFallback = async (sourceTag) => {
+    const toolHit = await routeWithDeterministicAgent(message, connectors, agentContext);
+    if (toolHit && toolHit.handled) {
+      return streamText(toolHit.answer, {
+        isAI: false,
+        source: `${sourceTag}-tool`,
+        toolsCalled: [toolHit.toolUsed],
+        matched: toolHit.matched,
+        sources: toolHit.sources || [],
+        offerLead: false
+      });
+    }
+    const fb = getStructuredFallbackResponse(message, config, priorHistory);
+    return streamText(fb.answer, {
       isAI: false,
       source: sourceTag,
+      toolsCalled: [],
       matched: fb.matched,
       sources: fb.sources,
-      offerLead: fb.offerLead,
-      response: fb.answer
+      offerLead: fb.offerLead
     });
-    return res.end();
   };
 
   if (!canUseAI) {
@@ -535,6 +573,27 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
   let fullText = '';
   try {
     const systemInstruction = buildSystemInstruction(config, pageContext);
+    if (connectors.length > 0) {
+      // Run tool-calling loop cleanly, then stream the grounded final reply
+      const agentOut = await runGeminiAgentWithTools({
+        aiClient,
+        model: GEMINI_MODEL,
+        contents: buildGeminiContents(session.messages),
+        systemInstruction,
+        connectors,
+        context: agentContext
+      });
+      if (!agentOut.text) return streamFallback('fallback');
+      return streamText(agentOut.text, {
+        isAI: true,
+        source: 'gemini',
+        toolsCalled: agentOut.toolsCalled,
+        matched: true,
+        sources: agentOut.sources || [],
+        offerLead: false
+      });
+    }
+
     const stream = await aiClient.models.generateContentStream({
       model: GEMINI_MODEL,
       contents: buildGeminiContents(session.messages),
@@ -1015,6 +1074,72 @@ app.delete('/api/admin/unanswered/:id', authenticateAdmin, async (req, res, next
     res.json({ success: true, deleted: true });
   } catch (error) {
     next(error);
+  }
+});
+
+// =====================================================================
+// UNIVERSAL DATA CONNECTORS (Read-only, allowlisted, server-side only)
+// =====================================================================
+
+app.get('/api/admin/connectors/types', authenticateAdmin, (req, res) => {
+  res.json({ success: true, types: connectorRegistry.listSupportedTypes() });
+});
+
+app.get('/api/admin/connectors', authenticateAdmin, (req, res) => {
+  const configId = req.query.configId ? sanitizeConfigId(req.query.configId) : null;
+  if (configId && !canAccessConfig(req.auth, configId)) {
+    return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
+  }
+  const connectors = connectorRegistry.listPublicSummaries(configId, req.auth.allowedConfigIds);
+  res.json({ success: true, count: connectors.length, connectors });
+});
+
+app.post('/api/admin/connectors', authenticateAdmin, (req, res) => {
+  try {
+    const configId = sanitizeConfigId(req.body?.configId || 'default');
+    if (!canAccessConfig(req.auth, configId)) {
+      return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
+    }
+    const saved = connectorRegistry.saveConnector({ ...req.body, configId });
+    res.status(201).json({ success: true, connector: saved });
+  } catch (error) {
+    res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/api/admin/connectors/:id/test', authenticateAdmin, async (req, res) => {
+  const found = connectorRegistry.getConnectorById(req.params.id);
+  if (!found || !canAccessConfig(req.auth, found.def.configId)) {
+    return res.status(404).json({ success: false, error: 'Connector not found.' });
+  }
+  const result = await found.instance.testConnection();
+  res.status(result.ok ? 200 : 502).json({ success: result.ok, ...result });
+});
+
+app.delete('/api/admin/connectors/:id', authenticateAdmin, (req, res) => {
+  const found = connectorRegistry.getConnectorById(req.params.id);
+  if (!found || !canAccessConfig(req.auth, found.def.configId)) {
+    return res.status(404).json({ success: false, error: 'Connector not found.' });
+  }
+  const deleted = connectorRegistry.deleteConnector(req.params.id);
+  if (!deleted) {
+    return res.status(400).json({ success: false, error: 'Built-in demo seed connectors cannot be deleted.' });
+  }
+  res.json({ success: true, deleted: true });
+});
+
+app.post('/api/admin/customer-token', authenticateAdmin, (req, res) => {
+  try {
+    const configId = sanitizeConfigId(req.body?.configId || 'default');
+    if (!canAccessConfig(req.auth, configId)) {
+      return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
+    }
+    const customerId = String(req.body?.customerId || '').trim();
+    if (!customerId) return res.status(400).json({ success: false, error: 'customerId is required.' });
+    const token = signCustomerToken({ configId, customerId, ttlSeconds: req.body?.ttlSeconds || 3600 });
+    res.json({ success: true, configId, customerId, token });
+  } catch (error) {
+    res.status(400).json({ success: false, error: error.message });
   }
 });
 

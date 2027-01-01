@@ -1192,12 +1192,16 @@
     }
 
     getPayload(message) {
-      return {
+      const payload = {
         message,
         sessionId: this.sessionId,
         configId: this.config.configId,
         pageContext: { title: document.title || '', url: global.location.href || '' }
       };
+      if (this.config.customerToken) {
+        payload.customerToken = String(this.config.customerToken);
+      }
+      return payload;
     }
 
     async sendStandard(message, signal) {

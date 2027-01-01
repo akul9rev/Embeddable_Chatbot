@@ -12,6 +12,8 @@ An open-source, self-hostable AI chat widget powered by **Google Gemini (`@googl
 
 ## Core Capabilities
 
+- **Universal Read-Only Data Connectors** ([docs/CONNECTORS.md](docs/CONNECTORS.md)): Connect existing **PostgreSQL / Supabase**, **REST APIs**, **Website content**, **JSON**, **CSV**, and **Markdown / Text / PDFs** (`unpdf`) with strict allowlists, read-only SQL transactions, zero AI-generated SQL, and HMAC-signed customer-level isolation. *(MySQL, MongoDB, and Firebase interfaces are reserved / planned — not yet implemented.)*
+- **Tool-Calling AI Agent**: Native Gemini Function Calling (`@google/genai`) when `GEMINI_API_KEY` is configured, plus a deterministic zero-API-key tool router handling budget queries, live inventory, dietary menu filters, appointment slots, docs RAG, and protected customer order lookups.
 - **One-line embed** (`<script src=".../embed.js" data-config="..." async></script>`), URL overrides, `<iframe>` embed, React/Next.js/Vue, and Google Tag Manager.
 - **No-API-key fallback engine** supporting English, Hindi, Hinglish, typo tolerance, mixed intents (`"Thanks, what are your opening hours?"`), follow-ups, and honest refusal on missing facts.
 - **Guided Website Onboarding** (`/dashboard#onboarding`): checks `robots.txt`, extracts up to 6 public pages (About, Pricing, FAQ, Contact, Policies + JSON-LD), shows provenance, requires owner approval before publishing.

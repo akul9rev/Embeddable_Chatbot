@@ -1,0 +1,215 @@
+'use strict';
+
+const { Pool } = require('pg');
+const { BaseConnector } = require('./base-connector');
+
+const SAFE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
+
+function assertSafeIdentifier(name, allowlist, label) {
+  const clean = String(name || '').trim();
+  if (!SAFE_IDENT_RE.test(clean)) {
+    throw new Error(`Invalid SQL identifier for ${label}.`);
+  }
+  if (Array.isArray(allowlist) && allowlist.length > 0 && !allowlist.includes(clean)) {
+    throw new Error(`${label} "${clean}" is not in the approved allowlist.`);
+  }
+  return clean;
+}
+
+function quoteIdent(name) {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Strictly read-only, parameterized PostgreSQL & Supabase connector.
+ *
+ * Security guarantees:
+ * - NEVER accepts or executes AI-generated SQL.
+ * - Executes inside READ ONLY transaction (`BEGIN READ ONLY`).
+ * - Only queries explicitly allowlisted table/view and allowlisted columns.
+ * - When `requiresCustomerAuth` is true, ALWAYS injects `WHERE "customerIdColumn" = $1`
+ *   using the cryptographically verified customerId.
+ */
+class PostgresConnector extends BaseConnector {
+  constructor(def = {}) {
+    super({ ...def, type: def.type === 'supabase' ? 'supabase' : 'postgres' });
+    this.allowedTables = Array.isArray(this.settings.allowedTables) ? this.settings.allowedTables.map(String) : [];
+    this.table = String(this.settings.table || this.allowedTables[0] || '').trim();
+    this.searchableColumns = Array.isArray(this.settings.searchableColumns) ? this.settings.searchableColumns.map(String) : [];
+    this.priceColumn = String(this.settings.priceColumn || '').trim();
+    this.stockColumn = String(this.settings.stockColumn || '').trim();
+    this.categoryColumn = String(this.settings.categoryColumn || '').trim();
+    this.dateColumn = String(this.settings.dateColumn || '').trim();
+    this.orderIdColumn = String(this.settings.orderIdColumn || '').trim();
+    this.pool = null;
+  }
+
+  getConnectionString() {
+    const envName = String(this.settings.connectionStringEnv || '').trim();
+    if (envName && process.env[envName]) return process.env[envName];
+    return String(this.settings.connectionString || '').trim();
+  }
+
+  buildReadOnlyQuery(params = {}, context = {}) {
+    const table = assertSafeIdentifier(this.table, this.allowedTables, 'table');
+    if (!this.allowedFields.length) {
+      throw new Error('At least one approved column must be specified in allowedFields.');
+    }
+    const cols = this.allowedFields.map(c => assertSafeIdentifier(c, this.allowedFields, 'column'));
+    const sqlCols = cols.map(quoteIdent).join(', ');
+    const where = [];
+    const values = [];
+
+    const pushParam = val => {
+      values.push(val);
+      return `$${values.length}`;
+    };
+
+    // Mandatory customer isolation clause
+    if (this.requiresCustomerAuth) {
+      if (!context || !context.verifiedCustomerId) {
+        throw new Error('Customer authentication is required for this table.');
+      }
+      const cidCol = assertSafeIdentifier(this.customerIdField, this.allowedFields, 'customerIdField');
+      where.push(`${quoteIdent(cidCol)} = ${pushParam(String(context.verifiedCustomerId))}`);
+    }
+
+    if (params.orderId && this.orderIdColumn) {
+      const col = assertSafeIdentifier(this.orderIdColumn, this.allowedFields, 'orderIdColumn');
+      where.push(`${quoteIdent(col)} = ${pushParam(String(params.orderId))}`);
+    }
+
+    if (params.category && this.categoryColumn) {
+      const col = assertSafeIdentifier(this.categoryColumn, this.allowedFields, 'categoryColumn');
+      where.push(`${quoteIdent(col)} ILIKE ${pushParam(`%${String(params.category).slice(0, 80)}%`)}`);
+    }
+
+    if (params.date && this.dateColumn) {
+      const col = assertSafeIdentifier(this.dateColumn, this.allowedFields, 'dateColumn');
+      where.push(`${quoteIdent(col)}::text ILIKE ${pushParam(`%${String(params.date).slice(0, 40)}%`)}`);
+    }
+
+    if (params.maxPrice != null && params.maxPrice !== '' && this.priceColumn) {
+      const maxP = Number(params.maxPrice);
+      if (Number.isFinite(maxP)) {
+        const col = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
+        where.push(`${quoteIdent(col)} <= ${pushParam(maxP)}`);
+      }
+    }
+
+    if (params.minPrice != null && params.minPrice !== '' && this.priceColumn) {
+      const minP = Number(params.minPrice);
+      if (Number.isFinite(minP)) {
+        const col = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
+        where.push(`${quoteIdent(col)} >= ${pushParam(minP)}`);
+      }
+    }
+
+    if (params.inStockOnly && this.stockColumn) {
+      const col = assertSafeIdentifier(this.stockColumn, this.allowedFields, 'stockColumn');
+      where.push(`${quoteIdent(col)} > 0`);
+    }
+
+    if (params.query && this.searchableColumns.length > 0) {
+      const term = String(params.query).trim().slice(0, 120);
+      if (term) {
+        const placeholder = pushParam(`%${term}%`);
+        const orClauses = this.searchableColumns.map(c => {
+          const safe = assertSafeIdentifier(c, this.allowedFields, 'searchableColumn');
+          return `${quoteIdent(safe)}::text ILIKE ${placeholder}`;
+        });
+        where.push(`(${orClauses.join(' OR ')})`);
+      }
+    }
+
+    const limit = Math.min(20, Math.max(1, Number(params.limit) || 6));
+    const limitPh = pushParam(limit);
+    const sql = `SELECT ${sqlCols} FROM ${quoteIdent(table)}${where.length ? ' WHERE ' + where.join(' AND ') : ''} LIMIT ${limitPh}`;
+    return { sql, values };
+  }
+
+  async executeReadOnly(sql, values = []) {
+    if (typeof this.settings._queryFn === 'function') {
+      return this.settings._queryFn(sql, values);
+    }
+
+    const dsn = this.getConnectionString();
+    if (!dsn) throw new Error('PostgreSQL connection string (or connectionStringEnv) is not configured.');
+
+    if (!this.pool) {
+      const isLocal = /^postgres(ql)?:\/\/[^@]*@?(localhost|127\.0\.0\.1)\b/i.test(dsn);
+      this.pool = new Pool({
+        connectionString: dsn,
+        ssl: this.settings.ssl === false || isLocal ? false : { rejectUnauthorized: false },
+        max: 4,
+        connectionTimeoutMillis: 5000
+      });
+    }
+
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN READ ONLY');
+      const result = await client.query(sql, values);
+      await client.query('COMMIT');
+      return result.rows;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async testConnection() {
+    const start = Date.now();
+    try {
+      const table = assertSafeIdentifier(this.table, this.allowedTables, 'table');
+      const cols = this.allowedFields.slice(0, 1).map(c => assertSafeIdentifier(c, this.allowedFields, 'column'));
+      const sql = `SELECT ${quoteIdent(cols[0])} FROM ${quoteIdent(table)} LIMIT 1`;
+      await this.executeReadOnly(sql, []);
+      return {
+        ok: true,
+        latencyMs: Date.now() - start,
+        summary: `Connected (read-only) — table "${table}" verified.`
+      };
+    } catch (err) {
+      return { ok: false, latencyMs: Date.now() - start, error: err.message };
+    }
+  }
+
+  async query(params = {}, context = {}) {
+    const access = this.assertCustomerAccess(context);
+    if (!access.ok) return access;
+
+    const { sql, values } = this.buildReadOnlyQuery(params, context);
+    const rows = await this.executeReadOnly(sql, values);
+    return {
+      ok: true,
+      connectorId: this.id,
+      connectorName: this.name,
+      connectorType: this.type,
+      capability: this.capability,
+      records: rows,
+      totalMatched: rows.length,
+      sources: [{ label: `${this.name} (${this.table})`, type: this.type }]
+    };
+  }
+
+  toPublicSummary() {
+    return {
+      ...super.toPublicSummary(),
+      table: this.table,
+      allowedTables: this.allowedTables,
+      usesEnvSecret: Boolean(this.settings.connectionStringEnv)
+    };
+  }
+
+  async close() {
+    if (this.pool) {
+      await this.pool.end().catch(() => {});
+      this.pool = null;
+    }
+  }
+}
+
+module.exports = { PostgresConnector, assertSafeIdentifier };

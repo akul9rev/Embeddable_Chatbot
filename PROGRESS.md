@@ -17,4 +17,12 @@ Branch: `feat/v3.0-platform` (branched from `main` @ `9ff44bf`, v2.1 baseline sn
 - Automated tests: `21/21` passing (`node --test test/server.test.js`)
 - Fallback evaluation: `108/108` (`100.0%`) across 21 categories (`scripts/eval-fallback.js`)
 - Widget bundle: `66,593 B` original / `55,627 B` minified / `14,832 B` gzip / `12,666 B` brotli
-- Remaining unverified: live Google Gemini API calls (no key in test env), live PostgreSQL/Supabase connection (code + migration verified, no live DB server attached), multi-browser Playwright matrix (Chromium live check executed).
+- Remaining unverified: live Google Gemini API calls (no key in test env), live PostgreSQL/Supabase connection (code + migration + parameterized read-only SQL builder verified, no live DB server attached), multi-browser Playwright matrix (Chromium live check executed).
+
+## Universal Connector & Agent Pivot (P0)
+
+- [x] **Modular Connector Layer (`backend/connectors/`)**: `BaseConnector`, `ConnectorRegistry`, `PostgresConnector` (PostgreSQL + Supabase, `BEGIN READ ONLY`, allowlists, zero AI-generated SQL), `RestApiConnector` (SSRF-guarded GET, response field projection), `WebsiteConnector`, `JsonConnector`, `CsvConnector`, `DocsConnector` (Markdown, plain text, real text-based PDFs via zero-dep `unpdf`). Planned stubs honestly labeled: `mysql`, `mongodb`, `firebase`.
+- [x] **AI Agent Tool Router (`backend/agent/`)**: `customer-auth.js` (HMAC-SHA256 signed visitor tokens scoped to `configId`), `tool-router.js` (native Gemini Function Calling + deterministic zero-API-key tool routing for budget, inventory, menu/dietary, appointments, docs RAG, and customer-scoped order lookup).
+- [x] **Controlled Fictional Live Datasets (`data/demo-datasets/`)**: Noir Vogue catalog + protected orders, Spice Garden CSV menu, CloudDesk docs, Brightleaf appointment slots.
+- [x] **Dashboard Connections Tab & Landing Demo Updates**: Live connector testing, read-only/auth badges, honest support matrix, and live scenario prompts.
+- [x] **Verified**: `35/35` tests passing (`npm test`), `108/108 (100.0%)` fallback eval, `19/19` syntax checks, Brotli widget size `12.5 KB`.

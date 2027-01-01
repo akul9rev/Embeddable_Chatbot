@@ -133,6 +133,7 @@
       <button type="button" class="nav-btn active" data-tab="overview">Overview</button>
       <button type="button" class="nav-btn" data-tab="onboarding">New Chatbot</button>
       <button type="button" class="nav-btn" data-tab="knowledge">Knowledge</button>
+      <button type="button" class="nav-btn" data-tab="connections">Connections</button>
       <button type="button" class="nav-btn" data-tab="appearance">Appearance</button>
       <button type="button" class="nav-btn" data-tab="unanswered">Unanswered <span class="nav-count" id="nav-uq-count">0</span></button>
       <button type="button" class="nav-btn" data-tab="leads">Leads <span class="nav-count" id="nav-lead-count">0</span></button>
@@ -321,6 +322,39 @@
         </div>
       </section>
 
+      <!-- DATA CONNECTIONS -->
+      <section data-pane="connections" class="hidden">
+        <div class="page-head">
+          <div>
+            <h1>Data connections</h1>
+            <p>Connect existing read-only databases, APIs, files, or websites. The assistant never executes AI-generated SQL.</p>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Connected sources for <span id="conn-biz-name">—</span></h2>
+          <p class="card-sub">Every source is strictly read-only. Credentials stay server-side.</p>
+          <div id="conn-list"></div>
+        </div>
+        <div class="card">
+          <h2>Add a read-only connector</h2>
+          <div class="grid-2">
+            <div class="field"><label for="cn-name">Display name</label><input id="cn-name" placeholder="e.g. Live Product Catalog" /></div>
+            <div class="field"><label for="cn-type">Connector type</label><select id="cn-type"><option value="postgres">PostgreSQL</option><option value="supabase">Supabase (PostgreSQL)</option><option value="rest-api">REST API (GET)</option><option value="website">Website Content</option><option value="json">JSON Dataset</option><option value="csv">CSV File</option><option value="docs">Docs / Markdown / PDF</option></select></div>
+            <div class="field"><label for="cn-cap">Capability</label><select id="cn-cap"><option value="products">Products &amp; Inventory</option><option value="menu">Restaurant Menu</option><option value="appointments">Appointments</option><option value="docs">Documentation / PDF</option><option value="orders">Customer Orders (auth required)</option><option value="website">Website Content</option><option value="general">General</option></select></div>
+            <div class="field"><label for="cn-fields">Approved fields (comma-separated)</label><input id="cn-fields" placeholder="name, price, stock, category" /></div>
+            <div class="field" style="grid-column:1/-1;"><label for="cn-settings">Connector settings (JSON — reference env vars, never paste secrets here)</label><textarea id="cn-settings" rows="3" placeholder='{"table":"products","allowedTables":["products"],"connectionStringEnv":"SHOP_DB_URL","priceColumn":"price","stockColumn":"stock"}'></textarea></div>
+          </div>
+          <div class="btn-row">
+            <label style="display:flex;gap:6px;align-items:center;font-size:12.5px;"><input type="checkbox" id="cn-auth" style="width:auto;" /> Requires signed customer token</label>
+            <button type="button" class="btn btn-dark" id="cn-add-btn">Save connector</button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Connector support matrix</h2>
+          <div id="conn-matrix" style="font-size:13px;"></div>
+        </div>
+      </section>
+
       <!-- APPEARANCE -->
       <section data-pane="appearance" class="hidden">
         <div class="page-head">
@@ -487,9 +521,79 @@
     document.querySelectorAll('.nav-btn').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
 
     async function refreshAll() {
-      await Promise.all([loadOverview(), loadConfigEditor(), loadUnanswered(), loadLeads(), loadConversations(), loadSettings()]);
+      await Promise.all([loadOverview(), loadConfigEditor(), loadConnections(), loadUnanswered(), loadLeads(), loadConversations(), loadSettings()]);
       renderInstallCode();
     }
+
+    async function loadConnections() {
+      document.getElementById('conn-biz-name').textContent = activeBiz;
+      const [{ connectors }, { types }] = await Promise.all([
+        api(`/api/admin/connectors?configId=${encodeURIComponent(activeBiz)}`),
+        api('/api/admin/connectors/types')
+      ]);
+      const listEl = document.getElementById('conn-list');
+      if (!connectors.length) {
+        listEl.innerHTML = '<div class="empty">No connectors attached to this business yet.</div>';
+      } else {
+        listEl.innerHTML = connectors.map(c => `
+          <div class="faq-item">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div>
+                <strong>${esc(c.name)}</strong>
+                <span class="badge">${esc(c.type)}</span>
+                <span class="badge ok">read-only</span>
+                ${c.requiresCustomerAuth ? '<span class="badge warn">auth required</span>' : ''}
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn" style="padding:4px 10px;font-size:12px;" data-test-conn="${esc(c.id)}">Test</button>
+                ${c.isDemoSeed ? '' : `<button type="button" class="btn btn-danger" style="padding:4px 10px;font-size:12px;" data-del-conn="${esc(c.id)}">Delete</button>`}
+              </div>
+            </div>
+            <div style="font-size:12.5px;color:var(--muted);margin-top:4px;">${esc(c.description || c.capability)}${c.allowedFields?.length ? ` · Fields: ${esc(c.allowedFields.join(', '))}` : ''}</div>
+            <div id="conn-res-${esc(c.id)}" style="font-size:12px;margin-top:6px;"></div>
+          </div>
+        `).join('');
+        listEl.querySelectorAll('[data-test-conn]').forEach(btn => btn.addEventListener('click', async () => {
+          const out = document.getElementById('conn-res-' + btn.dataset.testConn);
+          out.textContent = 'Testing…';
+          try {
+            const r = await api(`/api/admin/connectors/${encodeURIComponent(btn.dataset.testConn)}/test`, { method: 'POST' });
+            out.style.color = '#059669';
+            out.textContent = `${r.summary} (${r.latencyMs}ms)`;
+          } catch (err) {
+            out.style.color = '#dc2626';
+            out.textContent = err.message;
+          }
+        }));
+        listEl.querySelectorAll('[data-del-conn]').forEach(btn => btn.addEventListener('click', async () => {
+          await api(`/api/admin/connectors/${encodeURIComponent(btn.dataset.delConn)}`, { method: 'DELETE' });
+          await loadConnections();
+        }));
+      }
+      document.getElementById('conn-matrix').innerHTML = types.map(t =>
+        `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line);"><span><strong>${esc(t.label)}</strong> — ${esc(t.description)}</span><span class="badge ${t.status === 'implemented' ? 'ok' : ''}">${esc(t.status)}</span></div>`
+      ).join('');
+    }
+
+    document.getElementById('cn-add-btn').addEventListener('click', async () => {
+      try {
+        const settings = JSON.parse(document.getElementById('cn-settings').value.trim() || '{}');
+        await api('/api/admin/connectors', {
+          method: 'POST',
+          body: JSON.stringify({
+            configId: activeBiz,
+            name: document.getElementById('cn-name').value.trim(),
+            type: document.getElementById('cn-type').value,
+            capability: document.getElementById('cn-cap').value,
+            allowedFields: document.getElementById('cn-fields').value.split(',').map(s => s.trim()).filter(Boolean),
+            requiresCustomerAuth: document.getElementById('cn-auth').checked,
+            settings
+          })
+        });
+        showToast('Read-only connector saved.', 'ok');
+        await loadConnections();
+      } catch (err) { showToast(err.message, 'err'); }
+    });
 
     async function loadOverview() {
       const days = document.getElementById('ov-days').value;

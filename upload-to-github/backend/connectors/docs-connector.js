@@ -1,0 +1,159 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { BaseConnector, tokenizeSimple } = require('./base-connector');
+const { resolveSafeLocalPath } = require('./json-connector');
+
+const CHUNK_SIZE = 700;
+const CHUNK_OVERLAP = 120;
+
+const DOC_STOP_WORDS = new Set([
+  'the', 'is', 'at', 'which', 'on', 'a', 'an', 'and', 'or', 'to', 'of', 'in',
+  'for', 'with', 'about', 'can', 'you', 'your', 'me', 'my', 'do', 'does', 'how',
+  'what', 'when', 'where', 'who', 'why', 'are', 'have', 'has', 'it', 'this',
+  'that', 'from', 'by', 'as', 'be', 'will', 'work', 'works'
+]);
+
+function splitIntoChunks(text, sourceLabel = 'Document') {
+  const raw = String(text || '').replace(/\r\n/g, '\n').trim();
+  if (!raw) return [];
+
+  // Prefer section splits on Markdown headings so passages stay coherent
+  const sections = raw.split(/\n(?=#{1,3}\s+)/);
+  const chunks = [];
+
+  for (const sec of sections) {
+    const headingMatch = sec.match(/^#{1,3}\s+([^\n]+)/);
+    const heading = headingMatch ? headingMatch[1].trim() : '';
+    const cleaned = sec.replace(/\s+/g, ' ').trim();
+    if (!cleaned) continue;
+
+    if (cleaned.length <= CHUNK_SIZE) {
+      chunks.push({ text: cleaned, heading, source: sourceLabel });
+      continue;
+    }
+
+    let start = 0;
+    while (start < cleaned.length && chunks.length < 200) {
+      const slice = cleaned.slice(start, start + CHUNK_SIZE).trim();
+      if (slice) chunks.push({ text: slice, heading, source: sourceLabel });
+      if (start + CHUNK_SIZE >= cleaned.length) break;
+      start += CHUNK_SIZE - CHUNK_OVERLAP;
+    }
+  }
+  return chunks;
+}
+
+function rankChunks(chunks, query, topK = 3) {
+  const tokens = tokenizeSimple(query).filter(t => !DOC_STOP_WORDS.has(t));
+  if (!tokens.length || !chunks.length) return [];
+
+  const scored = chunks.map(ch => {
+    const hay = `${ch.heading || ''} ${ch.text}`.toLowerCase();
+    const headHay = String(ch.heading || '').toLowerCase();
+    let score = 0;
+    let hits = 0;
+    for (const t of tokens) {
+      if (headHay.includes(t)) {
+        score += 4.0;
+        hits += 1;
+      } else if (hay.includes(t)) {
+        // Count bounded term frequency (BM25-lite saturation)
+        const freq = Math.min(3, hay.split(t).length - 1);
+        score += 1.5 + (freq - 1) * 0.6;
+        hits += 1;
+      } else if (t.length >= 5 && hay.includes(t.slice(0, 5))) {
+        score += 0.9;
+        hits += 1;
+      }
+    }
+    return { ...ch, score, hits };
+  });
+
+  return scored
+    .filter(c => c.hits > 0 && c.score >= 1.5)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, topK);
+}
+
+async function extractPdfTextFromBuffer(buffer) {
+  const { extractText, getDocumentProxy } = await import('unpdf');
+  const data = new Uint8Array(buffer);
+  const pdf = await getDocumentProxy(data);
+  const { totalPages, text } = await extractText(pdf, { mergePages: true });
+  return { totalPages, text: String(text || '').trim() };
+}
+
+class DocsConnector extends BaseConnector {
+  constructor(def = {}) {
+    super({ ...def, type: 'docs', capability: def.capability || 'docs' });
+  }
+
+  async loadChunks() {
+    if (typeof this.settings.text === 'string' && this.settings.text.trim()) {
+      return splitIntoChunks(this.settings.text, this.name);
+    }
+    if (Array.isArray(this.settings.chunks)) {
+      return this.settings.chunks;
+    }
+    if (this.settings.filePath) {
+      const safePath = resolveSafeLocalPath(this.settings.filePath);
+      if (!fs.existsSync(safePath)) throw new Error('Documentation file not found.');
+      const ext = path.extname(safePath).toLowerCase();
+      if (ext === '.pdf') {
+        const buffer = fs.readFileSync(safePath);
+        const { text, totalPages } = await extractPdfTextFromBuffer(buffer);
+        if (!text) throw new Error('PDF contains no selectable text (scanned PDFs require OCR).');
+        return splitIntoChunks(text, `${this.name} (${totalPages}p PDF)`);
+      }
+      const text = fs.readFileSync(safePath, 'utf8');
+      return splitIntoChunks(text, path.basename(safePath));
+    }
+    return [];
+  }
+
+  async testConnection() {
+    const start = Date.now();
+    try {
+      const chunks = await this.loadChunks();
+      return {
+        ok: true,
+        latencyMs: Date.now() - start,
+        summary: `Connected — ${chunks.length} searchable passage(s) indexed.`
+      };
+    } catch (err) {
+      return { ok: false, latencyMs: Date.now() - start, error: err.message };
+    }
+  }
+
+  async query(params = {}, context = {}) {
+    const access = this.assertCustomerAccess(context);
+    if (!access.ok) return access;
+
+    const chunks = await this.loadChunks();
+    const matches = rankChunks(chunks, params.query || '', Math.min(5, Number(params.limit) || 3));
+    return {
+      ok: true,
+      connectorId: this.id,
+      connectorName: this.name,
+      connectorType: this.type,
+      capability: this.capability,
+      records: matches.map(m => ({
+        heading: m.heading || this.name,
+        excerpt: m.text,
+        source: m.source || this.name,
+        score: Number(m.score.toFixed(2))
+      })),
+      totalMatched: matches.length,
+      sources: matches.map(m => ({ label: m.heading || m.source || this.name, url: m.sourceUrl || '' }))
+    };
+  }
+}
+
+module.exports = {
+  DocsConnector,
+  splitIntoChunks,
+  rankChunks,
+  extractPdfTextFromBuffer
+};

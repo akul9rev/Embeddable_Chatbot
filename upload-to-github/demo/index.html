@@ -494,22 +494,22 @@
 
     const DEMO_META = {
       'noir-vogue': {
-        category: 'Fashion store · Demo',
+        category: 'Fashion store · Live JSON catalog & auth orders',
         name: 'Noir Vogue',
-        desc: 'Minimalist clothing boutique answering sizing, outfit pairings, Mumbai & Delhi delivery, and 30-day returns.',
-        prompts: ['Style an outfit', 'Do you deliver to Delhi?', 'Delivery charges kitne hain?', 'Do you deliver internationally?']
+        desc: 'Connected to a live product catalog (budget + inventory checks) and a protected customer orders connector (requires signed visitor token).',
+        prompts: ['Show jackets under ₹3,500', 'Is Merino Rib Knit in stock?', 'Where is my order ORD-1001?', 'Style an outfit']
       },
       'spice-garden': {
-        category: 'Restaurant · Demo',
+        category: 'Restaurant · Live CSV menu',
         name: 'Spice Garden',
-        desc: 'Contemporary Indian cafe answering menu, vegan dishes, Sunday hours, Indiranagar location, and table bookings.',
-        prompts: ['Kya aap Sunday ko open ho?', 'Menu highlights', 'Vegan options?', 'Book a table']
+        desc: 'Connected to a live CSV restaurant menu with dietary tags, prices, and dish availability.',
+        prompts: ['Show vegan dishes under ₹450', 'Kya aap Sunday ko open ho?', 'Menu highlights', 'Book a table']
       },
       'default': {
-        category: 'SaaS business · Demo',
+        category: 'SaaS business · Docs RAG connector',
         name: 'CloudDesk',
-        desc: 'Shared team inbox software answering plans, free trial, setup time, and refund terms.',
-        prompts: ['Pricing', 'Is there a free trial?', 'How long does setup take?', 'Contact support']
+        desc: 'Connected to searchable product & API documentation via chunked retrieval.',
+        prompts: ['How do webhooks work?', 'What are the API rate limits?', 'Pricing', 'Is there a free trial?']
       },
       'apex-academy': {
         category: 'Educational institute · Demo',
@@ -524,10 +524,10 @@
         prompts: ['Services', 'Pricing', 'How long does a project take?', 'Book a call']
       },
       'brightleaf-clinic': {
-        category: 'Healthcare · Demo',
+        category: 'Healthcare · Live appointment slots',
         name: 'Brightleaf Dental',
-        desc: 'Family dental clinic answering new patient exams, accepted insurance plans, clinic hours, and booking.',
-        prompts: ['New patient exam', 'Insurance accepted', 'Thanks, what are your opening hours?', 'Book an appointment']
+        desc: 'Connected to an appointment availability dataset alongside clinic FAQs, insurance, and hours.',
+        prompts: ['Any slots available tomorrow?', 'Insurance accepted', 'Thanks, what are your opening hours?', 'New patient exam']
       }
     };
 
