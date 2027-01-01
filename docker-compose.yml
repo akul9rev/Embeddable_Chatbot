@@ -11,7 +11,9 @@ services:
       DAILY_AI_REQUEST_CAP: ${DAILY_AI_REQUEST_CAP:-250}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-*}
       ADMIN_API_KEY: ${ADMIN_API_KEY:-change-me-in-production}
+      CUSTOMER_TOKEN_SECRET: ${CUSTOMER_TOKEN_SECRET:-change-me-in-production}
       DATABASE_URL: postgres://chatbot:chatbot@postgres:5432/chatbot
+      DATABASE_SSL: "false"
       REQUIRE_PERSISTENT_DB: "true"
       LEAD_WEBHOOK_URL: ${LEAD_WEBHOOK_URL:-}
     depends_on:
