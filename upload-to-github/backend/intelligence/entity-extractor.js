@@ -962,6 +962,8 @@ function extractTypedFieldConstraints(text) {
       const rest = curMasked2.slice(cursor);
       const tm = rest.match(tailRe);
       if (!tm) break;
+      // A currency after the amount starts a price clause, not another stock bound.
+      if (/^\s*(?:\b(?:inr|rs|rupees?|usd|dollars?|eur|euros?|gbp|pounds?|aud|cad|aed)\b|[$\u20ac\u00a3\u20b9])/i.test(rest.slice(tm[0].length))) break;
       const tStart = cursor;
       const tEnd = cursor + tm[0].length;
       pushStockOp(tm, tStart, tEnd, tm[0]);
@@ -1114,6 +1116,22 @@ function extractTypedFieldConstraints(text) {
  * instead of silently running an impossible SQL predicate or mislabeling the range.
  */
 function detectContradictoryConstraints(plan = {}) {
+  const text = plan.normalized || '';
+  // A single interval cannot represent a union. Never silently drop a branch.
+  const stockBound = plan.minStock != null || plan.maxStock != null;
+  if (stockBound && /\d(?:\s+(?:units?|items?|in|stock))*\s+or\s+(?:(?:stock|inventory|quantity|price)\s+)?(?:above|below|over|under|greater|less|fewer|at\s+(?:least|most)|exactly|[<>]=?|\d)/i.test(text)) {
+    return { contradictory: true, field: 'stock', message: 'I can check one stock range at a time. Which range should I check first?' };
+  }
+  // Keep display currency requests separate from amounts used as bounds.
+  const currencies = new Set();
+  for (const m of text.matchAll(/(?:\b(?:inr|rs|rupees?|usd|dollars?|eur|euros?|gbp|pounds?)\b|[$\u20ac\u00a3\u20b9])/gi)) {
+    if (/\d\s*$/.test(text.slice(0, m.index)) || /^\s*\.?\s*\d/.test(text.slice(m.index + m[0].length))) {
+      currencies.add(detectCurrencyInfo(m[0]).currency);
+    }
+  }
+  if (currencies.size > 1) {
+    return { contradictory: true, field: 'price', message: 'Those prices use different currencies. Please give both limits in the same currency.' };
+  }
   const cur = plan.currency || 'INR';
   if (plan.minPrice != null && plan.maxPrice != null) {
     if (plan.minPrice > plan.maxPrice) {

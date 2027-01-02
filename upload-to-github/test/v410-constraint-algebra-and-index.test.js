@@ -160,6 +160,13 @@ describe('v4.10 #1, #2, #3, #4 & #6 — Canonical Intersection, Field Inheritanc
     try {
       await waitForHealth(srv.baseUrl);
       const cases = [
+        { q: 'Total stock with stock above 2 and under 300 rupees', re: /\b5 units\b/i },
+        { q: 'Total stock with stock below 4 or above 6', re: /one stock range/i },
+        { q: 'Total stock with stock below 4 or stock above 6', re: /one stock range/i },
+        { q: 'Total stock with stock above 2 and below 5 or above 6', re: /one stock range/i },
+        { q: 'Total stock over USD 10 and under INR 300', re: /same currency/i },
+        { q: 'Total stock under INR 300 and over USD 10', re: /same currency/i },
+        { q: 'Average price of products with stock below 4', re: /449\b/, labelRe: /fewer than 4 units/i },
         { q: 'Average price of products with stock above 2 and stock above 4', re: /₹199\b/ },
         { q: 'Average price of products with stock above 4 and stock above 2', re: /₹199\b/ },
         { q: 'Total stock under 300 and under 100', re: /\b0 units\b/i },
@@ -181,6 +188,7 @@ describe('v4.10 #1, #2, #3, #4 & #6 — Canonical Intersection, Field Inheritanc
       for (let i = 0; i < cases.length; i += 1) {
         const tc = cases[i];
         const r = await askBoth(srv.baseUrl, srv.configId, tc.q, i);
+        assert.doesNotMatch(r.httpAnswer, /\b(?:undefined|null|NaN)\b/);
         assert.match(r.httpAnswer, tc.re, `HTTP failed for "${tc.q}": ${r.httpAnswer}`);
         if (tc.labelRe) assert.match(r.httpAnswer, tc.labelRe, `Boundary wording failed for "${tc.q}": ${r.httpAnswer}`);
         if (tc.notRe) assert.doesNotMatch(r.httpAnswer, tc.notRe, `Unexpected match for "${tc.q}": ${r.httpAnswer}`);

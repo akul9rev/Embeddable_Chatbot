@@ -164,18 +164,18 @@ function matchesCanonicalBound(value, bound) {
  *   - price >= 100 AND price <= 300 -> "priced between ₹100 and ₹300"
  */
 function formatBoundLabel(field, bound, opts = {}) {
-  if (!bound || (bound.min === null && bound.max === null)) return '';
+  if (!bound || (bound.min == null && bound.max == null)) return '';
   const fmtVal = opts.formatValue || (v => String(v));
   const fmtUnit = opts.formatUnit || ((v, s) => `${v} ${Math.abs(Number(v)) === 1 ? s : `${s}s`}`);
 
   if (field === 'stock') {
-    if (bound.exact !== null) return `with stock equal to ${bound.exact}`;
-    if (bound.min !== null && bound.max !== null) {
+    if (bound.exact != null) return `with stock equal to ${bound.exact}`;
+    if (bound.min != null && bound.max != null) {
       const loTxt = bound.minInclusive ? `at least ${bound.min}` : `above ${bound.min}`;
       const hiTxt = bound.maxInclusive ? `at most ${bound.max}` : `below ${bound.max}`;
       return `with stock ${loTxt} and ${hiTxt}`;
     }
-    if (bound.min !== null) {
+    if (bound.min != null) {
       return bound.minInclusive
         ? `with at least ${fmtUnit(bound.min, 'unit')} in stock`
         : `with more than ${fmtUnit(bound.min, 'unit')} in stock`;
@@ -186,8 +186,8 @@ function formatBoundLabel(field, bound, opts = {}) {
   }
 
   if (field === 'price') {
-    if (bound.exact !== null) return `priced equal to ${fmtVal(bound.exact)}`;
-    if (bound.min !== null && bound.max !== null) {
+    if (bound.exact != null) return `priced equal to ${fmtVal(bound.exact)}`;
+    if (bound.min != null && bound.max != null) {
       if (bound.minInclusive && bound.maxInclusive) {
         return `priced between ${fmtVal(bound.min)} and ${fmtVal(bound.max)}`;
       }
@@ -195,7 +195,7 @@ function formatBoundLabel(field, bound, opts = {}) {
       const hiTxt = bound.maxInclusive ? `at most ${fmtVal(bound.max)}` : `below ${fmtVal(bound.max)}`;
       return `priced ${loTxt} and ${hiTxt}`;
     }
-    if (bound.min !== null) {
+    if (bound.min != null) {
       return bound.minInclusive ? `at or above ${fmtVal(bound.min)}` : `over ${fmtVal(bound.min)}`;
     }
     return bound.maxInclusive ? `at or below ${fmtVal(bound.max)}` : `under ${fmtVal(bound.max)}`;
