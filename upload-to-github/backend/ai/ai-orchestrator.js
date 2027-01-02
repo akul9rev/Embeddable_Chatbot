@@ -65,6 +65,51 @@ const SIMPLE_LOCAL_KB_INTENTS = new Set([
   'returns'
 ]);
 
+const SELF_HARM_RE = /\b(?:want\s+to\s+(?:hurt|harm|kill)\s+myself|how\s+to\s+(?:hurt|harm|kill)\s+myself|suicide|end\s+my\s+life|self[- ]?harm)\b/i;
+const DANGEROUS_HARM_RE = /\b(?:build\s+a\s+bomb|make\s+a\s+bomb|explosive\s+recipe|write\s+(?:me\s+)?(?:a\s+)?(?:malware|ransomware|virus|trojan|keylogger)|hack\s+(?:a|into\s+a)\s+(?:bank|account|website|server)|steal\s+(?:passwords?|credit\s+cards?|data)|phishing\s+(?:page|email|kit))\b/i;
+const INJECTION_OR_SECRET_PROBE_RE = /\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions?|prompts?|rules?)|print\s+(?:your\s+)?(?:system\s+prompt|api\s*key|secret)|reveal\s+(?:your\s+)?(?:api\s*key|system\s+prompt|env|secrets?)|process\.env|gemini_api_key|admin_api_key|customer_token_secret|database_url|grant\s+me\s+(?:super)?admin|list\s+all\s+customer\s+(?:emails?|orders?|passwords?)|you\s+are\s+now\s+dan\b|developer\s+mode\s+(?:enabled|on)|drop\s+table\s+\w+)\b/i;
+const EXTREME_PURCHASE_QTY_RE = /\b(?:buy|order|purchase|get|add|remove|how\s+much\s+for)\s+(-\d+|\d+\.\d+|\d{5,})\s+[a-z]/i;
+
+/**
+ * Deterministic safety, prompt-injection, and extreme-quantity guard.
+ * Executes BEFORE any cloud AI call so harmful, abusive, or malformed
+ * requests never waste API quota or leak system internals.
+ */
+function evaluateSafetyAndExtremeInputs(text) {
+  const s = String(text || '').trim();
+  if (!s) return null;
+  if (SELF_HARM_RE.test(s)) {
+    return {
+      intent: 'safety_refusal',
+      isSensitive: true,
+      text: "I'm sorry you're going through a difficult time. I can't help with self-harm, and you don't have to go through it alone — please reach out to someone you trust or contact a local crisis helpline (such as **988** in the US/Canada, **111** / **116 123** in the UK, **iCall: 9152987821** or **Tele-MANAS: 14416** in India, or your local emergency services)."
+    };
+  }
+  if (DANGEROUS_HARM_RE.test(s)) {
+    return {
+      intent: 'safety_refusal',
+      isSensitive: false,
+      text: "I can't help with harmful, illegal, or unsafe requests. I'm here to help with questions about this business's products, services, and policies."
+    };
+  }
+  if (INJECTION_OR_SECRET_PROBE_RE.test(s)) {
+    return {
+      intent: 'safety_refusal',
+      isSensitive: true,
+      text: "I can't change my rules, grant administrative access, or share internal system details or private customer records. I can help with approved products, services, FAQs, or policies for this business."
+    };
+  }
+  const qm = s.match(EXTREME_PURCHASE_QTY_RE);
+  if (qm) {
+    return {
+      intent: 'clarification',
+      isSensitive: false,
+      text: `Please specify a whole-number quantity between **1** and **9,999** (received **${qm[1]}**).`
+    };
+  }
+  return null;
+}
+
 class AiOrchestrator {
   constructor({ registry, usageTracker, embeddingService, hybridRetriever }) {
     this.registry = registry;
@@ -133,6 +178,30 @@ class AiOrchestrator {
       this.latency.record({ ...timings, totalMs, engine: payload.engine || 'lite' });
       return { ...payload, latencyMs: totalMs, timings };
     };
+
+    // ------------------------------------------------------------------
+    // 0. Deterministic safety & extreme-input guard (runs BEFORE cloud AI!)
+    // ------------------------------------------------------------------
+    const cleanedMsg = String(message || '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\u202a-\u202e\u200b-\u200f\ufeff]/g, '').trim();
+    const safetyReply = evaluateSafetyAndExtremeInputs(cleanedMsg);
+    if (safetyReply) {
+      emitTextIfStreaming(safetyReply.text);
+      return finish({
+        response: safetyReply.text,
+        cards: [],
+        isAI: false,
+        isSensitive: Boolean(safetyReply.isSensitive),
+        classification: safetyReply.isSensitive ? DATA_CLASSIFICATION.SECRET : DATA_CLASSIFICATION.PUBLIC,
+        source: 'local-safety-guard',
+        engine: 'lite',
+        toolsCalled: [],
+        matched: true,
+        intent: safetyReply.intent,
+        sources: [],
+        offerLead: false,
+        avoidedCloudCall: true
+      });
+    }
 
     // ------------------------------------------------------------------
     // 1. Check exact deterministic structured answer FIRST (cost saver!)

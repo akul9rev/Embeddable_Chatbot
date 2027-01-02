@@ -230,18 +230,28 @@ function getOrCreateSession(sessionId, configId) {
 }
 
 function validateChatPayload(body) {
-  const rawMessage = body?.message;
-  if (typeof rawMessage !== 'string' || !rawMessage.trim()) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: 'Invalid request body. Expected a JSON object.' };
+  }
+  const rawMessage = body.message;
+  if (typeof rawMessage !== 'string') {
     return { error: 'Please enter a message.' };
   }
-  const message = rawMessage.trim();
+  const message = rawMessage.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\u202a-\u202e\u200b-\u200f\ufeff]/g, '').trim();
+  if (!message) {
+    return { error: 'Please enter a message.' };
+  }
   if (message.length > MAX_MESSAGE_LENGTH) {
     return { error: `Message is too long (maximum ${MAX_MESSAGE_LENGTH} characters).` };
   }
-  const configId = sanitizeConfigId(body?.configId || 'default');
-  const sessionId = sanitizeSessionId(body?.sessionId);
-  const pageContext = body?.pageContext && typeof body.pageContext === 'object' ? body.pageContext : null;
-  const includeDraft = Boolean(body?.previewDraft);
+  const rawConfigId = body.configId === undefined || body.configId === null || body.configId === '' ? 'default' : String(body.configId).trim();
+  if (!isValidConfigId(rawConfigId)) {
+    return { error: 'Invalid configId.' };
+  }
+  const configId = sanitizeConfigId(rawConfigId);
+  const sessionId = sanitizeSessionId(body.sessionId);
+  const pageContext = body.pageContext && typeof body.pageContext === 'object' && !Array.isArray(body.pageContext) ? body.pageContext : null;
+  const includeDraft = Boolean(body.previewDraft);
   return { message, configId, sessionId, pageContext, includeDraft };
 }
 
@@ -1322,7 +1332,11 @@ app.get('/api/admin/connectors', authenticateAdmin, (req, res) => {
 
 app.post('/api/admin/connectors', authenticateAdmin, async (req, res) => {
   try {
-    const configId = sanitizeConfigId(req.body?.configId || 'default');
+    const rawCfg = req.body?.configId === undefined || req.body?.configId === null || req.body?.configId === '' ? 'default' : String(req.body.configId).trim();
+    if (!isValidConfigId(rawCfg)) {
+      return res.status(400).json({ success: false, error: 'Invalid configId.' });
+    }
+    const configId = sanitizeConfigId(rawCfg);
     if (!canAccessConfig(req.auth, configId)) {
       return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
     }
@@ -1467,7 +1481,11 @@ app.post('/api/understanding/spreadsheet', authenticateAdmin, rateLimit, async (
   try {
     // Optionally save immediately as a read-only JSON connector when owner confirms
     if (req.body?.saveAsConnector && req.body?.configId) {
-      const configId = sanitizeConfigId(req.body.configId);
+      const rawCfg = String(req.body.configId).trim();
+      if (!isValidConfigId(rawCfg)) {
+        return res.status(400).json({ success: false, error: 'Invalid configId.' });
+      }
+      const configId = sanitizeConfigId(rawCfg);
       if (!canAccessConfig(req.auth, configId)) {
         return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
       }
@@ -1623,6 +1641,9 @@ app.post('/api/admin/ai/provider', authenticateAdmin, (req, res) => {
 });
 
 app.post('/api/admin/ai/test', authenticateAdmin, async (req, res) => {
+  if (req.auth.role !== 'superadmin') {
+    return res.status(403).json({ success: false, error: 'Only superadmin can run provider connection tests.' });
+  }
   const target = String(req.body?.provider || providerRegistry.primaryName || 'local').toLowerCase();
   if (target === 'local' || target === 'none') {
     const local = embeddingService.getStatus();
@@ -1642,9 +1663,22 @@ app.post('/api/admin/ai/test', authenticateAdmin, async (req, res) => {
 });
 
 app.get('/api/admin/ai/usage', authenticateAdmin, (req, res) => {
+  const summary = usageTracker.getSummary();
+  if (req.auth.role !== 'superadmin' && Array.isArray(req.auth.allowedConfigIds)) {
+    const allowed = new Set(req.auth.allowedConfigIds);
+    const filteredBiz = {};
+    for (const [k, v] of Object.entries(summary.byBusiness || {})) {
+      if (allowed.has(k)) filteredBiz[k] = v;
+    }
+    return res.json({
+      success: true,
+      usage: { ...summary, byBusiness: filteredBiz, bySession: {} },
+      retrieval: hybridRetriever.getStats()
+    });
+  }
   res.json({
     success: true,
-    usage: usageTracker.getSummary(),
+    usage: summary,
     retrieval: hybridRetriever.getStats()
   });
 });
@@ -1896,6 +1930,12 @@ app.get('/embed-frame', async (req, res, next) => {
 
 // Error & 404 handlers
 app.use((err, req, res, next) => {
+  if (err && (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400))) {
+    return res.status(400).json({ success: false, error: 'Invalid JSON request body.' });
+  }
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ success: false, error: 'Request payload is too large.' });
+  }
   console.error('Server request failed');
   res.status(500).json({ success: false, error: 'Internal server error', message: 'Something went wrong' });
 });

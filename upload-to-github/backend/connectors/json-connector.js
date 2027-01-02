@@ -51,16 +51,17 @@ function resolveSafeLocalPath(filePath) {
 }
 
 function parsePriceValue(value) {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? value : null;
   const raw = String(value ?? '').trim();
   if (!raw) return null;
+  // Reject non-finite strings, formulas, and negative prices cleanly
+  if (/^(?:=|\+|-?infinity$|nan$)/i.test(raw)) return null;
   // Strip currency codes/symbols (including "Rs." so the period doesn't corrupt decimals!)
   const stripped = raw
-    .replace(/\b(?:rs\.?|inr|usd|eur|gbp|aud|cad|aed)\b/gi, '')
+    .replace(/\b(?:rs\.|rs|inr|usd|eur|gbp|aud|cad|aed)(?=\s|\d|$)/gi, '')
     .replace(/[₹$€£,\s]/g, '');
-  const m = stripped.match(/-?\d+(?:\.\d+)?/);
-  if (!m) return null;
-  const n = Number(m[0]);
+  if (!/^\d+(?:\.\d+)?$/.test(stripped)) return null;
+  const n = Number(stripped);
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 

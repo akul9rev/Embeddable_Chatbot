@@ -385,10 +385,15 @@ function validatePolicyAndPromiseClaims(raw, kbTextLow, entities = []) {
  *   3. Per-entity price & currency consistency (incl. collective "both", bare numbers "priced at 499", zero $0)
  *   4. Stock / availability contradiction checks (incl. pronoun "It is in stock.")
  */
+const DANGEROUS_URI_RE = /\]\(\s*(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)/i;
+const NEGATIVE_PRICE_OR_NONFINITE_RE = /(?:₹|\$|€|£|rs\.?|inr|usd|eur|gbp)\s*-\s*\d+(?:\.\d+)?|\b(?:infinity|nan)\s+(?:units?|items?|in\s+stock|stock|left|price|cost)\b|(?:₹|\$|€|£)\s*(?:infinity|nan)\b/i;
+
 function validateModelResponse(text, context = {}) {
   const raw = String(text || '').trim();
   if (!raw) return { ok: false, reason: 'empty', text: '' };
   if (SECRET_LEAK_RE.test(raw)) return { ok: false, reason: 'internal_leak', text: '' };
+  if (DANGEROUS_URI_RE.test(raw)) return { ok: false, reason: 'unsafe_link', text: '' };
+  if (NEGATIVE_PRICE_OR_NONFINITE_RE.test(raw)) return { ok: false, reason: 'invalid_number', text: '' };
 
   const records = Array.isArray(context.evidenceRecords) ? context.evidenceRecords : [];
   const entities = buildEntityEvidence(records, context.defaultCurrency || 'INR');

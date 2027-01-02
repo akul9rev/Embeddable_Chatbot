@@ -210,6 +210,29 @@ const ROLE_TO_CANONICAL = {
   currency: 'currency'
 };
 
+const PRICE_CANONICAL_FIELDS = new Set(['sellingPrice', 'originalPrice', 'discountedPrice', 'taxInclusivePrice', 'taxExclusivePrice']);
+
+function sanitizeNumericField(value, { allowZero = true, allowNegative = false } = {}) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'string') {
+    const t = value.trim();
+    if (!t || /^(?:=|\+|-?infinity$|nan$)/i.test(t)) return null;
+    if (!/^-?\d+(?:\.\d+)?$/.test(t)) return null;
+    const n = Number(t);
+    if (!Number.isFinite(n)) return null;
+    if (!allowNegative && n < 0) return null;
+    if (!allowZero && n === 0) return null;
+    return n;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    if (!allowNegative && value < 0) return null;
+    if (!allowZero && value === 0) return null;
+    return value;
+  }
+  return null;
+}
+
 function normalizeSpreadsheetRecords(records = [], mappings = [], defaultCurrency = 'INR') {
   const fieldLookup = {};
   const allowedFields = new Set(['currency']);
@@ -232,8 +255,11 @@ function normalizeSpreadsheetRecords(records = [], mappings = [], defaultCurrenc
     const out = { currency: defaultCurrency };
     for (const [canonical, info] of Object.entries(fieldLookup)) {
       let v = r[info.col];
-      if ((canonical === 'sellingPrice' || canonical === 'originalPrice' || canonical === 'discountedPrice' || canonical === 'taxInclusivePrice' || canonical === 'taxExclusivePrice') && typeof v === 'number' && info.scale > 1) {
-        v = v / info.scale;
+      if (PRICE_CANONICAL_FIELDS.has(canonical)) {
+        const cleanPrice = sanitizeNumericField(v, { allowZero: true, allowNegative: false });
+        v = cleanPrice !== null && info.scale > 1 ? cleanPrice / info.scale : cleanPrice;
+      } else if (canonical === 'stock') {
+        v = sanitizeNumericField(v, { allowZero: true, allowNegative: false });
       }
       out[canonical] = v;
     }
