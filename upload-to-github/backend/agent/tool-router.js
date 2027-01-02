@@ -8,7 +8,7 @@
  * multi-turn state tracking, disambiguation, and natural response composition.
  */
 
-const { extractPriceBounds, extractDietary, extractCategory, extractExcludeCategories, extractSortAndLimit, extractOrderId, extractDateHint } = require('../intelligence/entity-extractor');
+const { extractPriceBounds, extractDietary, extractCategory, extractExcludeCategories, extractSortAndLimit, extractOrderId, extractDateHint, extractQuotationOps } = require('../intelligence/entity-extractor');
 const { isFollowUpRefinement } = require('../intelligence/intent-classifier');
 const { buildQueryPlan, toConnectorParams } = require('../intelligence/query-planner');
 const { resolveReferencedProduct } = require('../intelligence/conversation-state');
@@ -811,11 +811,13 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
       .sort((a, b) => ((Number(b.priority) || 0) - (Number(a.priority) || 0)) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   };
 
-  // Handle explicit "start over" filter reset
-  if (plan.asksReset) {
+  // Handle explicit "start over" filter reset (also clears any active quotation!)
+  if (plan.asksReset || /^(?:cancel|clear|reset)\s+(?:my\s+|the\s+)?(?:quote|quotation|order|cart|list)\b/i.test(plan.raw)) {
     return {
       handled: true,
-      answer: 'Cleared your previous filters. What would you like to look for?',
+      answer: /^(?:cancel|clear|reset)\s+(?:my\s+|the\s+)?(?:quote|quotation|order|cart|list)\b/i.test(plan.raw)
+        ? 'Cleared your estimated quotation. Let me know if you want to start a new one.'
+        : 'Cleared your previous filters. What would you like to look for?',
       cards: [],
       toolUsed: 'context',
       records: [],
@@ -836,6 +838,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         excludeKeywords: [],
         sortBy: null,
         selectedProduct: null,
+        quotationState: null,
         lastRecords: []
       }
     };
@@ -943,16 +946,29 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     };
   }
 
-  // 1c. Multi-product purchase & subtotal requests ("Can I buy 4 Orbit Lamps and 2 Nova Lamps?")
-  // Aggregates repeated resolved SKUs/products BEFORE checking inventory, enforces
-  // pack-unit verification, requested currency disclosure, source freshness propagation,
-  // and refuses to emit a complete order total when ANY segment is unresolved, missing, or invalid!
-  const hasMultiOrPartialPurchase = Array.isArray(plan.purchaseItems) && (
+  // 1c. Multi-product purchase, subtotal & multi-turn quotation requests
+  // Supports both initial lists ("How much for 2 Desk Fans and 1 Table Fan?")
+  // and follow-up edits ("Actually make it 3 Desk Fans.", "Remove Table Fan.").
+  // Always refreshes prices & stock from live connectors — never caches stale totals!
+  const hasBaseMultiOrPartial = Array.isArray(plan.purchaseItems) && (
     plan.purchaseItems.length >= 2 ||
     (plan.purchaseItems.length >= 1 && Array.isArray(plan.purchaseUnresolved) && plan.purchaseUnresolved.length > 0) ||
     (plan.purchaseItems.length >= 1 && Array.isArray(plan.purchaseOps) && plan.purchaseOps.length > 0)
   );
+  const activeQuoteItems = Array.isArray(prevState?.quotationState?.items) ? prevState.quotationState.items : [];
+  const isBudgetRefinementOnly = /\b(?:under|below|above|over|between|cheaper|more\s+expensive|budget)\b/i.test(plan.raw);
+  const standaloneQuote = (!hasBaseMultiOrPartial && activeQuoteItems.length > 0 && !isBudgetRefinementOnly)
+    ? extractQuotationOps(plan.raw)
+    : { ops: [], cancel: false, unresolved: [] };
+  const isFollowUpQuoteEdit = !hasBaseMultiOrPartial && activeQuoteItems.length > 0 && (standaloneQuote.ops.length > 0 || standaloneQuote.unresolved.length > 0);
+  const hasMultiOrPartialPurchase = hasBaseMultiOrPartial || isFollowUpQuoteEdit;
+
   if (hasMultiOrPartialPurchase) {
+    const effectiveItems = isFollowUpQuoteEdit
+      ? activeQuoteItems.map(it => ({ quantity: it.quantity, phrase: it.sku || it.name, ...(it.unit ? { unit: it.unit } : {}) }))
+      : plan.purchaseItems;
+    const effectiveOps = isFollowUpQuoteEdit ? standaloneQuote.ops : (Array.isArray(plan.purchaseOps) ? plan.purchaseOps : []);
+    const effectiveUnresolved = isFollowUpQuoteEdit ? standaloneQuote.unresolved : (Array.isArray(plan.purchaseUnresolved) ? plan.purchaseUnresolved : []);
     const asksBuy = /\b(?:can\s+i\s+(?:buy|order|purchase|get)|i\s+(?:want|need)\s+to\s+(?:buy|order)|available|stock)\b/i.test(plan.raw);
     const lines = [];
     const matchedRecs = [];
@@ -960,7 +976,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     const seenSrc = new Set();
     let allUnavailable = [];
     const aggregated = new Map(); // stable key -> { rec, qty, name }
-    const unresolvedSegments = Array.isArray(plan.purchaseUnresolved) ? [...plan.purchaseUnresolved] : [];
+    const unresolvedSegments = [...effectiveUnresolved];
     let allAvailable = unresolvedSegments.length === 0;
     let allHaveKnownPrice = unresolvedSegments.length === 0;
     let hasInvalidQty = false;
@@ -972,7 +988,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
       lines.push(`- **"${seg}"** — could not identify product or quantity; please clarify.`);
     }
 
-    for (const item of plan.purchaseItems) {
+    for (const item of effectiveItems) {
       if (item.quantity <= 0) {
         hasInvalidQty = true;
         allAvailable = false;
@@ -1025,10 +1041,10 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
       }
     }
 
-    // Apply explicit purchase corrections (replace quantity / remove item) AFTER SKU resolution!
-    const purchaseOps = Array.isArray(plan.purchaseOps) ? plan.purchaseOps : [];
+    // Apply explicit purchase corrections (replace quantity / add / remove) AFTER SKU resolution!
+    const purchaseOps = effectiveOps;
     for (const op of purchaseOps) {
-      if (op.op === 'replace') {
+      if (op.op === 'replace' || op.op === 'add') {
         if (op.quantity <= 0) {
           hasInvalidQty = true;
           allAvailable = false;
@@ -1067,7 +1083,8 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         const sk = `${conn.name}:${conn.type}`;
         if (!seenSrc.has(sk)) { seenSrc.add(sk); usedSrcs.push({ label: conn.name, type: conn.type }); }
         if (aggregated.has(idKey)) {
-          aggregated.get(idKey).qty = effectiveQty;
+          if (op.op === 'add') aggregated.get(idKey).qty += effectiveQty;
+          else aggregated.get(idKey).qty = effectiveQty;
         } else {
           aggregated.set(idKey, { rec, qty: effectiveQty, name: itemName });
           matchedRecs.push(rec);
@@ -1140,7 +1157,32 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
       }
     }
 
-    if (matchedRecs.length > 0 || unresolvedSegments.length > 0 || hasInvalidQty || hasUnverifiedUnit || lines.length > 0) {
+    if (matchedRecs.length > 0 || unresolvedSegments.length > 0 || hasInvalidQty || hasUnverifiedUnit || lines.length > 0 || isFollowUpQuoteEdit) {
+      if (aggregated.size === 0 && unresolvedSegments.length === 0 && !hasInvalidQty && !hasUnverifiedUnit) {
+        return {
+          handled: true,
+          answer: 'Your estimated quotation is now empty. Let me know what items you would like to price next.',
+          cards: [],
+          toolUsed: 'multi_purchase',
+          records: [],
+          sources: usedSrcs,
+          unavailableSources: allUnavailable,
+          freshnessStatus: isBackup ? 'stale_backup' : 'current',
+          matched: true,
+          intent: 'purchase_availability',
+          nextQueryState: { ...prevState, lastRecords: [], selectedProduct: null, quotationState: null, unavailableSources: allUnavailable, freshnessStatus: isBackup ? 'stale_backup' : 'current' }
+        };
+      }
+      const nextQuoteState = (aggregated.size > 0 && unresolvedSegments.length === 0 && !hasInvalidQty && !hasUnverifiedUnit)
+        ? {
+            items: [...aggregated.entries()].map(([key, entry]) => ({
+              key,
+              sku: entry.rec.sku ? String(entry.rec.sku) : null,
+              name: entry.name,
+              quantity: entry.qty
+            }))
+          }
+        : (prevState?.quotationState || null);
       let summary = '';
       if (unresolvedSegments.length > 0 || hasInvalidQty || hasUnverifiedUnit || !allHaveKnownPrice) {
         summary = '\n\nI cannot calculate a complete order total or confirm the full order until all requested items, units, and valid quantities are resolved.';
@@ -1152,7 +1194,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           summary = `\n\nEstimated total from backup records: **${formatMoney(grandTotal, onlyCur)}** (live prices and inventory cannot be confirmed right now).`;
         } else {
           summary = allAvailable
-            ? `\n\nEstimated total for the complete order: **${formatMoney(grandTotal, onlyCur)}**.`
+            ? `\n\nEstimated total for the complete order: **${formatMoney(grandTotal, onlyCur)}** *(estimated quotation only — not a placed order)*.`
             : `\n\nI cannot confirm the complete order right now because one or more items are unavailable, short on stock, or unconfirmed.`;
         }
       } else if (!allAvailable && asksBuy) {
@@ -1174,7 +1216,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         freshnessStatus,
         matched: true,
         intent: 'purchase_availability',
-        nextQueryState: { ...prevState, lastRecords: matchedRecs, selectedProduct: null, unavailableSources: allUnavailable, freshnessStatus }
+        nextQueryState: { ...prevState, lastRecords: matchedRecs, selectedProduct: null, quotationState: nextQuoteState, unavailableSources: allUnavailable, freshnessStatus }
       };
     }
   }

@@ -166,9 +166,99 @@ class ConnectorRegistry {
       dataClassification,
       cloudAiEnabled,
       cloudAllowedFields,
+      businessRules: Array.isArray(rawDef.businessRules) ? rawDef.businessRules : [],
       settings,
       updatedAt: new Date().toISOString()
     };
+  }
+
+  /**
+   * Shared connector data-refresh helper used by BOTH spreadsheet replacement and
+   * dashboard publication. Preserves existing privacy & operational restrictions
+   * unless explicitly overridden, NEVER reactivates disabled connectors, and NEVER
+   * silently expands `cloudAllowedFields` when new columns appear!
+   */
+  mergeConnectorDataPreservingPolicy(existingDef, dataPatch = {}) {
+    if (!existingDef) {
+      return {
+        def: this.buildCleanConnectorDef(dataPatch),
+        newUnapprovedColumns: []
+      };
+    }
+
+    const prevAllowed = Array.isArray(existingDef.allowedFields) ? existingDef.allowedFields.map(String) : [];
+    const nextAllowed = Array.isArray(dataPatch.allowedFields) ? dataPatch.allowedFields.map(String) : prevAllowed;
+    const prevCloudAllowed = Array.isArray(existingDef.cloudAllowedFields) ? existingDef.cloudAllowedFields.map(String) : [];
+    const prevSet = new Set(prevAllowed.map(c => c.toLowerCase()));
+    const newColumns = nextAllowed.filter(c => !prevSet.has(c.toLowerCase()));
+
+    const prevSettings = existingDef.settings && typeof existingDef.settings === 'object' ? existingDef.settings : {};
+    const patchSettings = dataPatch.settings && typeof dataPatch.settings === 'object' ? dataPatch.settings : {};
+    const mergedSettings = {
+      ...prevSettings,
+      ...patchSettings
+    };
+
+    // Preserve policy keys inside settings unless caller explicitly provided them
+    for (const policyKey of ['dataClassification', 'cloudAiEnabled', 'cloudAllowedFields', 'businessRules']) {
+      if (Object.prototype.hasOwnProperty.call(prevSettings, policyKey) && !Object.prototype.hasOwnProperty.call(patchSettings, policyKey)) {
+        mergedSettings[policyKey] = prevSettings[policyKey];
+      }
+    }
+
+    const prevRules = Array.isArray(existingDef.businessRules) ? existingDef.businessRules : [];
+    const nextRules = Array.isArray(dataPatch.businessRules) && dataPatch.businessRules.length > 0
+      ? dataPatch.businessRules
+      : prevRules;
+
+    const mergedDef = this.buildCleanConnectorDef({
+      ...existingDef,
+      id: existingDef.id,
+      configId: existingDef.configId,
+      name: dataPatch.name !== undefined ? dataPatch.name : existingDef.name,
+      sourceKey: dataPatch.sourceKey !== undefined ? dataPatch.sourceKey : existingDef.sourceKey,
+      type: dataPatch.type || existingDef.type,
+      capability: dataPatch.capability || existingDef.capability,
+      description: dataPatch.description !== undefined ? dataPatch.description : existingDef.description,
+      version: dataPatch.version !== undefined ? dataPatch.version : ((Number(existingDef.version) || 1) + 1),
+      // Operational & privacy fields preserved unless EXPLICITLY changed by authorized owner!
+      enabled: dataPatch.enabled !== undefined ? Boolean(dataPatch.enabled) : existingDef.enabled,
+      priority: dataPatch.priority !== undefined && Number.isFinite(Number(dataPatch.priority))
+        ? Number(dataPatch.priority)
+        : existingDef.priority,
+      requiresCustomerAuth: dataPatch.requiresCustomerAuth !== undefined
+        ? Boolean(dataPatch.requiresCustomerAuth)
+        : existingDef.requiresCustomerAuth,
+      customerIdField: dataPatch.customerIdField !== undefined
+        ? dataPatch.customerIdField
+        : existingDef.customerIdField,
+      dataClassification: dataPatch.dataClassification !== undefined
+        ? dataPatch.dataClassification
+        : existingDef.dataClassification,
+      cloudAiEnabled: dataPatch.cloudAiEnabled !== undefined
+        ? dataPatch.cloudAiEnabled
+        : existingDef.cloudAiEnabled,
+      // NEVER automatically add newly discovered columns to cloudAllowedFields!
+      cloudAllowedFields: dataPatch.cloudAllowedFields !== undefined
+        ? dataPatch.cloudAllowedFields
+        : prevCloudAllowed,
+      allowedFields: nextAllowed,
+      businessRules: nextRules,
+      settings: mergedSettings
+    });
+
+    const restrictedCloud = prevCloudAllowed.length > 0 || mergedDef.dataClassification !== 'PUBLIC' || !mergedDef.cloudAiEnabled;
+    const newUnapprovedColumns = restrictedCloud
+      ? newColumns.filter(c => !prevCloudAllowed.includes(c))
+      : [];
+
+    return { def: mergedDef, newUnapprovedColumns };
+  }
+
+  async refreshConnectorDataAsync(existingDef, dataPatch = {}) {
+    const { def, newUnapprovedColumns } = this.mergeConnectorDataPreservingPolicy(existingDef, dataPatch);
+    const saved = await this.saveConnectorAsync(def);
+    return { saved, newUnapprovedColumns };
   }
 
   saveConnector(rawDef) {

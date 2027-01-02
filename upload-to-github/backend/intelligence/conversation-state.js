@@ -34,6 +34,7 @@ function createEmptyState(configId) {
     lastSource: null,
     preferredLanguage: 'en',
     pendingClarification: null,
+    quotationState: null,
     verifiedCustomerId: null,
     updatedAt: Date.now()
   };
@@ -63,12 +64,31 @@ function applyStateUpdate(session, patch = {}, configId, verifiedCustomerId = nu
     ? patch.selectedProduct
     : (nextRecords.length === 1 ? nextRecords[0] : (patch.clearSelected ? null : prev.selectedProduct));
 
+  const quotationState = patch.quotationState !== undefined
+    ? (patch.quotationState && Array.isArray(patch.quotationState.items)
+        ? {
+            items: patch.quotationState.items.slice(0, 20).map(it => ({
+              key: String(it.key || ''),
+              sku: it.sku ? String(it.sku) : null,
+              name: String(it.name || ''),
+              quantity: Math.max(1, Number(it.quantity) || 1),
+              ...(it.unit ? { unit: String(it.unit) } : {})
+            })),
+            configId: String(configId || prev.configId || 'default'),
+            updatedAt: Date.now()
+          }
+        : null)
+    : (prev.quotationState && prev.quotationState.configId === String(configId || prev.configId || 'default')
+        ? prev.quotationState
+        : null);
+
   const next = {
     ...prev,
     ...patch,
     configId: String(configId || prev.configId || 'default'),
     lastRecords: nextRecords,
     selectedProduct,
+    quotationState,
     verifiedCustomerId: verifiedCustomerId ? String(verifiedCustomerId) : null,
     updatedAt: Date.now()
   };

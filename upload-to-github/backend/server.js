@@ -872,7 +872,9 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
         sourceName,
         sourceKey,
         capability,
-        priority: Number.isFinite(Number(sheet.priority)) ? Number(sheet.priority) : 10,
+        priority: Number.isFinite(Number(sheet.priority))
+          ? Number(sheet.priority)
+          : (existingMatch ? existingMatch.priority : 10),
         nextVersion: existingMatch ? (Number(existingMatch.version) || 1) + 1 : 1,
         normalizedRows: ruled.rows,
         allowedFields: ruled.allowedFields,
@@ -887,25 +889,29 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
     const published = await storage.publishWidgetConfig(configId, candidate, req.body?.note || 'Published from dashboard');
 
     let savedConnector = null;
+    let newUnapprovedColumns = [];
     if (preparedSheet) {
       try {
         if (preparedSheet.appliedRules.length > 0) {
           const existingProf = prevProfile || profileStore.createDefaultProfile(configId);
           await profileStore.saveAsync(configId, { ...existingProf, rules: preparedSheet.appliedRules }, 'Saved spreadsheet rules');
         }
-        savedConnector = await connectorRegistry.saveConnectorAsync({
+        const refreshed = await connectorRegistry.refreshConnectorDataAsync(prevConnector, {
           id: preparedSheet.connectorId,
           configId,
           name: preparedSheet.sourceName,
           sourceKey: preparedSheet.sourceKey,
           type: 'json',
           capability: preparedSheet.capability,
-          priority: preparedSheet.priority,
+          priority: Number.isFinite(Number(sheet?.priority)) ? Number(sheet.priority) : (prevConnector ? undefined : 10),
           version: preparedSheet.nextVersion,
           description: `Imported spreadsheet v${preparedSheet.nextVersion} (${preparedSheet.normalizedRows.length} rows, approved public columns only).`,
           allowedFields: preparedSheet.allowedFields,
+          businessRules: preparedSheet.appliedRules,
           settings: { records: preparedSheet.normalizedRows, indexedSnapshot: true }
         });
+        savedConnector = refreshed.saved;
+        newUnapprovedColumns = refreshed.newUnapprovedColumns;
         hybridRetriever.queryCache.invalidatePrefix(`${configId}::`);
         for (const s of chatSessions.values()) {
           if (s.configId === configId) {
@@ -956,6 +962,7 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
       savedConnector,
       appliedRules: preparedSheet?.appliedRules || [],
       ruleWarnings: preparedSheet?.ruleWarnings || [],
+      ...(newUnapprovedColumns.length ? { newUnapprovedColumns } : {}),
       warnings: getConfigWarnings(published)
     });
   } catch (error) {
@@ -1223,11 +1230,65 @@ app.patch('/api/admin/connectors/:id', authenticateAdmin, async (req, res) => {
     return res.status(400).json({ success: false, error: 'Built-in demo seed connectors cannot be modified.' });
   }
   try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const ALLOWED_PATCH_FIELDS = new Set([
+      'enabled', 'priority', 'name', 'description',
+      'dataClassification', 'cloudAiEnabled', 'cloudAllowedFields',
+      'requiresCustomerAuth', 'customerIdField'
+    ]);
+    const unsupported = Object.keys(body).filter(k => !ALLOWED_PATCH_FIELDS.has(k));
+    if (unsupported.length > 0) {
+      return res.status(400).json({
+        success: false,
+        error: `Unsupported connector patch field(s): ${unsupported.join(', ')}`
+      });
+    }
+
+    if (body.dataClassification !== undefined) {
+      const upper = String(body.dataClassification || '').trim().toUpperCase();
+      if (!Object.prototype.hasOwnProperty.call(DATA_CLASSIFICATION, upper)) {
+        return res.status(400).json({
+          success: false,
+          error: `Invalid dataClassification "${body.dataClassification}". Allowed: ${Object.keys(DATA_CLASSIFICATION).join(', ')}`
+        });
+      }
+      const cap = String(found.def.capability || '').toLowerCase();
+      const willRequireAuth = body.requiresCustomerAuth !== undefined ? Boolean(body.requiresCustomerAuth) : Boolean(found.def.requiresCustomerAuth);
+      if ((willRequireAuth || ['orders', 'customers', 'payments', 'billing', 'admin', 'credentials'].includes(cap)) && upper === DATA_CLASSIFICATION.PUBLIC) {
+        return res.status(400).json({
+          success: false,
+          error: `Cannot weaken mandatory data classification for capability "${cap}" or authenticated connector to PUBLIC.`
+        });
+      }
+    }
+
+    if (body.cloudAllowedFields !== undefined && !Array.isArray(body.cloudAllowedFields)) {
+      return res.status(400).json({ success: false, error: 'cloudAllowedFields must be an array of field names.' });
+    }
+    if (body.cloudAiEnabled === true) {
+      const targetClass = body.dataClassification !== undefined
+        ? String(body.dataClassification).trim().toUpperCase()
+        : (found.def.dataClassification || DATA_CLASSIFICATION.PUBLIC);
+      const willRequireAuth = body.requiresCustomerAuth !== undefined ? Boolean(body.requiresCustomerAuth) : Boolean(found.def.requiresCustomerAuth);
+      if (willRequireAuth || targetClass !== DATA_CLASSIFICATION.PUBLIC) {
+        return res.status(400).json({
+          success: false,
+          error: `Cannot enable cloud AI for a ${targetClass} or customer-authenticated connector.`
+        });
+      }
+    }
+
     const next = {
       ...found.def,
-      enabled: req.body?.enabled !== undefined ? Boolean(req.body.enabled) : found.def.enabled,
-      priority: req.body?.priority !== undefined && Number.isFinite(Number(req.body.priority)) ? Number(req.body.priority) : found.def.priority,
-      name: typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim().slice(0, 80) : found.def.name,
+      enabled: body.enabled !== undefined ? Boolean(body.enabled) : found.def.enabled,
+      priority: body.priority !== undefined && Number.isFinite(Number(body.priority)) ? Number(body.priority) : found.def.priority,
+      name: typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 80) : found.def.name,
+      description: body.description !== undefined ? String(body.description || '').slice(0, 240) : found.def.description,
+      requiresCustomerAuth: body.requiresCustomerAuth !== undefined ? Boolean(body.requiresCustomerAuth) : found.def.requiresCustomerAuth,
+      customerIdField: body.customerIdField !== undefined ? String(body.customerIdField || '').trim() : found.def.customerIdField,
+      dataClassification: body.dataClassification !== undefined ? String(body.dataClassification).trim().toUpperCase() : found.def.dataClassification,
+      cloudAiEnabled: body.cloudAiEnabled !== undefined ? Boolean(body.cloudAiEnabled) : found.def.cloudAiEnabled,
+      cloudAllowedFields: body.cloudAllowedFields !== undefined ? body.cloudAllowedFields.map(String).filter(Boolean) : found.def.cloudAllowedFields,
       version: (Number(found.def.version) || 1) + 1
     };
     const saved = await connectorRegistry.saveConnectorAsync(next);
@@ -1328,17 +1389,19 @@ app.post('/api/understanding/spreadsheet', authenticateAdmin, rateLimit, async (
       const connectorId = existingMatch ? existingMatch.id : (mode === 'add' ? `sheet_${configId}_${sourceSlug}_${Date.now().toString(36)}` : `sheet_${configId}_${sourceSlug}`);
       const nextVersion = existingMatch ? (Number(existingMatch.version) || 1) + 1 : 1;
 
-      const saved = await connectorRegistry.saveConnectorAsync({
+      const explicitPriority = Number.isFinite(Number(req.body?.priority)) ? Number(req.body.priority) : undefined;
+      const { saved, newUnapprovedColumns } = await connectorRegistry.refreshConnectorDataAsync(existingMatch, {
         id: connectorId,
         configId,
         name: sourceName,
         sourceKey,
         type: 'json',
         capability,
-        priority: Number.isFinite(Number(req.body?.priority)) ? Number(req.body.priority) : 10,
+        priority: existingMatch ? explicitPriority : (explicitPriority ?? 10),
         version: nextVersion,
         description: `Imported spreadsheet v${nextVersion} (${normalizedRows.length} rows, approved public columns only).`,
         allowedFields,
+        businessRules: appliedRules,
         settings: { records: normalizedRows, indexedSnapshot: true }
       });
 
@@ -1358,6 +1421,7 @@ app.post('/api/understanding/spreadsheet', authenticateAdmin, rateLimit, async (
         importedRowCount: normalizedRows.length,
         appliedRules,
         ruleWarnings,
+        ...(newUnapprovedColumns.length ? { newUnapprovedColumns } : {}),
         replacedExisting: Boolean(existingMatch),
         version: nextVersion,
         savedConnector: saved
