@@ -210,4 +210,58 @@ describe('v17 P1-1, P1-2, P2: Partial quantity removal, clear all items & multi-
     assert.ok(r2.answer.includes('2 × Table Fan'), r2.answer);
     assert.ok(r2.answer.includes('₹2,895'), `Expected ₹2,895:\n${r2.answer}`);
   });
+
+  it('matches an independent Map arithmetic oracle across a 25-step randomized operation sequence (incl. empty -> Add)', async () => {
+    const catalog = [
+      { sku: 'F-01', name: 'Desk Fan', price: 799, stock: 50, currency: 'INR' },
+      { sku: 'F-02', name: 'Table Fan', price: 249, stock: 50, currency: 'INR' },
+      { sku: 'F-03', name: 'Ceiling Fan', price: 1200, stock: 50, currency: 'INR' }
+    ];
+    const oraStore = new JsonConnector({ id: 'ora', name: 'Oracle Store', capability: 'products', settings: { records: catalog } });
+    const oracle = new Map();
+    const priceMap = new Map(catalog.map(c => [c.name, c.price]));
+    const session = { id: 'ora_sess' };
+    let seed = 42;
+    const rnd = () => { seed = (Math.imul(1664525, seed) + 1013904223) >>> 0; return seed / 4294967296; };
+
+    const init = await routeWithDeterministicAgent('How much for 2 Desk Fans and 1 Table Fan?', [oraStore], {});
+    applyStateUpdate(session, init.nextQueryState, 'default', null);
+    oracle.set('Desk Fan', 2); oracle.set('Table Fan', 1);
+
+    for (let i = 0; i < 25; i += 1) {
+      const item = catalog[Math.floor(rnd() * catalog.length)].name;
+      const qty = 1 + Math.floor(rnd() * 3);
+      const roll = rnd();
+      let msg;
+      if (oracle.size === 0 || roll < 0.3) {
+        msg = `Add ${qty} ${item}${qty > 1 ? 's' : ''}.`;
+        oracle.set(item, (oracle.get(item) || 0) + qty);
+      } else if (roll < 0.55) {
+        msg = `Actually make it ${qty} ${item}${qty > 1 ? 's' : ''}.`;
+        oracle.set(item, qty);
+      } else if (roll < 0.8 && oracle.has(item)) {
+        const cur = oracle.get(item);
+        const sub = Math.min(cur, 1 + Math.floor(rnd() * cur));
+        msg = `Remove ${sub} ${item}${sub > 1 ? 's' : ''}.`;
+        if (cur - sub <= 0) oracle.delete(item);
+        else oracle.set(item, cur - sub);
+      } else if (oracle.has(item)) {
+        msg = `Remove ${item}.`;
+        oracle.delete(item);
+      } else {
+        msg = 'What is the total now?';
+      }
+      const res = await routeWithDeterministicAgent(msg, [oraStore], { conversationState: session.conversationState });
+      assert.ok(res && res.answer, `Step ${i} returned null for: ${msg}`);
+      applyStateUpdate(session, res.nextQueryState, 'default', null);
+      let expected = 0;
+      for (const [k, q] of oracle.entries()) expected += priceMap.get(k) * q;
+      if (expected === 0) {
+        assert.match(res.answer, /empty/i, `Step ${i} expected empty for "${msg}":\n${res.answer}`);
+      } else {
+        const fmt = `₹${expected.toLocaleString('en-IN')}`;
+        assert.ok(res.answer.includes(fmt), `Step ${i} expected ${fmt} for "${msg}":\n${res.answer}`);
+      }
+    }
+  });
 });

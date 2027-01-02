@@ -959,10 +959,14 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
   const activeQuoteItems = Array.isArray(prevState?.quotationState?.items) ? prevState.quotationState.items : [];
   const isQuotationRecapAsk = activeQuoteItems.length > 0 && /\b(?:what(?:'s|\s+is)\s+(?:my\s+|the\s+)?(?:current\s+)?(?:total|estimate|quote|quotation|cart|list)|how\s+much\s+(?:is\s+(?:the\s+|my\s+)?total(?:\s+now)?|altogether|in\s+total|will\s+(?:everything|it\s+all)\s+cost|now)|show\s+(?:my\s+)?(?:estimate|quote|quotation|cart|total)|current\s+(?:total|estimate|cart))\b/i.test(plan.raw);
   const isBudgetRefinementOnly = !isQuotationRecapAsk && /\b(?:under|below|above|over|between|cheaper|more\s+expensive|budget)\b/i.test(plan.raw);
-  const standaloneQuote = (!hasBaseMultiOrPartial && !isQuotationRecapAsk && activeQuoteItems.length > 0 && !isBudgetRefinementOnly)
+  const startsWithAddOp = !hasBaseMultiOrPartial && activeQuoteItems.length === 0 && /^(?:also\s+add|add|also\s+include|include)\s+/i.test(plan.raw);
+  const standaloneQuote = (!hasBaseMultiOrPartial && !isQuotationRecapAsk && !isBudgetRefinementOnly && (activeQuoteItems.length > 0 || startsWithAddOp))
     ? extractQuotationOps(plan.raw)
     : { ops: [], cancel: false, unresolved: [] };
-  const isFollowUpQuoteEdit = !hasBaseMultiOrPartial && activeQuoteItems.length > 0 && (isQuotationRecapAsk || standaloneQuote.ops.length > 0 || standaloneQuote.unresolved.length > 0);
+  const isFollowUpQuoteEdit = !hasBaseMultiOrPartial && (
+    (activeQuoteItems.length > 0 && (isQuotationRecapAsk || standaloneQuote.ops.length > 0 || standaloneQuote.unresolved.length > 0)) ||
+    (startsWithAddOp && standaloneQuote.ops.some(o => o.op === 'add'))
+  );
   const hasMultiOrPartialPurchase = hasBaseMultiOrPartial || isFollowUpQuoteEdit;
 
   if (hasMultiOrPartialPurchase) {
