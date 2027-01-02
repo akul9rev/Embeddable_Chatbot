@@ -417,9 +417,10 @@ function validateModelResponse(text, context = {}) {
         // clauses in the same sentence ("Nova costs $799 and is currently out of stock.").
         const isContinuation = cIdx > 0 && /^(?:is|are|costs?|priced|currently|now|still|sold\s+out|out\s+of\s+stock|in\s+stock|available|unavailable|not\s+available|not\s+in\s+stock)\b/i.test(cLow);
         const pronounRef = explicitEntities.length === 0 && lastEntity && /\b(it|this|that|the\s+item|the\s+product)\b/i.test(cLow);
+        const collectivePronounRef = explicitEntities.length === 0 && entities.length >= 2 && /\b(both|all|every|each)\b/i.test(cLow) && !/\b(?:all\s+(?:day|week|year|orders?|items?\s+ship|major|credit|payments?)|both\s+(?:ways|options?|sides?))\b/i.test(cLow);
         const activeEntities = explicitEntities.length > 0
           ? explicitEntities
-          : ((pronounRef || (isContinuation && lastEntity)) ? [lastEntity] : []);
+          : (collectivePronounRef ? entities : ((pronounRef || (isContinuation && lastEntity)) ? [lastEntity] : []));
         if (explicitEntities.length === 1) lastEntity = explicitEntities[0];
 
         // 1. Price & currency validation across ALL active entities in this clause

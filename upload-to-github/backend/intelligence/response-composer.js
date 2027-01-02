@@ -9,14 +9,23 @@
  */
 
 const { extractProductTypeTokens, getRecordCurrency, getDistinctCurrencies, parsePriceValue } = require('../connectors/json-connector');
+const { parseMoney } = require('./money');
 
-function formatMoney(value, currency = 'INR') {
-  if (value === null || value === undefined || value === '' || !Number.isFinite(Number(value))) return '';
-  const code = String(currency || 'INR').toUpperCase();
-  const symMap = { USD: '$', EUR: '€', GBP: '£', INR: '₹' };
-  const sym = symMap[code] || '₹';
+function formatMoney(value, currency = undefined) {
+  if (value === null || value === undefined || value === '') return '';
+  const explicitCur = currency !== undefined && currency !== null && String(currency).trim() !== ''
+    ? String(currency).trim().toUpperCase()
+    : null;
+  const num = typeof value === 'number'
+    ? (Number.isFinite(value) && value >= 0 ? value : null)
+    : parsePriceValue(value);
+  if (num === null) return '';
+  const m = parseMoney(value, { explicitCurrency: explicitCur, defaultCurrency: 'INR' });
+  const code = explicitCur || (m.currency && m.currencyExplicit ? m.currency : 'INR');
+  const symMap = { USD: '$', EUR: '€', GBP: '£', INR: '₹', AUD: 'A$', CAD: 'C$', AED: 'AED ' };
+  const sym = symMap[code] || `${code} `;
   const locale = code === 'INR' ? 'en-IN' : (code === 'GBP' || code === 'EUR' ? 'en-GB' : 'en-US');
-  return `${sym}${Number(value).toLocaleString(locale)}`;
+  return `${sym}${num.toLocaleString(locale)}`;
 }
 
 function getStockNumber(r) {

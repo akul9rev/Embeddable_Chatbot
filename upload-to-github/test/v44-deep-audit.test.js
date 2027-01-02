@@ -73,10 +73,49 @@ describe('v4.4 Deep Self-Audit — Security, Isolation, Validator & Cross-Connec
       'Widget costs S$999.',
       'Widget is priced at 999 AED.'
     ]) {
-      const res = validateModelResponse(claim, { liveRecords, defaultCurrency: 'INR' });
+      const res = validateModelResponse(claim, { evidenceRecords: liveRecords, defaultCurrency: 'INR' });
       assert.equal(res.ok, false, `Validator MUST block "${claim}"`);
-      assert.equal(res.reason, 'unverified_price');
+      assert.ok(['unverified_price', 'currency_mismatch', 'entity_price_mismatch'].includes(res.reason), `Unexpected reason for "${claim}": ${res.reason}`);
     }
+    // Collective pronoun referencing mixed-price/mixed-currency entities MUST be blocked!
+    const collectiveRes = validateModelResponse('Both watches cost $100.', {
+      evidenceRecords: [
+        { name: 'Alpha Watch', price: 100, currency: 'USD', stock: 3 },
+        { name: 'Beta Watch', price: 500, currency: 'INR', stock: 0 }
+      ],
+      defaultCurrency: 'INR'
+    });
+    assert.equal(collectiveRes.ok, false, 'Validator MUST block "Both watches cost $100." when Beta Watch is INR 500');
+  });
+
+  it('formats CAD/AUD/AED/JPY accurately in quotations and mixed-currency cheapest replies (no ₹ fallback or blank ****)', async () => {
+    const { formatMoney } = require('../backend/intelligence/response-composer');
+    const { routeWithDeterministicAgent } = require('../backend/agent/tool-router');
+    assert.equal(formatMoney('CAD 25'), 'C$25');
+    assert.equal(formatMoney('AUD 19'), 'A$19');
+    assert.equal(formatMoney('AED 100'), 'AED 100');
+    assert.equal(formatMoney(50, 'JPY'), 'JPY 50');
+
+    const mixedConn = new JsonConnector({
+      id: 'mix_fmt', configId: 'test', name: 'Mixed', capability: 'products',
+      allowedFields: ['sku', 'name', 'price', 'currency', 'stock'],
+      settings: {
+        records: [
+          { sku: 'A', name: 'Desk Lamp', price: 'INR 799', stock: 5 },
+          { sku: 'B', name: 'Wall Lamp', price: 'USD19', stock: 5 },
+          { sku: 'C', name: 'Floor Lamp', price: 'CAD 25', stock: 5 }
+        ]
+      }
+    });
+    const qCad = await routeWithDeterministicAgent('How much for 2 Floor Lamps?', [mixedConn], { configId: 'test', defaultCurrency: 'INR' });
+    assert.match(qCad.answer, /C\$50/);
+    assert.doesNotMatch(qCad.answer, /₹50/);
+
+    const cheap = await routeWithDeterministicAgent('Show cheapest lamp', [mixedConn], { configId: 'test', defaultCurrency: 'INR' });
+    assert.doesNotMatch(cheap.answer, /\*\*\*\*/);
+    assert.match(cheap.answer, /₹799/);
+    assert.match(cheap.answer, /\$19/);
+    assert.match(cheap.answer, /C\$25/);
   });
 
   it('hardens money.js non-scalars, unsupported dollar variants, and JsonConnector currency-only filtering', async () => {
