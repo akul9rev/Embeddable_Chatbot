@@ -214,6 +214,33 @@ function validatePriceComparisons(clause, matchedWithPos, entities) {
     const between = cLow.slice(betweenStart, betweenEnd);
     const negated = /\b(?:not|n['’]t|no\s+longer|never)\b/i.test(between);
 
+    // 1A-sym) Symmetric price-difference claims:
+    //   "The price difference between Nova Lamp and Orbit Lamp is INR 300."
+    //   "Nova Lamp and Orbit Lamp differ by INR 300."
+    //   "There is an INR 300 price difference between Nova Lamp and Orbit Lamp."
+    const clauseMentions = extractCurrencyMentions(String(clause || ''));
+    const isSymDiff = /\b(?:price\s+difference|difference\s+(?:in\s+price|between)|differ(?:s|ed)?\s+by)\b/i.test(cLow);
+    if (isSymDiff && clauseMentions.length === 1) {
+      const dm = clauseMentions[0];
+      consumedRanges.push([dm.index, dm.index + dm.raw.length]);
+      if (left.effectivePrice === null || right.effectivePrice === null) {
+        return { failure: { ok: false, reason: 'unverified_comparison', entity: left.name, text: '' }, consumedRanges };
+      }
+      if (left.currency !== right.currency) {
+        return { failure: { ok: false, reason: 'currency_mismatch', entity: left.name, text: '' }, consumedRanges };
+      }
+      if (dm.hasExplicitCurrency && dm.currency !== left.currency) {
+        return { failure: { ok: false, reason: 'currency_mismatch', entity: left.name, offendingPrice: dm.raw, text: '' }, consumedRanges };
+      }
+      const absDiff = Math.abs(left.effectivePrice - right.effectivePrice);
+      const okAbs = Math.abs(absDiff - dm.amount) <= 0.01;
+      const clauseNeg = /\b(?:not|n['’]t|isn['’]t|never)\b/i.test(cLow);
+      if (clauseNeg ? okAbs : !okAbs) {
+        return { failure: { ok: false, reason: 'price_difference_mismatch', entity: left.name, offendingPrice: dm.raw, text: '' }, consumedRanges };
+      }
+      return { failure: null, consumedRanges };
+    }
+
     // 1A) Ratio / multiple claims ("twice as much as", "half the price of", "3x the price of", "2 times")
     let ratioTarget = null;
     if (/\b(?:twice|double)(?:\s+as\s+much\s+as|\s+the\s+(?:price|cost)\s+of|\s+what|\s+more\s+than|\s+of|\s*$)|\b2\s*(?:x|times)\b/i.test(between)) {
@@ -361,11 +388,12 @@ function splitIntoSentences(text) {
  */
 function splitSentenceIntoClauses(sentence) {
   const s = String(sentence || '').trim();
-  const hasCollective = /\b(?:both|neither|none|each|all|every|apiece|per\s+item)\b/i.test(s);
+  const hasCollective = /\b(?:both|neither|none|each|all|every|apiece|per\s+item|between\b.+\band\b|differ(?:s|ence)?)\b/i.test(s);
   const hasContrast = /\b(?:but|however|yet|although|though|while|whereas|vs\.?|versus)\b|;/i.test(s);
   // Split at contrastive discourse markers ("Orbit is available but Nova is sold out"),
-  // semicolons, and entity-leading comma boundaries, keeping true collective clauses together
-  // ("Neither Nova Lamp nor Orbit Lamp is in stock.", "Nova and Orbit both cost ₹499.").
+  // semicolons, and entity-leading comma boundaries, keeping true collective / symmetric-diff
+  // clauses together ("The price difference between Nova Lamp and Orbit Lamp is INR 300.",
+  // "Neither Nova Lamp nor Orbit Lamp is in stock.", "Nova and Orbit both cost ₹499.").
   const splitParts = s
     .split(/,\s+(?=(?:and\s+)?(?:both|neither|none|each|all|every)\b|but\b|however\b|yet\b|although\b|though\b|while\b|whereas\b|[A-Z])|\s+(?:but|however|yet|although|though|while|whereas|vs\.?|versus)\s+|;\s*|\s+and\s+/i)
     .map(c => c.trim())

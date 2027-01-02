@@ -24,7 +24,7 @@ const { classifyField } = require('../understanding/field-types');
 const { parseMoney, normalizeCurrencyCode } = require('../intelligence/money');
 
 const SAFE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
-const UNSUPPORTED_FILTER_KEYS = ['dietary', 'minRating', 'color', 'size', 'filterExpr', 'excludeCategory', 'excludeKeywords', 'minRamGb', 'brand'];
+const UNSUPPORTED_FILTER_KEYS = ['dietary', 'minRating', 'color', 'size', 'filterExpr', 'excludeCategory', 'excludeKeywords', 'excludeNames', 'minRamGb', 'brand', 'date'];
 
 function assertIdent(name, allowlist, label) {
   const clean = String(name || '').trim();
@@ -229,11 +229,43 @@ class SqliteConnector extends BaseConnector {
     }
 
     // 2. Apply ALL non-monetary filters BEFORE checking currency compatibility!
-    if (params.sku || params.id) {
+    if (Array.isArray(params.ids) && params.ids.length > 0) {
+      if (!this.idColumn) throw new Error('UNSUPPORTED_FILTER: id/sku column is not configured.');
+      const idCol = assertIdent(this.idColumn, this.allowedFields, 'idColumn');
+      const cleanIds = params.ids.map(x => String(x || '').trim()).filter(Boolean);
+      if (cleanIds.length === 0) {
+        where.push('1 = 0');
+      } else {
+        where.push(`LOWER(CAST(${qIdent(idCol)} AS TEXT)) IN (${cleanIds.map(() => 'LOWER(?)').join(', ')})`);
+        values.push(...cleanIds);
+      }
+    } else if (Array.isArray(params.skus) && params.skus.length > 0) {
+      if (!this.idColumn) throw new Error('UNSUPPORTED_FILTER: sku/id column is not configured.');
+      const idCol = assertIdent(this.idColumn, this.allowedFields, 'idColumn');
+      const cleanSkus = params.skus.map(x => String(x || '').trim()).filter(Boolean);
+      if (cleanSkus.length === 0) {
+        where.push('1 = 0');
+      } else {
+        where.push(`LOWER(CAST(${qIdent(idCol)} AS TEXT)) IN (${cleanSkus.map(() => 'LOWER(?)').join(', ')})`);
+        values.push(...cleanSkus);
+      }
+    } else if (params.sku || params.id) {
       if (!this.idColumn) throw new Error('UNSUPPORTED_FILTER: sku/id column is not configured.');
       const idCol = assertIdent(this.idColumn, this.allowedFields, 'idColumn');
       where.push(`LOWER(CAST(${qIdent(idCol)} AS TEXT)) = LOWER(?)`);
       values.push(String(params.sku || params.id).trim());
+    }
+
+    if (Array.isArray(params.exactNames) && params.exactNames.length > 0) {
+      if (!this.nameColumn) throw new Error('UNSUPPORTED_FILTER: name column is not configured.');
+      const nameCol = assertIdent(this.nameColumn, this.allowedFields, 'nameColumn');
+      const cleanNames = params.exactNames.map(x => String(x || '').trim()).filter(Boolean);
+      if (cleanNames.length === 0) {
+        where.push('1 = 0');
+      } else {
+        where.push(`LOWER(CAST(${qIdent(nameCol)} AS TEXT)) IN (${cleanNames.map(() => 'LOWER(?)').join(', ')})`);
+        values.push(...cleanNames);
+      }
     }
 
     if (params.category) {
@@ -243,10 +275,30 @@ class SqliteConnector extends BaseConnector {
       values.push(`%${String(params.category).trim()}%`);
     }
 
-    if (params.inStockOnly) {
+    const availStatus = params.availabilityStatus && params.availabilityStatus !== 'any'
+      ? String(params.availabilityStatus).toLowerCase()
+      : (params.inStockOnly ? 'in_stock' : 'any');
+    if (availStatus === 'in_stock') {
       if (!this.stockColumn) throw new Error('UNSUPPORTED_FILTER: stock column is not configured.');
       const sCol = assertIdent(this.stockColumn, this.allowedFields, 'stockColumn');
-      where.push(`ec_num(${qIdent(sCol)}, NULL) > 0`);
+      where.push(`ec_num(${qIdent(sCol)}, NULL) IS NOT NULL AND ec_num(${qIdent(sCol)}, NULL) > 0`);
+    } else if (availStatus === 'out_of_stock') {
+      if (!this.stockColumn) throw new Error('UNSUPPORTED_FILTER: stock column is not configured.');
+      const sCol = assertIdent(this.stockColumn, this.allowedFields, 'stockColumn');
+      where.push(`ec_num(${qIdent(sCol)}, NULL) IS NOT NULL AND ec_num(${qIdent(sCol)}, NULL) <= 0`);
+    }
+
+    if (params.minStock != null && params.minStock !== '' && Number.isFinite(Number(params.minStock))) {
+      if (!this.stockColumn) throw new Error('UNSUPPORTED_FILTER: stock column is not configured.');
+      const sCol = assertIdent(this.stockColumn, this.allowedFields, 'stockColumn');
+      where.push(`ec_num(${qIdent(sCol)}, NULL) IS NOT NULL AND ec_num(${qIdent(sCol)}, NULL) ${params.minStockInclusive === false ? '>' : '>='} ?`);
+      values.push(Number(params.minStock));
+    }
+    if (params.maxStock != null && params.maxStock !== '' && Number.isFinite(Number(params.maxStock))) {
+      if (!this.stockColumn) throw new Error('UNSUPPORTED_FILTER: stock column is not configured.');
+      const sCol = assertIdent(this.stockColumn, this.allowedFields, 'stockColumn');
+      where.push(`ec_num(${qIdent(sCol)}, NULL) IS NOT NULL AND ec_num(${qIdent(sCol)}, NULL) ${params.maxStockInclusive === false ? '<' : '<='} ?`);
+      values.push(Number(params.maxStock));
     }
 
     if (params.query) {
@@ -437,7 +489,7 @@ class SqliteConnector extends BaseConnector {
     const table = assertIdent(this.table, this.allowedTables, 'table');
     const cols = this.allowedFields.map(c => assertIdent(c, this.allowedFields, 'column'));
     const opUpper = String(params.op || 'count').toUpperCase();
-    if (!['COUNT', 'MIN', 'MAX', 'AVG', 'SUM'].includes(opUpper)) {
+    if (!['COUNT', 'MIN', 'MAX', 'AVG', 'SUM', 'SUM_PRODUCT'].includes(opUpper)) {
       throw new Error(`Unsupported aggregation operation "${params.op}".`);
     }
 
@@ -454,12 +506,83 @@ class SqliteConnector extends BaseConnector {
           field: '*',
           semanticType: 'quantity',
           value: Number(row?.value || 0),
+          matchedCount: Number(row?.value || 0),
           incomplete: false,
           missingCount: 0,
           invalidCount: 0,
           excludedCount: 0,
           excludedUnparseableCount: 0
         };
+      }
+
+      if (opUpper === 'SUM_PRODUCT') {
+        const colName = assertIdent(params.field || this.priceColumn, this.allowedFields, 'aggregateField');
+        const weightName = assertIdent(params.weightField || this.stockColumn, this.allowedFields, 'weightField');
+        const colSql = qIdent(colName);
+        const weightSql = qIdent(weightName);
+        const schemaMap = this._getSchemaTypeMap(db, table);
+        const semanticType = this.getFieldSemanticType(colName, schemaMap[colName] || '');
+        const weightType = this.getFieldSemanticType(weightName, schemaMap[weightName] || '');
+        const isMonetaryAgg = semanticType === 'money';
+        if (weightType === 'money') {
+          throw new Error(`UNSUPPORTED_OPERATION: Weight field "${weightName}" cannot be a monetary field.`);
+        }
+        const { whereSql, values } = this._buildWhereClause(params, context, cols, db, table, {
+          currencyTargetField: isMonetaryAgg ? colName : this.priceColumn
+        });
+        if (isMonetaryAgg && !params.currency) {
+          const distinct = this._distinctCurrencies(db, table, whereSql, values, colName);
+          if (distinct.length > 1) {
+            const err = new Error(`MIXED_CURRENCY_AGGREGATION: Cannot calculate weighted value for "${colName}" across multiple currencies (${distinct.join(', ')}) without a currency filter or approved conversion rate.`);
+            err.code = 'MIXED_CURRENCY_AGGREGATION';
+            err.currencies = distinct;
+            throw err;
+          }
+        }
+        const numSql = isMonetaryAgg ? this._numExpr(colSql, colName) : `ec_num(${colSql}, NULL)`;
+        const wNumSql = `ec_num(${weightSql}, NULL)`;
+        const row = db.prepare(
+          `SELECT COUNT(*) AS matchedCount,
+                  SUM(${numSql} * ${wNumSql}) AS value,
+                  SUM(CASE WHEN (${colSql} IS NULL OR TRIM(CAST(${colSql} AS TEXT)) = '' OR ${weightSql} IS NULL OR TRIM(CAST(${weightSql} AS TEXT)) = '') THEN 1 ELSE 0 END) AS missingCount,
+                  SUM(CASE WHEN (${colSql} IS NOT NULL AND TRIM(CAST(${colSql} AS TEXT)) != '' AND ${numSql} IS NULL)
+                             OR (${weightSql} IS NOT NULL AND TRIM(CAST(${weightSql} AS TEXT)) != '' AND ${wNumSql} IS NULL) THEN 1 ELSE 0 END) AS invalidCount
+           FROM ${qIdent(table)} ${whereSql}`
+        ).get(...values);
+        const matchedCount = Number(row?.matchedCount || 0);
+        const missingCount = Number(row?.missingCount || 0);
+        const invalidCount = Number(row?.invalidCount || 0);
+        const excludedCount = missingCount + invalidCount;
+        const incomplete = excludedCount > 0;
+        const rawVal = row?.value ?? null;
+        const roundedVal = rawVal !== null && isMonetaryAgg ? Math.round((Number(rawVal) + Number.EPSILON) * 100) / 100 : rawVal;
+        const out = {
+          ok: true,
+          op: 'sum_product',
+          field: colName,
+          weightField: weightName,
+          semanticType,
+          value: roundedVal,
+          matchedCount,
+          incomplete,
+          missingCount,
+          invalidCount,
+          excludedCount,
+          excludedUnparseableCount: invalidCount
+        };
+        if (isMonetaryAgg) {
+          out.currency = params.currency
+            ? String(params.currency).toUpperCase()
+            : (this._distinctCurrencies(db, table, whereSql, values, colName)[0] || this.defaultCurrency);
+          out.roundingPolicy = 'half_away_from_zero_2dp';
+        }
+        if (incomplete) {
+          const reasons = [];
+          if (missingCount > 0) reasons.push(`${missingCount} missing`);
+          if (invalidCount > 0) reasons.push(`${invalidCount} invalid/ambiguous or unparseable`);
+          out.warning = `Incomplete sum_product calculation: excluded ${excludedCount} record(s) (${reasons.join(' and ')}).`;
+        }
+        return out;
       }
 
       const colName = assertIdent(params.field || this.priceColumn, this.allowedFields, 'aggregateField');
@@ -486,23 +609,30 @@ class SqliteConnector extends BaseConnector {
 
       const numSql = isMonetaryAgg ? this._numExpr(colSql, colName) : `ec_num(${colSql}, NULL)`;
       const row = db.prepare(
-        `SELECT ${opUpper}(${numSql}) AS value,
+        `SELECT COUNT(*) AS matchedCount,
+                ${opUpper}(${numSql}) AS value,
                 SUM(CASE WHEN ${colSql} IS NULL OR TRIM(CAST(${colSql} AS TEXT)) = '' THEN 1 ELSE 0 END) AS missingCount,
                 SUM(CASE WHEN ${colSql} IS NOT NULL AND TRIM(CAST(${colSql} AS TEXT)) != '' AND ${numSql} IS NULL THEN 1 ELSE 0 END) AS invalidCount
          FROM ${qIdent(table)} ${whereSql}`
       ).get(...values);
 
+      const matchedCount = Number(row?.matchedCount || 0);
       const missingCount = Number(row?.missingCount || 0);
       const invalidCount = Number(row?.invalidCount || 0);
       const excludedCount = missingCount + invalidCount;
       const incomplete = excludedCount > 0;
+      const rawVal = row?.value ?? null;
+      const roundedVal = (rawVal !== null && isMonetaryAgg)
+        ? Math.round((Number(rawVal) + Number.EPSILON) * 100) / 100
+        : rawVal;
 
       const out = {
         ok: true,
         op: opUpper.toLowerCase(),
         field: colName,
         semanticType,
-        value: row?.value ?? null,
+        value: roundedVal,
+        matchedCount,
         incomplete,
         missingCount,
         invalidCount,
@@ -515,6 +645,9 @@ class SqliteConnector extends BaseConnector {
         out.currency = params.currency
           ? String(params.currency).toUpperCase()
           : (this._distinctCurrencies(db, table, whereSql, values, colName)[0] || this.defaultCurrency);
+        if (opUpper === 'AVG' || opUpper === 'SUM') {
+          out.roundingPolicy = 'half_away_from_zero_2dp';
+        }
       }
 
       if (incomplete) {

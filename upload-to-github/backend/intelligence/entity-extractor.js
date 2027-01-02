@@ -330,10 +330,10 @@ function extractQuotationOps(text) {
  */
 function extractPurchaseItems(text) {
   const s = stripThousandsCommasOnly(normalizeText(text));
-  const isPurchaseAsk = /\b(?:can\s+i\s+(?:buy|order|purchase|get)|i\s+(?:want|need)\s+to\s+(?:buy|order)|how\s+much\s+(?:for|is|are)|price\s+(?:for|of)|total\s+(?:for|of)|cost\s+(?:for|of)|buy|order|purchase)\b/i.test(s);
+  const isPurchaseAsk = /\b(?:can\s+i\s+(?:buy|order|purchase|get)|i\s+(?:want|need)\s+to\s+(?:buy|order)|how\s+much\s+(?:for|is|are)|(?:total\s+)?(?:price|cost)\s+(?:for|of)|total\s+(?:for|of)|buy|order|purchase)\b/i.test(s);
   if (!isPurchaseAsk) return { items: [], ops: [], unresolved: [] };
 
-  const bodyMatch = s.match(/\b(?:buy|order|purchase|get|need|want|how\s+much\s+(?:for|is|are)|price\s+(?:for|of)|total\s+(?:for|of)|cost\s+(?:for|of))\s+([\s\S]+)$/i);
+  const bodyMatch = s.match(/\b(?:buy|order|purchase|get|need|want|how\s+much\s+(?:for|is|are)|(?:total\s+)?(?:price|cost)\s+(?:for|of)|total\s+(?:for|of))\s+([\s\S]+)$/i);
   if (!bodyMatch) return { items: [], ops: [], unresolved: [] };
 
   const rawSentences = splitPurchaseSentences(bodyMatch[1]);
@@ -791,10 +791,12 @@ function extractSize(text) {
 }
 
 function extractSku(text) {
-  const m = String(text || '').match(/\b([A-Z]{2,4}-[A-Z0-9]{2,6}(?:-\d{2,4})?)\b/);
-  if (!m) return null;
-  if (/^ORD-/i.test(m[1])) return null;
-  return m[1].toUpperCase();
+  const s = String(text || '');
+  const hyphen = s.match(/\b([A-Z]{2,4}-[A-Z0-9]{2,6}(?:-\d{2,4})?)\b/);
+  if (hyphen && !/^ORD-/i.test(hyphen[1])) return hyphen[1].toUpperCase();
+  const explicit = s.match(/\bsku\s+#?\s*([A-Z0-9][A-Z0-9_-]{1,16})\b/i);
+  if (explicit && !/^ORD-/i.test(explicit[1])) return explicit[1].toUpperCase();
+  return null;
 }
 
 function extractOrderId(text) {

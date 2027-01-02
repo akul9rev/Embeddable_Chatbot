@@ -597,9 +597,12 @@ function extractComparisonTargets(rawMessage) {
 
 function extractLookupPhrase(plan) {
   if (plan.sku) return plan.sku;
+  if (Array.isArray(plan.purchaseItems) && plan.purchaseItems.length === 1 && plan.purchaseItems[0].phrase) {
+    return plan.purchaseItems[0].phrase;
+  }
   if (plan.query) return plan.query;
   const cleaned = String(plan.normalized || plan.raw || '')
-    .replace(/^(?:how\s+much\s+is|what(?:'s|\s+is)\s+the\s+price\s+of|price\s+of|cost\s+of|is|are|tell\s+me\s+about|do\s+you\s+have|show\s+me|find|check)\s+(?:the\s+|a\s+|an\s+)?/i, '')
+    .replace(/^(?:how\s+much\s+(?:is|for)|what(?:'s|\s+is)\s+the\s+price\s+of|(?:total\s+)?(?:price|cost)\s+(?:of|for)|is|are|tell\s+me\s+about|do\s+you\s+have|show\s+me|find|check)\s+(?:the\s+|a\s+|an\s+)?/i, '')
     .replace(/\s+(?:in\s+stock|available|price|cost|please|right\s+now)\s*[?.!]*$/i, '')
     .replace(/[?.!]+$/g, '')
     .trim();
@@ -727,7 +730,14 @@ async function findMentionedProducts(plan, connectors, context) {
           if (anyOk) rawRows = combined;
           else unavailableSources.push({ label: conn.name, type: conn.type, error: batchRes[0]?.error || 'unavailable' });
         } else {
-          const res = await conn.query({ query: lookupPhrase, limit: 20 }, context);
+          let res = await conn.query({ query: lookupPhrase, limit: 20 }, context);
+          if (res && res.ok && (!res.records || res.records.length === 0)) {
+            const singPhrase = String(lookupPhrase || '').trim().replace(/\S+$/, w => singularize(w));
+            if (singPhrase && singPhrase.toLowerCase() !== String(lookupPhrase || '').trim().toLowerCase()) {
+              const retryRes = await conn.query({ query: singPhrase, limit: 20 }, context);
+              if (retryRes && retryRes.ok) res = retryRes;
+            }
+          }
           if (res && res.ok) rawRows = res.records || [];
           else if (res?.error !== 'unsupported_filter') {
             unavailableSources.push({ label: conn.name, type: conn.type, error: res?.error || 'unavailable' });
@@ -1479,9 +1489,12 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
   }
 
   // 4. Exact product/dish mention or SKU lookup (always returns exact price/stock honestly!)
+  // Aggregation queries (`Total stock of Bolt Pack`, `Minimum price of Bolt Pack`, `Total price of Nut Pack and Washer Pack`)
+  // route directly to Section 4b so entity scope is preserved and database-side aggregation executes.
+  // Quantity-aware purchase quotes (`Total price of 2 Nut Packs`) have `plan.aggregateOp === null` and stay here.
   const hasExclusionOrPluralList = Boolean(plan.excludeNames?.length || plan.excludeKeywords?.length || plan.excludeCategory?.length);
   const hasActiveRangeOrStatusFilter = Boolean(plan.minPrice !== null || plan.maxPrice !== null || (plan.availabilityStatus && plan.availabilityStatus !== 'any'));
-  if (!plan.isFollowUp && !hasExclusionOrPluralList) {
+  if (!plan.isFollowUp && !hasExclusionOrPluralList && !plan.aggregateOp) {
     let mentioned = await findMentionedProducts(plan, connectors, context);
     const unavail = mentioned.unavailableSources || [];
     // Apply active price/availability constraints when multiple same-name SKUs match
@@ -1683,20 +1696,20 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     }
   }
 
-  // 4b. Live database-side aggregation (SUM / AVG / MIN / MAX) through authorized connectors
-  // Executes directly on connectors declaring `aggregate: true` and surfaces incomplete-data
-  // warnings and mixed-currency refusals faithfully via composeAggregationReply()!
+  // 4b. Live database-side aggregation (SUM / AVG / MIN / MAX / SUM_PRODUCT) through authorized connectors
+  // Reuses `toConnectorParams(plan)` so NO requested constraint is ever dropped or silently broadened!
+  // Distinguishes 5 scope states: `none`, `resolved`, `unresolved`, `zero_match`, `unsupported` (plus `clarification`).
   if (plan.aggregateOp) {
     const aggCandidates = connectors.filter(c => c.enabled !== false && typeof c.getCapabilities === 'function' && c.getCapabilities().aggregate === true);
     if (aggCandidates.length > 0) {
-      const pickTargetField = conn => {
-        const hint = String(plan.aggregateTargetHint || '').toLowerCase();
+      const pickTargetField = (conn, hintRaw) => {
+        const hint = String(hintRaw || '').toLowerCase();
         const allowed = Array.isArray(conn.allowedFields) ? conn.allowedFields : [];
         const exact = allowed.find(f => f.toLowerCase() === hint);
         if (exact) return exact;
         if (hint === 'stock' || hint === 'total_units' || hint === 'units' || hint === 'inventory') {
           if (conn.stockColumn && allowed.includes(conn.stockColumn)) return conn.stockColumn;
-          const qMatch = allowed.find(f => /^(?:total_units|stock|qty|quantity|inventory|units)$/i.test(f));
+          const qMatch = allowed.find(f => /^(?:total_units|stock|qty|quantity|inventory|units|on_hand|on_hand_qty|available_qty)$/i.test(f));
           if (qMatch) return qMatch;
         }
         if (hint === 'cost') {
@@ -1714,89 +1727,431 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         return null;
       };
 
-      const aggConn = aggCandidates
-        .sort((a, b) => (Number(b.priority) || 0) - (Number(a.priority) || 0))
-        .find(c => Boolean(pickTargetField(c)));
+      const isSumProduct = plan.aggregateOp === 'sum_product';
+      const sortedAggCandidates = aggCandidates
+        .slice()
+        .sort((a, b) => (Number(b.priority) || 0) - (Number(a.priority) || 0));
+      const aggConn = sortedAggCandidates.find(c => {
+        const t = pickTargetField(c, plan.aggregateTargetHint);
+        if (!t) return false;
+        if (isSumProduct && !pickTargetField(c, plan.aggregateWeightHint || 'stock')) return false;
+        return true;
+      });
 
-      if (aggConn) {
-        const targetField = pickTargetField(aggConn);
-        // Never bypass customer authorization on private connectors!
-        if (aggConn.requiresCustomerAuth && !context.verifiedCustomerId) {
+      if (!aggConn) {
+        return {
+          handled: true,
+          answer: `I cannot calculate the requested ${plan.aggregateOp} for **${plan.aggregateTargetHint || 'that field'}** because no authorized connected data source exposes the required field.`,
+          cards: [],
+          toolUsed: sortedAggCandidates[0].id,
+          records: [],
+          sources: [{ label: sortedAggCandidates[0].name, type: sortedAggCandidates[0].type }],
+          scopeStatus: 'unsupported',
+          resolvedEntities: [],
+          appliedFilters: {},
+          aggregation: { ok: false, code: 'UNSUPPORTED_OPERATION', field: plan.aggregateTargetHint },
+          matched: true,
+          intent: 'aggregation'
+        };
+      }
+
+      const targetField = pickTargetField(aggConn, plan.aggregateTargetHint);
+      const weightField = isSumProduct ? pickTargetField(aggConn, plan.aggregateWeightHint || 'stock') : null;
+
+      // Never bypass customer authorization on private connectors!
+      if (aggConn.requiresCustomerAuth && !context.verifiedCustomerId) {
+        return {
+          handled: true,
+          answer: 'To calculate that total for your account, please sign in or verify your identity first.',
+          cards: [],
+          toolUsed: aggConn.id,
+          records: [],
+          sources: [{ label: aggConn.name, type: aggConn.type }],
+          scopeStatus: 'unsupported',
+          matched: true,
+          isSensitive: true,
+          intent: 'orders_auth_required'
+        };
+      }
+
+      // Ambiguous "inventory value" when BOTH retail price and acquisition cost exist
+      if (isSumProduct && plan.aggregateValuationAmbiguous) {
+        const allowed = Array.isArray(aggConn.allowedFields) ? aggConn.allowedFields : [];
+        const hasPriceCol = Boolean(aggConn.priceColumn && allowed.includes(aggConn.priceColumn));
+        const costCol = allowed.find(f => /cost/i.test(f) && f !== aggConn.priceColumn);
+        if (hasPriceCol && costCol) {
           return {
             handled: true,
-            answer: 'To calculate that total for your account, please sign in or verify your identity first.',
+            answer: `Your catalog includes both **retail price** (\`${aggConn.priceColumn}\`) and **acquisition cost** (\`${costCol}\`). Should I calculate the inventory value using **retail price** or **acquisition cost**?`,
             cards: [],
             toolUsed: aggConn.id,
             records: [],
             sources: [{ label: aggConn.name, type: aggConn.type }],
+            scopeStatus: 'clarification',
+            resolvedEntities: [],
+            appliedFilters: {},
             matched: true,
-            isSensitive: true,
-            intent: 'orders_auth_required'
+            intent: 'clarification'
           };
         }
+      }
 
-        // Preserve category / in-stock / text scoping ONLY when actually expressed
-        const aggParams = {
-          op: plan.aggregateOp,
-          field: targetField,
-          category: plan.category && aggConn.categoryColumn ? plan.category : undefined,
-          inStockOnly: plan.inStockOnly && aggConn.stockColumn ? true : undefined,
-          currency: plan.currencyExplicit ? plan.currency : undefined
-        };
+      // Pre-validate non-entity filters BEFORE entity lookup so unsupported filters
+      // (e.g. "Average price of vegan products" or "Average price excluding Bolt Pack")
+      // immediately return an honest `unsupported` refusal instead of misreporting entity lookup!
+      const preBaseParams = toConnectorParams(plan);
+      delete preBaseParams.query;
+      delete preBaseParams.sku;
+      delete preBaseParams.limit;
+      delete preBaseParams.sortBy;
+      if (typeof aggConn._assertSupportedFilters === 'function') {
         try {
-          const agg = await aggConn.aggregate(aggParams, context);
-          if (!agg.ok) {
-            return {
-              handled: true,
-              answer: agg.error || 'I could not complete that calculation for your account right now.',
-              cards: [],
-              toolUsed: aggConn.id,
-              records: [],
-              sources: [{ label: aggConn.name, type: aggConn.type }],
-              aggregation: agg,
-              matched: true,
-              intent: 'aggregation'
-            };
-          }
-          const isQty = agg.semanticType === 'quantity';
-          const answer = composeAggregationReply(agg, {
-            unit: isQty ? 'units' : undefined,
-            label: targetField
-          });
-          return {
-            handled: true,
-            answer,
-            cards: [],
-            toolUsed: aggConn.id,
-            records: [],
-            sources: [{ label: aggConn.name, type: aggConn.type }],
-            aggregation: agg,
-            matched: true,
-            intent: 'aggregation',
-            nextQueryState: {
-              capability: aggConn.capability,
-              connectorId: aggConn.id,
-              lastRecords: [],
-              selectedProduct: null
-            }
-          };
+          aggConn._assertSupportedFilters(preBaseParams);
         } catch (err) {
-          if (err && (err.code === 'MIXED_CURRENCY_AGGREGATION' || err.code === 'MIXED_CURRENCY_COMPARISON')) {
-            const curList = Array.isArray(err.currencies) && err.currencies.length ? ` (${err.currencies.join(', ')})` : '';
+          const msg = String(err?.message || '');
+          if (err && (err.code === 'UNSUPPORTED_FILTER' || msg.startsWith('UNSUPPORTED_FILTER:'))) {
             return {
               handled: true,
-              answer: `I cannot calculate a single combined ${plan.aggregateOp} for **${targetField}** because matching records use different currencies${curList} and automatic currency conversion is not configured. Please specify a currency (for example, INR or USD).`,
+              answer: `I cannot calculate that ${plan.aggregateOp} accurately because one of your filters isn't supported by the connected data source (${msg.replace(/^UNSUPPORTED_FILTER:\s*/, '')}). I won't broaden the calculation to unrelated records.`,
               cards: [],
               toolUsed: aggConn.id,
               records: [],
               sources: [{ label: aggConn.name, type: aggConn.type }],
-              aggregation: { ok: false, code: err.code, currencies: err.currencies || [] },
+              scopeStatus: 'unsupported',
+              resolvedEntities: [],
+              appliedFilters: {},
+              aggregation: { ok: false, code: 'UNSUPPORTED_FILTER', error: msg },
               matched: true,
               intent: 'aggregation'
             };
           }
           throw err;
         }
+      }
+
+      // Targeted SQL/connector entity resolution (ZERO full-table memory loads!)
+      const resolveScope = async () => {
+        const rawPhrases = Array.isArray(plan.aggregateScopePhrases) && plan.aggregateScopePhrases.length > 0
+          ? plan.aggregateScopePhrases
+          : (plan.sku ? [plan.sku] : []);
+        const phrases = [...new Set(rawPhrases.map(p => String(p || '').trim()).filter(Boolean))];
+        if (!phrases.length) {
+          return { status: 'none', ids: [], exactNames: [], entities: [], missing: [], records: [] };
+        }
+        const getName = r => String((aggConn.nameColumn && r[aggConn.nameColumn] !== undefined ? r[aggConn.nameColumn] : (r.name ?? r.dish ?? r.title ?? '')) || '').trim();
+        const getId = r => (aggConn.idColumn && r[aggConn.idColumn] !== undefined ? r[aggConn.idColumn] : (r.sku ?? r.id ?? null));
+        const getStock = r => {
+          const raw = aggConn.stockColumn && r[aggConn.stockColumn] !== undefined ? r[aggConn.stockColumn] : undefined;
+          if (raw !== undefined && raw !== null && raw !== '') {
+            const n = Number(String(raw).trim());
+            if (Number.isFinite(n)) return n;
+          }
+          return getNumericStockOrNull(r);
+        };
+        const matchExact = (row, phraseLow, phraseSing) => {
+          const idVal = getId(row);
+          if (idVal !== null && idVal !== undefined && String(idVal).trim().toLowerCase() === phraseLow) return true;
+          const nmLow = getName(row).toLowerCase();
+          if (!nmLow) return false;
+          if (nmLow === phraseLow || (phraseSing && nmLow === phraseSing)) return true;
+          const nmSing = singularize(nmLow);
+          return Boolean(nmSing && nmSing === phraseSing);
+        };
+
+        const missing = [];
+        const matchedRecords = [];
+        const seenKeys = new Set();
+        const entities = [];
+
+        for (const phrase of phrases) {
+          const phraseLow = phrase.toLowerCase();
+          const phraseSing = singularize(phraseLow);
+          let hits = [];
+
+          if (aggConn.idColumn) {
+            try {
+              const skuRes = await aggConn.query({ sku: phrase, limit: 5 }, context);
+              if (skuRes && !skuRes.ok) {
+                return { status: 'error', error: skuRes.error || 'lookup_failed', missing: [], entities: [], records: [] };
+              }
+              if (skuRes?.records?.length) {
+                hits = skuRes.records.filter(r => matchExact(r, phraseLow, phraseSing));
+              }
+            } catch (err) {
+              if (!err || (err.code !== 'UNSUPPORTED_FILTER' && !String(err.message || '').startsWith('UNSUPPORTED_FILTER:'))) {
+                return { status: 'error', error: err.message || 'lookup_failed', missing: [], entities: [], records: [] };
+              }
+            }
+          }
+
+          if (!hits.length) {
+            const qRes = await aggConn.query({ query: phrase, limit: 20 }, context);
+            if (qRes && !qRes.ok) {
+              return { status: 'error', error: qRes.error || 'lookup_failed', missing: [], entities: [], records: [] };
+            }
+            if (qRes?.records?.length) {
+              hits = qRes.records.filter(r => matchExact(r, phraseLow, phraseSing));
+            }
+          }
+
+          if (!hits.length) {
+            missing.push(phrase);
+            continue;
+          }
+
+          for (const rec of hits) {
+            const idVal = getId(rec);
+            const nameVal = getName(rec) || String(idVal || phrase);
+            const key = idVal !== null && idVal !== undefined ? `id:${String(idVal).toLowerCase()}` : `name:${nameVal.toLowerCase()}`;
+            if (!seenKeys.has(key)) {
+              seenKeys.add(key);
+              matchedRecords.push(rec);
+              entities.push({
+                id: idVal !== null && idVal !== undefined ? String(idVal) : null,
+                name: nameVal,
+                stock: getStock(rec)
+              });
+            }
+          }
+        }
+
+        if (missing.length > 0) {
+          return { status: 'unresolved', ids: [], exactNames: [], entities, missing, records: matchedRecords };
+        }
+        const ids = aggConn.idColumn
+          ? [...new Set(matchedRecords.map(r => getId(r)).filter(v => v !== null && v !== undefined && String(v).trim() !== '').map(String))]
+          : [];
+        const exactNames = (!ids.length && aggConn.nameColumn)
+          ? [...new Set(matchedRecords.map(r => getName(r)).filter(Boolean))]
+          : [];
+        if (!ids.length && !exactNames.length) {
+          return {
+            status: 'unsupported',
+            error: 'Scoped aggregation requires an id/sku or name column on the connected data source.',
+            ids: [],
+            exactNames: [],
+            entities,
+            missing: [],
+            records: matchedRecords
+          };
+        }
+        return { status: 'resolved', ids, exactNames, entities, missing: [], records: matchedRecords };
+      };
+
+      const scope = await resolveScope();
+      if (scope.status === 'error') {
+        return {
+          handled: true,
+          answer: `I couldn't verify the requested product scope right now (${scope.error}). Please try again.`,
+          cards: [],
+          toolUsed: aggConn.id,
+          records: [],
+          sources: [{ label: aggConn.name, type: aggConn.type }],
+          scopeStatus: 'unsupported',
+          resolvedEntities: [],
+          appliedFilters: {},
+          matched: true,
+          intent: 'aggregation'
+        };
+      }
+      if (scope.status === 'unsupported') {
+        return {
+          handled: true,
+          answer: scope.error,
+          cards: [],
+          toolUsed: aggConn.id,
+          records: [],
+          sources: [{ label: aggConn.name, type: aggConn.type }],
+          scopeStatus: 'unsupported',
+          resolvedEntities: scope.entities,
+          appliedFilters: {},
+          matched: true,
+          intent: 'aggregation'
+        };
+      }
+      if (scope.status === 'unresolved') {
+        const missingList = scope.missing.map(m => `**${m}**`).join(', ');
+        const opWord = isSumProduct ? 'inventory value' : `${plan.aggregateOp} for **${targetField}**`;
+        return {
+          handled: true,
+          answer: `I couldn't find ${missingList} in the catalog, so I can't calculate the ${opWord}. Please double-check the product name or SKU.`,
+          cards: [],
+          toolUsed: aggConn.id,
+          records: [],
+          sources: [{ label: aggConn.name, type: aggConn.type }],
+          scopeStatus: 'unresolved',
+          resolvedEntities: scope.entities,
+          appliedFilters: { missing: scope.missing },
+          aggregation: { ok: false, code: 'UNRESOLVED_ENTITY', missing: scope.missing },
+          matched: true,
+          intent: 'aggregation'
+        };
+      }
+
+      // Build complete aggregation params directly from shared `toConnectorParams(plan)`
+      const baseParams = toConnectorParams(plan);
+      delete baseParams.query;
+      delete baseParams.sku;
+      delete baseParams.limit;
+      delete baseParams.sortBy;
+      const aggParams = {
+        ...baseParams,
+        op: plan.aggregateOp,
+        field: targetField,
+        ...(isSumProduct ? { weightField } : {}),
+        ...(scope.ids.length ? { ids: scope.ids } : {}),
+        ...(scope.exactNames.length ? { exactNames: scope.exactNames } : {})
+      };
+
+      // Compact snapshot of active filters for diagnostics & evidence table
+      const appliedFilters = {};
+      for (const [k, v] of Object.entries(aggParams)) {
+        if (['op', 'field', 'weightField', 'minPriceInclusive', 'maxPriceInclusive', 'minStockInclusive', 'minRatingInclusive', 'currencyExplicit'].includes(k)) continue;
+        if (v === undefined || v === null || v === '' || v === false || v === 'any') continue;
+        if (Array.isArray(v) && v.length === 0) continue;
+        appliedFilters[k] = v;
+      }
+
+      // Build human-readable scopeLabel
+      const buildScopeLabel = () => {
+        if (scope.status === 'resolved' && scope.entities.length) {
+          const names = [...new Set(scope.entities.map(e => e.name))];
+          if (names.length === 1) return names[0];
+          if (names.length === 2) return `${names[0]} and ${names[1]}`;
+          return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+        }
+        const parts = [];
+        if (aggParams.availabilityStatus === 'in_stock') parts.push('available');
+        else if (aggParams.availabilityStatus === 'out_of_stock') parts.push('out-of-stock');
+        if (aggParams.category) parts.push(aggParams.category);
+        else if (parts.length) parts.push('products');
+        const curCode = aggParams.currency || plan.currency || 'INR';
+        if (aggParams.minPrice != null && aggParams.maxPrice != null) {
+          if (!parts.length) parts.push('products');
+          parts.push(`between ${formatMoney(aggParams.minPrice, curCode)} and ${formatMoney(aggParams.maxPrice, curCode)}`);
+        } else if (aggParams.maxPrice != null) {
+          if (!parts.length) parts.push('products');
+          parts.push(`under ${formatMoney(aggParams.maxPrice, curCode)}`);
+        } else if (aggParams.minPrice != null) {
+          if (!parts.length) parts.push('products');
+          parts.push(`over ${formatMoney(aggParams.minPrice, curCode)}`);
+        }
+        return parts.join(' ').trim();
+      };
+      const scopeLabel = buildScopeLabel();
+
+      try {
+        const agg = await aggConn.aggregate(aggParams, context);
+        if (!agg.ok) {
+          return {
+            handled: true,
+            answer: agg.error || 'I could not complete that calculation for your account right now.',
+            cards: [],
+            toolUsed: aggConn.id,
+            records: [],
+            sources: [{ label: aggConn.name, type: aggConn.type }],
+            scopeStatus: 'unsupported',
+            resolvedEntities: scope.entities,
+            appliedFilters,
+            aggregation: agg,
+            matched: true,
+            intent: 'aggregation'
+          };
+        }
+        if (agg.matchedCount === 0) {
+          return {
+            handled: true,
+            answer: `I couldn't find any matching products${scopeLabel ? ` for **${scopeLabel}**` : ''} to calculate the ${isSumProduct ? 'inventory value' : `${plan.aggregateOp} for **${targetField}**`}.`,
+            cards: [],
+            toolUsed: aggConn.id,
+            records: [],
+            sources: [{ label: aggConn.name, type: aggConn.type }],
+            scopeStatus: 'zero_match',
+            resolvedEntities: scope.entities,
+            appliedFilters,
+            aggregation: agg,
+            matched: true,
+            intent: 'aggregation'
+          };
+        }
+        const isQty = agg.semanticType === 'quantity';
+        const notes = [];
+        if (agg.currency && scope.status === 'resolved' && aggParams.availabilityStatus !== 'out_of_stock') {
+          const oosNames = scope.entities.filter(e => e.stock !== null && e.stock <= 0).map(e => e.name);
+          if (oosNames.length === 1) {
+            notes.push(`**${oosNames[0]}** is currently out of stock.`);
+          } else if (oosNames.length > 1) {
+            notes.push(`${oosNames.map(n => `**${n}**`).join(', ')} are currently out of stock.`);
+          }
+        }
+        const valuationLabel = isSumProduct
+          ? (plan.aggregateTargetHint === 'cost'
+              ? 'total inventory value (based on acquisition cost)'
+              : 'total inventory value (based on retail price)')
+          : undefined;
+        const answer = composeAggregationReply(agg, {
+          unit: isQty ? 'units' : undefined,
+          label: targetField,
+          scopeLabel: scopeLabel || undefined,
+          valuationLabel,
+          notes
+        });
+        return {
+          handled: true,
+          answer,
+          cards: [],
+          toolUsed: aggConn.id,
+          records: [],
+          sources: [{ label: aggConn.name, type: aggConn.type }],
+          scopeStatus: scope.status,
+          resolvedEntities: scope.entities,
+          appliedFilters,
+          aggregation: agg,
+          matched: true,
+          intent: 'aggregation',
+          nextQueryState: {
+            capability: aggConn.capability,
+            connectorId: aggConn.id,
+            lastRecords: [],
+            selectedProduct: null
+          }
+        };
+      } catch (err) {
+        const msg = String(err?.message || '');
+        if (err && (err.code === 'UNSUPPORTED_FILTER' || msg.startsWith('UNSUPPORTED_FILTER:') || err.code === 'UNSUPPORTED_OPERATION' || msg.startsWith('UNSUPPORTED_OPERATION:'))) {
+          return {
+            handled: true,
+            answer: `I cannot calculate that ${plan.aggregateOp} accurately because one of your filters isn't supported by the connected data source (${msg.replace(/^UNSUPPORTED_(?:FILTER|OPERATION):\s*/, '')}). I won't broaden the calculation to unrelated records.`,
+            cards: [],
+            toolUsed: aggConn.id,
+            records: [],
+            sources: [{ label: aggConn.name, type: aggConn.type }],
+            scopeStatus: 'unsupported',
+            resolvedEntities: scope.entities,
+            appliedFilters,
+            aggregation: { ok: false, code: err.code || 'UNSUPPORTED_FILTER', error: msg },
+            matched: true,
+            intent: 'aggregation'
+          };
+        }
+        if (err && (err.code === 'MIXED_CURRENCY_AGGREGATION' || err.code === 'MIXED_CURRENCY_COMPARISON')) {
+          const curList = Array.isArray(err.currencies) && err.currencies.length ? ` (${err.currencies.join(', ')})` : '';
+          return {
+            handled: true,
+            answer: `I cannot calculate a single combined ${plan.aggregateOp} for **${targetField}** because matching records use different currencies${curList} and automatic currency conversion is not configured. Please specify a currency (for example, INR or USD).`,
+            cards: [],
+            toolUsed: aggConn.id,
+            records: [],
+            sources: [{ label: aggConn.name, type: aggConn.type }],
+            scopeStatus: 'unsupported',
+            resolvedEntities: scope.entities,
+            appliedFilters,
+            aggregation: { ok: false, code: err.code, currencies: err.currencies || [] },
+            matched: true,
+            intent: 'aggregation'
+          };
+        }
+        throw err;
       }
     }
   }

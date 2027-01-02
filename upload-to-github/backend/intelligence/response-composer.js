@@ -25,7 +25,8 @@ function formatMoney(value, currency = undefined) {
   const symMap = { USD: '$', EUR: '€', GBP: '£', INR: '₹', AUD: 'A$', CAD: 'C$', AED: 'AED ' };
   const sym = symMap[code] || `${code} `;
   const locale = code === 'INR' ? 'en-IN' : (code === 'GBP' || code === 'EUR' ? 'en-GB' : 'en-US');
-  return `${sym}${num.toLocaleString(locale)}`;
+  const rounded = Math.round((num + Number.EPSILON) * 100) / 100;
+  return `${sym}${rounded.toLocaleString(locale, { maximumFractionDigits: 2 })}`;
 }
 
 function getStockNumber(r) {
@@ -375,28 +376,37 @@ function composeAggregationReply(agg, options = {}) {
     return 'I could not complete that calculation reliably.';
   }
   const op = String(agg.op || 'sum').toLowerCase();
-  const field = String(agg.field || options.label || 'value');
+  const field = String(options.label || agg.field || 'value');
+  const scopeSuffix = options.scopeLabel ? ` for **${options.scopeLabel}**` : '';
   const isMonetary = Boolean(agg.currency);
+  const warnings = Array.isArray(options.notes) && options.notes.length
+    ? `\n\nNote: ${options.notes.join(' ')}`
+    : '';
   if (agg.value === null || agg.value === undefined) {
     if (agg.incomplete) {
       const reasons = [];
       if (agg.missingCount > 0) reasons.push(`${agg.missingCount} missing`);
-      if (agg.invalidCount > 0) reasons.push(`${agg.invalidCount} invalid/unparseable`);
-      return `I cannot calculate a reliable ${op} for **${field}** because all matching records were excluded (${reasons.join(' and ') || `${agg.excludedCount || 0} excluded`}).`;
+      if (agg.invalidCount > 0) reasons.push(`${agg.invalidCount} invalid/ambiguous or unparseable`);
+      return `I cannot calculate a reliable ${op} for **${field}**${scopeSuffix} because all matching records were excluded (${reasons.join(' and ') || `${agg.excludedCount || 0} excluded`}).${warnings}`;
     }
-    return `No matching numeric values were found for **${field}**.`;
+    return `I couldn't find any matching records for **${field}**${scopeSuffix}.${warnings}`;
   }
   const formattedVal = isMonetary ? formatMoney(agg.value, agg.currency) : String(agg.value);
   const unitSuffix = !isMonetary && options.unit ? ` ${options.unit}` : '';
-  const opLabel = op === 'sum' ? 'total' : (op === 'avg' ? 'average' : (op === 'min' ? 'minimum' : (op === 'max' ? 'maximum' : 'count')));
+  const opLabel = op === 'sum_product'
+    ? (options.valuationLabel || 'total inventory value')
+    : (op === 'sum' ? 'total' : (op === 'avg' ? 'average' : (op === 'min' ? 'minimum' : (op === 'max' ? 'maximum' : 'count'))));
+  const heading = op === 'sum_product'
+    ? `**${opLabel}**`
+    : (scopeSuffix ? `${opLabel} **${field}**` : `${opLabel} for **${field}**`);
   if (agg.incomplete) {
     const reasons = [];
     if (agg.missingCount > 0) reasons.push(`${agg.missingCount} missing`);
-    if (agg.invalidCount > 0) reasons.push(`${agg.invalidCount} invalid/unparseable`);
+    if (agg.invalidCount > 0) reasons.push(`${agg.invalidCount} invalid/ambiguous or unparseable`);
     const detail = reasons.length ? reasons.join(' and ') : `${agg.excludedCount || agg.excludedUnparseableCount || 0} excluded`;
-    return `Partial ${opLabel} for **${field}**: **${formattedVal}${unitSuffix}** — **incomplete calculation** (${detail} record(s) excluded, so this is not a complete ${opLabel}).`;
+    return `Partial ${heading}${scopeSuffix}: **${formattedVal}${unitSuffix}** — **incomplete calculation** (${detail} record(s) excluded, so this is not a complete ${op === 'sum_product' ? 'value' : opLabel}).${warnings}`;
   }
-  return `The ${opLabel} for **${field}** is **${formattedVal}${unitSuffix}**.`;
+  return `The ${heading}${scopeSuffix} is **${formattedVal}${unitSuffix}**.${warnings}`;
 }
 
 module.exports = {

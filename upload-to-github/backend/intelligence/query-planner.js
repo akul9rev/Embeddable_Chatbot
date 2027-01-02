@@ -11,51 +11,104 @@ const { extractProductTypeTokens } = require('../connectors/json-connector');
 
 const VALID_SORT_MODES = new Set(['price_asc', 'price_desc', 'rating_desc', 'battery_desc', null]);
 
+const GENERIC_SCOPE_RE = /^(?:all|all\s+products?|all\s+items?|products?|items?|catalog(?:ue)?|everything|goods|inventory|stock|options?|matching\s+products?|matching\s+items?|(?:available|in[- ]stock|out[- ]of[- ]stock|unavailable|sold[- ]out|vegan|veg|vegetarian|non[- ]?veg|gluten[- ]?free)\s+(?:products?|items?|dishes?|foods?|options?|goods?))$/i;
+
+function cleanScopePhrase(raw) {
+  let p = String(raw || '').trim();
+  p = p.replace(/[?.!,;]+$/g, '').trim();
+  // Strip trailing filter clauses that are already parsed structurally into plan fields
+  p = p.replace(/\s+(?:under|below|less\s+than|over|above|more\s+than|between|within|up\s+to|at\s+least|at\s+most|in\s+(?:inr|usd|eur|gbp|aud|cad|aed)|in[- ]stock|out[- ]of[- ]stock|unavailable|available|sold[- ]out)\b[\s\S]*$/i, '').trim();
+  p = p.replace(/^(?:the|all\s+the)\s+/i, '').trim();
+  p = p.replace(/^sku(?:\s+#|\s+|#)\s*/i, '').trim();
+  p = p.replace(/[?.!,;]+$/g, '').trim();
+  return p;
+}
+
+function parseScopePhrases(afterPreposition) {
+  const cleaned = cleanScopePhrase(afterPreposition);
+  if (!cleaned || GENERIC_SCOPE_RE.test(cleaned)) return [];
+  const parts = cleaned
+    .split(/\s*(?:,\s*|\band\b|\b&\b|\bplus\b)\s*/i)
+    .map(cleanScopePhrase)
+    .filter(x => x && !GENERIC_SCOPE_RE.test(x) && !/^(?:sku|id|code)$/i.test(x));
+  return [...new Set(parts)];
+}
+
 /**
- * Extracts explicit database-side aggregation intent (SUM / AVG / MIN / MAX)
- * without hijacking multi-item purchase quotes ("total for 2 Desk Fans and 1 Table Fan")
- * or simple product-count / cheapest-item queries.
+ * Extracts explicit database-side aggregation intent (SUM / AVG / MIN / MAX / SUM_PRODUCT)
+ * while preserving full entity scope (`of Bolt Pack`, `for B2`, `of Nut Pack and Washer Pack`,
+ * `of Zebra Pack`) and NEVER hijacking quantity-aware purchase quotes
+ * ("Total price of 2 Nut Packs", "Total for 2 Desk Fans and 1 Table Fan").
  */
 function extractAggregationIntent(rawText, entities) {
-  if (!rawText || entities.purchaseQuantity != null || (Array.isArray(entities.purchaseItems) && entities.purchaseItems.length > 0)) {
-    return { aggregateOp: null, aggregateTargetHint: null };
-  }
-  const s = String(rawText).toLowerCase().trim();
-  // Explicit field/column aggregation phrases
-  const sumRe = /\b(?:what(?:'s|\s+is)\s+(?:the\s+)?|calculate\s+(?:the\s+)?|show\s+(?:the\s+)?|give\s+(?:me\s+)?(?:the\s+)?)?(?:total|sum(?:\s+of)?|combined)\s+([a-z_][a-z0-9_]{1,40})(?:\s+value)?\b|\bhow\s+many\s+(units?|total_units|items?|stock|pieces)\s+(?:do\s+you\s+have\s+)?in\s+total\b/i;
-  const avgRe = /\b(?:average|avg|mean)(?:\s+of)?\s+([a-z_][a-z0-9_]{1,40})\b/i;
-  const minRe = /\b(?:minimum|min)(?:\s+of)?\s+([a-z_][a-z0-9_]{1,40})\b/i;
-  const maxRe = /\b(?:maximum|max)(?:\s+of)?\s+([a-z_][a-z0-9_]{1,40})\b/i;
-
-  const rejectTarget = /^(?:for|order|orders|products?|items?|catalog(?:ue)?|results?|matching|available|in|the|my|our|of|to|with|under|above|please|this|that)$/i;
-  const normalizeHint = raw => {
-    const h = String(raw || '').toLowerCase().trim();
-    if (!h || rejectTarget.test(h)) return null;
-    if (/^(?:prices?|selling_price|mrp)$/.test(h)) return 'price';
-    if (/^(?:costs?|unit_cost)$/.test(h)) return 'cost';
-    if (/^(?:inventory|stocks?|qty|quantity|units?|total_units|pieces?)$/.test(h)) return h === 'total_units' ? 'total_units' : 'stock';
-    if (/^(?:ratings?|stars?)$/.test(h)) return 'rating';
-    return h;
+  const empty = {
+    aggregateOp: null,
+    aggregateTargetHint: null,
+    aggregateWeightHint: null,
+    aggregateScopePhrases: [],
+    aggregateValuationAmbiguous: false
   };
+  if (!rawText || entities.purchaseQuantity != null || (Array.isArray(entities.purchaseItems) && entities.purchaseItems.length > 0)) {
+    return empty;
+  }
+  const s = String(rawText).trim();
+  const sLow = s.toLowerCase();
 
-  let m;
-  if ((m = s.match(sumRe))) {
-    const hint = normalizeHint(m[1] || m[2]);
-    if (hint) return { aggregateOp: 'sum', aggregateTargetHint: hint };
+  // Weighted Inventory Value (SUM(price * stock)) vs ambiguous "inventory value"
+  const invValMatch = sLow.match(/\b(?:total|combined|sum(?:\s+of)?)\s+(?:(retail|selling|sales|acquisition|purchase|wholesale|cost)\s+)?inventory\s+value\b|\b(retail|selling|acquisition|cost)\s+inventory\s+value\b/i);
+  if (invValMatch) {
+    const qualifier = (invValMatch[1] || invValMatch[2] || '').toLowerCase();
+    const ofMatch = s.match(/\binventory\s+value\s+(?:of|for)\s+([^?.!]+)$/i);
+    const scopePhrases = ofMatch ? parseScopePhrases(ofMatch[1]) : [];
+    if (!qualifier) {
+      return {
+        aggregateOp: 'sum_product',
+        aggregateTargetHint: 'price',
+        aggregateWeightHint: 'stock',
+        aggregateScopePhrases: scopePhrases,
+        aggregateValuationAmbiguous: true
+      };
+    }
+    const isCost = /^(?:acquisition|purchase|wholesale|cost)$/.test(qualifier);
+    return {
+      aggregateOp: 'sum_product',
+      aggregateTargetHint: isCost ? 'cost' : 'price',
+      aggregateWeightHint: 'stock',
+      aggregateScopePhrases: scopePhrases,
+      aggregateValuationAmbiguous: false
+    };
   }
-  if ((m = s.match(avgRe))) {
-    const hint = normalizeHint(m[1]);
-    if (hint) return { aggregateOp: 'avg', aggregateTargetHint: hint };
-  }
-  if ((m = s.match(minRe))) {
-    const hint = normalizeHint(m[1]);
-    if (hint) return { aggregateOp: 'min', aggregateTargetHint: hint };
-  }
-  if ((m = s.match(maxRe))) {
-    const hint = normalizeHint(m[1]);
-    if (hint) return { aggregateOp: 'max', aggregateTargetHint: hint };
-  }
-  return { aggregateOp: null, aggregateTargetHint: null };
+
+  // Match op + optional modifier ("selling", "product", "unit") + target field + optional scope clause ("of ..." / "for ...")
+  const opRe = /\b(?:(?:what(?:'s|\s+is)\s+(?:the\s+)?|calculate\s+(?:the\s+)?|show\s+(?:the\s+)?|give\s+(?:me\s+)?(?:the\s+)?)?(total|sum|combined|average|avg|mean|minimum|min|maximum|max)\s+(?:of\s+)?(?:(?:selling|product|item|unit|available|in[- ]stock|out[- ]of[- ]stock|unavailable|current)\s+)?(total_units|prices?|costs?|inventory|stocks?|qty|quantity|units?|pieces?|ratings?|stars?)(?:\s+(?:of|for)\s+(.+))?|(how\s+many)\s+(units?|total_units|pieces?|stock)\s+(?:do\s+you\s+have\s+)?in\s+total(?:\s+(?:of|for)\s+(.+))?)\b/i;
+  const m = s.match(opRe);
+  if (!m) return empty;
+
+  const isHowMany = Boolean(m[4]);
+  const rawOp = (isHowMany ? 'sum' : m[1]).toLowerCase();
+  const op = rawOp === 'total' || rawOp === 'sum' || rawOp === 'combined'
+    ? 'sum'
+    : (rawOp === 'average' || rawOp === 'avg' || rawOp === 'mean' ? 'avg' : (rawOp === 'minimum' || rawOp === 'min' ? 'min' : 'max'));
+
+  const rawField = (isHowMany ? m[5] : m[2]).toLowerCase().trim();
+  let fieldHint = rawField;
+  if (/^(?:prices?)$/.test(rawField)) fieldHint = 'price';
+  else if (/^(?:costs?)$/.test(rawField)) fieldHint = 'cost';
+  else if (/^(?:total_units)$/.test(rawField)) fieldHint = 'total_units';
+  else if (/^(?:inventory|stocks?|qty|quantity|units?|pieces?)$/.test(rawField)) fieldHint = 'stock';
+  else if (/^(?:ratings?|stars?)$/.test(rawField)) fieldHint = 'rating';
+
+  // Extract scope after "of" / "for" (if present), ignoring trailing price/currency filters
+  const afterScope = isHowMany ? m[6] : m[3];
+  const scopePhrases = afterScope ? parseScopePhrases(afterScope) : [];
+
+  return {
+    aggregateOp: op,
+    aggregateTargetHint: fieldHint,
+    aggregateWeightHint: null,
+    aggregateScopePhrases: scopePhrases,
+    aggregateValuationAmbiguous: false
+  };
 }
 
 function buildQueryPlan(message, prevState = null, options = {}) {
@@ -164,7 +217,13 @@ function buildQueryPlan(message, prevState = null, options = {}) {
   const filterExpr = entities.filterExpr
     || (isFollowUp && !isCategorySwitch && entities.minPrice === null && entities.maxPrice === null ? (prevState.filterExpr || null) : null);
 
-  const { aggregateOp, aggregateTargetHint } = extractAggregationIntent(message, entities);
+  const {
+    aggregateOp,
+    aggregateTargetHint,
+    aggregateWeightHint,
+    aggregateScopePhrases,
+    aggregateValuationAmbiguous
+  } = extractAggregationIntent(message, entities);
 
   return {
     intent: classified.intent,
@@ -176,6 +235,9 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     asksCount: entities.asksCount,
     aggregateOp,
     aggregateTargetHint,
+    aggregateWeightHint,
+    aggregateScopePhrases,
+    aggregateValuationAmbiguous,
     asksRemainingStock: Boolean(entities.asksRemainingStock),
     asksCompare: entities.asksCompare,
     asksComparative: Boolean(entities.asksComparative),
