@@ -243,6 +243,7 @@
       this.lastFailedMessage = null;
       this.storagePrefix = `ec_v3_${this.config.configId}_${computeIdentityScope(this.config.customerToken)}`;
       this.sessionId = this.loadOrCreateSessionId();
+      this.sessionToken = this.loadSessionToken();
 
       this.boundOutsideClick = this.handleOutsideClick.bind(this);
       this.boundKeydown = this.handleKeydown.bind(this);
@@ -858,6 +859,24 @@
       return id;
     }
 
+    loadSessionToken() {
+      if (!this.config.persistHistory) return null;
+      const tok = safeStorageGet(`${this.storagePrefix}_session_token`);
+      return tok && typeof tok === 'string' && tok.length >= 16 ? tok : null;
+    }
+
+    saveSessionToken(tok) {
+      if (typeof tok === 'string' && tok.length >= 16) {
+        this.sessionToken = tok;
+        if (this.config.persistHistory) safeStorageSet(`${this.storagePrefix}_session_token`, tok);
+      }
+    }
+
+    clearSessionToken() {
+      this.sessionToken = null;
+      safeStorageRemove(`${this.storagePrefix}_session_token`);
+    }
+
     saveMessages() {
       if (!this.config.persistHistory) return;
       safeStorageSet(`${this.storagePrefix}_messages`, JSON.stringify(this.messages.slice(-this.config.maxMessages)));
@@ -1326,6 +1345,7 @@
       const data = await res.json().catch(() => ({}));
       this.hideTyping();
       if (!res.ok) throw new Error(data.error || 'Request failed.');
+      if (data.sessionToken) this.saveSessionToken(data.sessionToken);
 
       const botMsg = this.createRecord('bot', data.response || 'I did not receive a reply.', {
         cards: data.cards || [],
@@ -1388,7 +1408,9 @@
           if (line.startsWith('data:')) {
             let payload;
             try { payload = JSON.parse(line.slice(5).trim()); } catch { continue; }
-            if (currentEvent === 'status' && typeof payload.text === 'string') {
+            if (currentEvent === 'meta' && payload && typeof payload.sessionToken === 'string') {
+              this.saveSessionToken(payload.sessionToken);
+            } else if (currentEvent === 'status' && typeof payload.text === 'string') {
               const typingEl = this.shadow.getElementById('ec-typing-el');
               if (typingEl) {
                 typingEl.innerHTML = `<span style="width:auto;height:auto;border-radius:0;background:none;animation:none;font-size:12px;color:var(--ec-muted);">${escapeHtml(payload.text)}</span>`;
@@ -1477,10 +1499,12 @@
         if (tokenChanged && !this.config.customerToken) {
           safeStorageRemove(`${prevPrefix}_messages`);
           safeStorageRemove(`${prevPrefix}_session`);
+          safeStorageRemove(`${prevPrefix}_session_token`);
         }
         this.messages = [];
         this.messagesEl.innerHTML = '';
         this.sessionId = this.loadOrCreateSessionId();
+        this.sessionToken = this.loadSessionToken();
         this.restoreOrWelcome();
       }
     }
@@ -1507,15 +1531,37 @@
 
     async resetConversation() {
       this.stopGenerating();
+      const oldSessionId = this.sessionId;
+      const oldToken = this.sessionToken;
+      let serverDeleteError = null;
+
+      if (oldToken) {
+        try {
+          const delRes = await fetch(
+            `${this.config.apiUrl}/chat/history/${encodeURIComponent(oldSessionId)}?configId=${encodeURIComponent(this.config.configId)}`,
+            { method: 'DELETE', headers: { 'X-Session-Token': oldToken } }
+          );
+          if (!delRes.ok) {
+            serverDeleteError = `HTTP ${delRes.status}`;
+          }
+        } catch {
+          serverDeleteError = 'network error';
+        }
+      }
+
       this.messages = [];
       this.messagesEl.innerHTML = '';
       safeStorageRemove(`${this.storagePrefix}_messages`);
-      try {
-        await fetch(`${this.config.apiUrl}/chat/history/${encodeURIComponent(this.sessionId)}?configId=${encodeURIComponent(this.config.configId)}`, { method: 'DELETE' });
-      } catch {}
+      this.clearSessionToken();
       this.sessionId = generateOpaqueSessionId();
       if (this.config.persistHistory) safeStorageSet(`${this.storagePrefix}_session`, this.sessionId);
       this.addWelcomeMessage();
+
+      if (serverDeleteError) {
+        const notice = this.createRecord('bot', `Started a new conversation view, but could not confirm deleting the previous server session (${serverDeleteError}).`);
+        this.appendMessageElement(notice);
+        this.scrollToBottom();
+      }
     }
 
     clearMessages() {

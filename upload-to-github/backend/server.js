@@ -110,7 +110,7 @@ const widgetCors = cors({
   },
   credentials: false,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Admin-Key']
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Admin-Key', 'X-Session-Token', 'X-Customer-Token']
 });
 
 app.use('/api/widget', widgetCors);

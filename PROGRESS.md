@@ -19,6 +19,14 @@
 3. **Security & Privacy Enforcement**
    - Preserves all v18–v21 security fixes: `_`-prefixed internal key stripping, `apiKeyEnv` / `connectionStringEnv` allowlists, `authHeader` validation, `data/store/` & symlink blocking in `resolveSafeLocalPath()`, `superadmin`-only `filePath` / direct `connectionString`, Host header validation + `Vary: Host` on `/embed.js` & `/embed-frame`, per-IP failed admin auth lockout (`429`), webhook/email SSRF checks, strict 2-part HMAC token validation, `sanitizeUrl()` on `privacyPolicyUrl`, and `X-Frame-Options: SAMEORIGIN` outside `/embed-frame`.
 
+## v4.2 Release-Blocker Fixes Completed (from `9cdd7a4` audit)
+
+- **P0-1 Atomic migration reconciliation (`migration-tool.js`):** Moved full post-migration reconciliation inside the SQLite `BEGIN IMMEDIATE` transaction **before** `COMMIT`. Any mismatch rolls back all writes (`rolledBack: true`) and logs `rolled_back_failed`.
+- **P0-2 Complete normalized diffing, shared planner & honest counters (`migration-tool.js`):** Compares all meaningful fields across configs (incl. draft `businessName` & KB), leads (`message`, `phone`, `notes`, `status`), feedback (`comment`, `rating`), conversations (`messages`, `resolved`), unanswered (`count`, `status`, `sampleQuestion`), connectors, and profiles. `dryRun` runs the exact same conflict planner. Separate `stats`: `imported`, `updated`, `unchanged`, `preserved`, `conflicted`, `excluded`, `failed`.
+- **P0-3 Embedded & cross-currency SQLite handling (`sqlite-connector.js`):** Added deterministic `ec_cur` SQL function detecting currency codes/symbols directly inside price strings even without `currencyColumn`. Rejects `MIXED_CURRENCY_AGGREGATION` and `MIXED_CURRENCY_COMPARISON` (sorting & price filtering) loudly unless a `currency` filter is specified.
+- **P1-1 Official widget `sessionToken` integration (`widget/embeddable-chatbot.js`, `server.js`):** Captures `sessionToken` from standard & SSE `meta` responses, persists per scope, sends `X-Session-Token` on `DELETE /api/chat/history/:sessionId` (added to CORS `allowedHeaders`), rotates cleanly on business switch/logout, and notifies honestly if server deletion fails. Verified live in Chrome (`200` on desktop `1280×800` and mobile `390×844`).
+- **P1-2 Mandatory backup manifest validation (`sqlite-storage.js`):** Requires `manifest.format`, `manifest.schemaVersion === 1`, `manifest.exportedAt`, `manifest.storageMode`, 64-hex `manifest.sha256`, and all `manifest.counts` (incl. `configVersions`). Reconciles restored counts inside the transaction before `COMMIT`.
+
 ## v4.1 Follow-Up Audit Fixes Completed (from `4748178` audit)
 
 - **#1 & #5 Conflict-safe migration & reconciliation (`migration-tool.js`):** Defaults to `overwrite: false`, preserving newer destination configs/leads/notes/connectors/profiles and recording conflicts explicitly; records runs in `ec_migration_runs`; reconciles field-level contents.

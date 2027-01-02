@@ -1175,14 +1175,33 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
       return { ok: false, errors: ['Backup snapshot must be a JSON object.'] };
     }
     const REQUIRED_SECTIONS = ['configs', 'connectors', 'businessProfiles', 'leads', 'conversations', 'unanswered', 'feedback', 'analyticsEvents'];
-    if (!snapshot.manifest || typeof snapshot.manifest !== 'object') {
+    const m = snapshot.manifest;
+    if (!m || typeof m !== 'object' || Array.isArray(m)) {
       errors.push('Missing required backup manifest.');
     } else {
-      if (snapshot.manifest.format !== 'embeddable-chatbot-export') {
-        errors.push(`Invalid manifest format "${snapshot.manifest.format}".`);
+      if (m.format !== 'embeddable-chatbot-export') {
+        errors.push(`Invalid manifest format "${m.format}".`);
       }
-      if (snapshot.manifest.schemaVersion !== 1) {
-        errors.push(`Unsupported manifest schemaVersion "${snapshot.manifest.schemaVersion}".`);
+      if (m.schemaVersion !== 1) {
+        errors.push(`Unsupported manifest schemaVersion "${m.schemaVersion}".`);
+      }
+      if (typeof m.exportedAt !== 'string' || !m.exportedAt.trim() || Number.isNaN(Date.parse(m.exportedAt))) {
+        errors.push('Missing or invalid required manifest "exportedAt" timestamp.');
+      }
+      if (typeof m.storageMode !== 'string' || !m.storageMode.trim()) {
+        errors.push('Missing required manifest "storageMode".');
+      }
+      if (typeof m.sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(m.sha256)) {
+        errors.push('Missing or invalid required manifest "sha256" checksum.');
+      }
+      if (!m.counts || typeof m.counts !== 'object' || Array.isArray(m.counts)) {
+        errors.push('Missing required manifest "counts" object.');
+      } else {
+        for (const sec of [...REQUIRED_SECTIONS, 'configVersions']) {
+          if (!Number.isInteger(m.counts[sec]) || m.counts[sec] < 0) {
+            errors.push(`Missing or invalid required manifest count for "${sec}".`);
+          }
+        }
       }
     }
     for (const sec of REQUIRED_SECTIONS) {
@@ -1190,19 +1209,21 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
         errors.push(`Missing or invalid required section "${sec}" (expected array).`);
       }
     }
-    if (errors.length === 0 && snapshot.manifest?.sha256) {
+    if (errors.length === 0) {
       const payload = {};
       for (const sec of REQUIRED_SECTIONS) payload[sec] = snapshot[sec];
       const computed = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
-      if (computed !== snapshot.manifest.sha256) {
+      if (computed !== m.sha256.toLowerCase()) {
         errors.push('Backup checksum mismatch (sha256 integrity verification failed).');
       }
-    }
-    if (errors.length === 0 && snapshot.manifest?.counts) {
       for (const sec of REQUIRED_SECTIONS) {
-        if (snapshot.manifest.counts[sec] !== undefined && Number(snapshot.manifest.counts[sec]) !== snapshot[sec].length) {
-          errors.push(`Manifest count mismatch for "${sec}": expected ${snapshot.manifest.counts[sec]}, got ${snapshot[sec].length}.`);
+        if (m.counts[sec] !== snapshot[sec].length) {
+          errors.push(`Manifest count mismatch for "${sec}": expected ${m.counts[sec]}, got ${snapshot[sec].length}.`);
         }
+      }
+      const actualVersions = snapshot.configs.reduce((sum, c) => sum + (Array.isArray(c?.versions) ? c.versions.length : 0), 0);
+      if (m.counts.configVersions !== actualVersions) {
+        errors.push(`Manifest count mismatch for "configVersions": expected ${m.counts.configVersions}, got ${actualVersions}.`);
       }
     }
     return { ok: errors.length === 0, errors };
@@ -1215,7 +1236,7 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
       throw new Error(`Invalid backup snapshot: ${val.errors.join(' ')}`);
     }
 
-    // Run entire restoration atomically inside a single transaction!
+    // Run entire restoration + post-restore reconciliation atomically inside a single transaction!
     this.db.exec('BEGIN IMMEDIATE');
     this._inTx = true;
     try {
@@ -1259,6 +1280,15 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
         if (!ev || typeof ev !== 'object' || !ev.eventType) throw new Error('Invalid analyticsEvent entry in backup snapshot.');
         await this.importAnalyticsEvent(ev, `restore:${ev.configId || 'default'}:${ev.id ?? i}:${ev.createdAt || ''}:${ev.eventType}`);
       }
+
+      // Post-restoration reconciliation inside transaction BEFORE commit
+      const after = await this.exportAll();
+      for (const sec of ['configs', 'connectors', 'businessProfiles', 'leads', 'conversations', 'unanswered', 'feedback', 'analyticsEvents']) {
+        if (after.counts[sec] < snapshot.manifest.counts[sec]) {
+          throw new Error(`Post-restore reconciliation failed for "${sec}": expected >= ${snapshot.manifest.counts[sec]}, got ${after.counts[sec]}.`);
+        }
+      }
+
       this.db.exec('COMMIT');
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch {}

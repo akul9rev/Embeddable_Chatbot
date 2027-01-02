@@ -129,6 +129,9 @@ class SqliteConnector extends BaseConnector {
     const { DatabaseSync } = loadSqlite();
     const db = new DatabaseSync(dbPath, { readOnly: true });
     db.function('ec_num', { deterministic: true }, val => parseStrictNumeric(val));
+    db.function('ec_cur', { deterministic: true }, (rawPrice, explicitCur) => {
+      return detectCurrencyCode(rawPrice, explicitCur, this.defaultCurrency);
+    });
     return db;
   }
 
@@ -140,17 +143,23 @@ class SqliteConnector extends BaseConnector {
         throw err;
       }
     }
-    if (params.currency && !this.currencyColumn) {
-      const err = new Error('UNSUPPORTED_FILTER: "currency" filtering requires currencyColumn to be configured.');
+    if (params.currency && !this.currencyColumn && !this.priceColumn) {
+      const err = new Error('UNSUPPORTED_FILTER: "currency" filtering requires currencyColumn or priceColumn to be configured.');
       err.code = 'UNSUPPORTED_FILTER';
       throw err;
     }
   }
 
+  _currencyExpr() {
+    const pExpr = this.priceColumn ? qIdent(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn')) : 'NULL';
+    const cExpr = this.currencyColumn ? qIdent(assertIdent(this.currencyColumn, this.allowedFields, 'currencyColumn')) : 'NULL';
+    return `ec_cur(${pExpr}, ${cExpr})`;
+  }
+
   _distinctCurrencies(db, table, whereSql, values) {
-    if (!this.currencyColumn) return [];
-    const curCol = qIdent(assertIdent(this.currencyColumn, this.allowedFields, 'currencyColumn'));
-    const rows = db.prepare(`SELECT DISTINCT UPPER(TRIM(CAST(${curCol} AS TEXT))) AS c FROM ${qIdent(table)} ${whereSql}`).all(...values);
+    if (!this.currencyColumn && !this.priceColumn) return [];
+    const expr = this._currencyExpr();
+    const rows = db.prepare(`SELECT DISTINCT ${expr} AS c FROM ${qIdent(table)} ${whereSql}`).all(...values);
     return rows.map(r => r.c).filter(Boolean);
   }
 
@@ -179,25 +188,26 @@ class SqliteConnector extends BaseConnector {
       values.push(`%${String(params.category).trim()}%`);
     }
 
-    // Explicit currency filter
-    if (params.currency && this.currencyColumn) {
-      const curCol = assertIdent(this.currencyColumn, this.allowedFields, 'currencyColumn');
-      where.push(`UPPER(TRIM(CAST(${curCol} AS TEXT))) = UPPER(?)`.replace(curCol, qIdent(curCol)));
+    // Explicit currency filter (works with currencyColumn OR embedded currency codes/symbols!)
+    if (params.currency && (this.currencyColumn || this.priceColumn)) {
+      where.push(`${this._currencyExpr()} = UPPER(?)`);
       values.push(String(params.currency).trim());
     }
 
     const hasPriceFilter =
       (params.maxPrice != null && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice))) ||
       (params.minPrice != null && params.minPrice !== '' && Number.isFinite(Number(params.minPrice)));
+    const hasPriceSort = params.sortBy === 'price_asc' || params.sortBy === 'price_desc';
 
-    // Never compare raw numbers across mixed currencies!
-    if (hasPriceFilter && !params.currency && this.currencyColumn && db && table) {
+    // NEVER compare or sort raw amounts across mixed currencies (whether via currencyColumn OR embedded strings)!
+    if ((hasPriceFilter || hasPriceSort) && !params.currency && (this.currencyColumn || this.priceColumn) && db && table) {
       const preWhere = where.length ? `WHERE ${where.join(' AND ')}` : '';
       const distinct = this._distinctCurrencies(db, table, preWhere, values);
       if (distinct.length > 1) {
-        const curCol = assertIdent(this.currencyColumn, this.allowedFields, 'currencyColumn');
-        where.push(`UPPER(TRIM(CAST(${qIdent(curCol)} AS TEXT))) = UPPER(?)`);
-        values.push(this.defaultCurrency);
+        const err = new Error(`MIXED_CURRENCY_COMPARISON: Cannot filter or sort prices across multiple currencies (${distinct.join(', ')}) without specifying a currency filter.`);
+        err.code = 'MIXED_CURRENCY_COMPARISON';
+        err.currencies = distinct;
+        throw err;
       }
     }
 
@@ -379,8 +389,8 @@ class SqliteConnector extends BaseConnector {
       const colName = assertIdent(params.field || this.priceColumn, this.allowedFields, 'aggregateField');
       const colSql = qIdent(colName);
 
-      // Refuse mixing distinct currencies in a single sum/avg/min/max without conversion!
-      if (this.currencyColumn && !params.currency) {
+      // Refuse mixing distinct currencies in a single sum/avg/min/max (whether via currencyColumn OR embedded currency strings!)
+      if ((this.currencyColumn || this.priceColumn) && !params.currency) {
         const distinct = this._distinctCurrencies(db, table, whereSql, values);
         if (distinct.length > 1) {
           const err = new Error(`MIXED_CURRENCY_AGGREGATION: Cannot aggregate across multiple currencies (${distinct.join(', ')}) without a currency filter or approved conversion rate.`);
@@ -399,7 +409,7 @@ class SqliteConnector extends BaseConnector {
       const badCount = Number(row?.badCount || 0);
       const currency = params.currency
         ? String(params.currency).toUpperCase()
-        : (this.currencyColumn ? (this._distinctCurrencies(db, table, whereSql, values)[0] || this.defaultCurrency) : this.defaultCurrency);
+        : ((this.currencyColumn || this.priceColumn) ? (this._distinctCurrencies(db, table, whereSql, values)[0] || this.defaultCurrency) : this.defaultCurrency);
 
       return {
         ok: true,
