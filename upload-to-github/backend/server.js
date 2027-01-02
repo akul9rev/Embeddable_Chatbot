@@ -43,7 +43,11 @@ const {
   DATA_CLASSIFICATION,
   classifyMessageSensitivity,
   sanitizePageContext,
-  sanitizeLeadPageUrl
+  sanitizeLeadPageUrl,
+  isAllowedConnectorApiKeyEnv,
+  isAllowedConnectorDbEnv,
+  isSafeHttpHeaderName,
+  stripInternalKeys
 } = require('./security/privacy-policy');
 
 const PACKAGE_JSON = require(path.join(__dirname, '..', 'package.json'));
@@ -80,6 +84,7 @@ app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   next();
 });
 
@@ -1390,7 +1395,38 @@ app.post('/api/admin/connectors', authenticateAdmin, async (req, res) => {
     if (!canAccessConfig(req.auth, configId)) {
       return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
     }
-    const saved = await connectorRegistry.saveConnectorAsync({ ...req.body, configId });
+    const cleanSettings = stripInternalKeys(req.body?.settings && typeof req.body.settings === 'object' ? req.body.settings : {});
+    if (cleanSettings.apiKeyEnv !== undefined && !isAllowedConnectorApiKeyEnv(cleanSettings.apiKeyEnv)) {
+      return res.status(400).json({
+        success: false,
+        error: `Disallowed apiKeyEnv "${cleanSettings.apiKeyEnv}". Use CONNECTOR_API_KEY_* or configure ALLOWED_CONNECTOR_ENV_VARS.`
+      });
+    }
+    if (cleanSettings.authHeader !== undefined && cleanSettings.authHeader !== '' && !isSafeHttpHeaderName(cleanSettings.authHeader)) {
+      return res.status(400).json({
+        success: false,
+        error: `Invalid or forbidden authHeader "${cleanSettings.authHeader}".`
+      });
+    }
+    if (cleanSettings.connectionStringEnv !== undefined && !isAllowedConnectorDbEnv(cleanSettings.connectionStringEnv)) {
+      return res.status(400).json({
+        success: false,
+        error: `Disallowed connectionStringEnv "${cleanSettings.connectionStringEnv}". Use CONNECTOR_DB_URL_* or configure ALLOWED_CONNECTOR_DB_ENV_VARS.`
+      });
+    }
+    if (req.auth.role !== 'superadmin' && cleanSettings.filePath) {
+      return res.status(403).json({
+        success: false,
+        error: 'Only superadmin can attach server-local filePath connectors.'
+      });
+    }
+    if (req.auth.role !== 'superadmin' && cleanSettings.connectionString) {
+      return res.status(403).json({
+        success: false,
+        error: 'Only superadmin can supply a direct database connectionString. Use an approved connectionStringEnv.'
+      });
+    }
+    const saved = await connectorRegistry.saveConnectorAsync({ ...req.body, configId, settings: cleanSettings });
     hybridRetriever.queryCache.invalidatePrefix(`${configId}::`);
     res.status(201).json({ success: true, connector: saved });
   } catch (error) {
@@ -1609,9 +1645,19 @@ app.post('/api/understanding/parse-rule', authenticateAdmin, (req, res) => {
 
 app.post('/api/understanding/schema/discover', authenticateAdmin, async (req, res) => {
   try {
-    const configId = sanitizeConfigId(req.body?.configId || 'default');
+    const rawCfg = req.body?.configId === undefined || req.body?.configId === null || req.body?.configId === '' ? 'default' : String(req.body.configId).trim();
+    if (!isValidConfigId(rawCfg)) {
+      return res.status(400).json({ success: false, error: 'Invalid configId.' });
+    }
+    const configId = sanitizeConfigId(rawCfg);
     if (!canAccessConfig(req.auth, configId)) {
       return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
+    }
+    if (req.body?.connectionStringEnv !== undefined && !isAllowedConnectorDbEnv(req.body.connectionStringEnv)) {
+      return res.status(400).json({
+        success: false,
+        error: `Disallowed connectionStringEnv "${req.body.connectionStringEnv}". Use CONNECTOR_DB_URL_* or configure ALLOWED_CONNECTOR_DB_ENV_VARS.`
+      });
     }
     const discovered = await discoverPostgresSchema({
       connectionStringEnv: req.body?.connectionStringEnv,
@@ -1812,12 +1858,40 @@ app.delete('/api/leads/:leadId', authenticateAdmin, async (req, res, next) => {
 // EMBED LOADERS (/embed.js & /embed-frame)
 // =====================================================================
 
+function resolveSafePublicBaseUrl(req) {
+  const configured = String(process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.origin;
+    } catch {}
+  }
+  const rawHost = String(req.get('host') || '').trim();
+  const isValidHost = /^(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(?::\d{1,5})?$/.test(rawHost);
+  if (!isValidHost) return null;
+  const allowHosts = String(process.env.ALLOWED_PUBLIC_HOSTS || '')
+    .split(',')
+    .map(h => h.trim().toLowerCase())
+    .filter(Boolean);
+  if (allowHosts.length > 0 && !allowHosts.includes(rawHost.toLowerCase())) {
+    return null;
+  }
+  const forwardedProto = (req.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+  const protocol = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : req.protocol;
+  return `${protocol}://${rawHost}`;
+}
+
 app.get('/embed.js', async (req, res, next) => {
   try {
-    const configId = sanitizeConfigId(req.query.config || 'default');
-    const forwardedProto = (req.get('x-forwarded-proto') || '').split(',')[0].trim();
-    const protocol = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : req.protocol;
-    const serverUrl = `${protocol}://${req.get('host')}`;
+    const rawConfigId = req.query.config === undefined || req.query.config === '' ? 'default' : String(req.query.config).trim();
+    if (!isValidConfigId(rawConfigId)) {
+      return res.status(400).type('application/javascript').send('/* Invalid configId */');
+    }
+    const configId = sanitizeConfigId(rawConfigId);
+    const serverUrl = resolveSafePublicBaseUrl(req);
+    if (!serverUrl) {
+      return res.status(400).type('application/javascript').send('/* Invalid Host header */');
+    }
     const publicConfig = toPublicWidgetConfig(await storage.getWidgetConfig(configId));
 
     if (typeof req.query.title === 'string' && req.query.title.trim()) {
@@ -1913,6 +1987,7 @@ app.get('/embed.js', async (req, res, next) => {
 `;
 
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Vary', 'Host');
     res.setHeader('Cache-Control', 'public, max-age=300');
     res.send(embedScript);
   } catch (error) {
@@ -1922,10 +1997,17 @@ app.get('/embed.js', async (req, res, next) => {
 
 app.get('/embed-frame', async (req, res, next) => {
   try {
-    const configId = sanitizeConfigId(req.query.config || 'default');
-    const forwardedProto = (req.get('x-forwarded-proto') || '').split(',')[0].trim();
-    const protocol = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : req.protocol;
-    const serverUrl = `${protocol}://${req.get('host')}`;
+    const rawConfigId = req.query.config === undefined || req.query.config === '' ? 'default' : String(req.query.config).trim();
+    if (!isValidConfigId(rawConfigId)) {
+      return res.status(400).json({ success: false, error: 'Invalid configId.' });
+    }
+    const configId = sanitizeConfigId(rawConfigId);
+    const serverUrl = resolveSafePublicBaseUrl(req);
+    if (!serverUrl) {
+      return res.status(400).json({ success: false, error: 'Invalid Host header.' });
+    }
+    res.removeHeader('X-Frame-Options');
+    res.setHeader('Vary', 'Host');
     const publicConfig = toPublicWidgetConfig(await storage.getWidgetConfig(configId));
 
     if (typeof req.query.title === 'string' && req.query.title.trim()) {

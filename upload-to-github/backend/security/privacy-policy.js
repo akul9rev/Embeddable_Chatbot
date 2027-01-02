@@ -233,6 +233,55 @@ function sanitizeLeadPageUrl(rawUrl, options = {}) {
   return min ? min.url.slice(0, 300) : '';
 }
 
+const FORBIDDEN_HTTP_HEADERS = new Set([
+  'host', 'content-length', 'transfer-encoding', 'cookie', 'connection', 'upgrade', 'proxy-authorization', 'te'
+]);
+
+const RESERVED_SECRET_ENV_RE = /^(?:ADMIN_API_KEY|BUSINESS_API_KEYS|CUSTOMER_TOKEN_SECRET|DATABASE_URL|POSTGRES_URL|SUPABASE_.*|GEMINI_.*|GROQ_.*|CLOUDFLARE_.*|OPENAI_.*|ANTHROPIC_.*|EMAIL_API_KEY|LEAD_WEBHOOK_URL|NOTIFICATION_EMAIL_.*|AWS_.*|GCP_.*|GOOGLE_.*|AZURE_.*|SECRET_.*|JWT_.*|SESSION_.*|PATH|HOME|USER|USERPROFILE|COMSPEC|TEMP|TMP)$/i;
+
+function isAllowedConnectorApiKeyEnv(envName) {
+  const clean = String(envName || '').trim();
+  if (!clean) return true;
+  if (!/^[A-Z][A-Z0-9_]{1,95}$/.test(clean)) return false;
+  if (RESERVED_SECRET_ENV_RE.test(clean)) return false;
+  const customList = String(process.env.ALLOWED_CONNECTOR_ENV_VARS || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+  if (customList.includes(clean)) return true;
+  return /^(?:CONNECTOR_API_KEY_|EXTERNAL_API_KEY_|EXT_API_KEY_)/.test(clean);
+}
+
+function isAllowedConnectorDbEnv(envName) {
+  const clean = String(envName || '').trim();
+  if (!clean) return true;
+  if (!/^[A-Z][A-Z0-9_]{1,95}$/.test(clean)) return false;
+  if (RESERVED_SECRET_ENV_RE.test(clean)) return false;
+  const customList = String(process.env.ALLOWED_CONNECTOR_DB_ENV_VARS || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+  if (customList.includes(clean)) return true;
+  return /^(?:CONNECTOR_DB_URL_|EXTERNAL_DB_URL_)/.test(clean);
+}
+
+function isSafeHttpHeaderName(name) {
+  const clean = String(name || '').trim();
+  if (!/^[a-zA-Z][a-zA-Z0-9-]{0,63}$/.test(clean)) return false;
+  return !FORBIDDEN_HTTP_HEADERS.has(clean.toLowerCase());
+}
+
+function stripInternalKeys(obj, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 8) return obj;
+  if (Array.isArray(obj)) return obj.map(item => stripInternalKeys(item, depth + 1));
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k.startsWith('_') || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    out[k] = stripInternalKeys(v, depth + 1);
+  }
+  return out;
+}
+
 module.exports = {
   DATA_CLASSIFICATION,
   CLASSIFICATION_RANK,
@@ -246,5 +295,9 @@ module.exports = {
   sanitizePathname,
   sanitizeMinimizedUrl,
   sanitizePageContext,
-  sanitizeLeadPageUrl
+  sanitizeLeadPageUrl,
+  isAllowedConnectorApiKeyEnv,
+  isAllowedConnectorDbEnv,
+  isSafeHttpHeaderName,
+  stripInternalKeys
 };

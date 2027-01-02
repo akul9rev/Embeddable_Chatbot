@@ -43,9 +43,28 @@ const KNOWN_CATEGORY_ALIASES = {
 };
 
 function resolveSafeLocalPath(filePath) {
-  const resolved = path.resolve(ALLOWED_DATA_ROOT, String(filePath || ''));
-  if (!resolved.startsWith(ALLOWED_DATA_ROOT + path.sep)) {
+  const rootResolved = path.resolve(ALLOWED_DATA_ROOT);
+  const storeResolved = path.resolve(ALLOWED_DATA_ROOT, 'store');
+  const resolved = path.resolve(rootResolved, String(filePath || ''));
+  const norm = p => (process.platform === 'win32' ? p.toLowerCase() : p);
+
+  if (!norm(resolved).startsWith(norm(rootResolved) + path.sep)) {
     throw new Error('Connector file path must stay inside the allowed data directory.');
+  }
+  if (norm(resolved) === norm(storeResolved) || norm(resolved).startsWith(norm(storeResolved) + path.sep)) {
+    throw new Error('Access to internal platform store directory is forbidden.');
+  }
+  // Defend against symlink escapes when target exists on disk
+  if (fs.existsSync(resolved)) {
+    const realRoot = fs.realpathSync(rootResolved);
+    const realStore = fs.existsSync(storeResolved) ? fs.realpathSync(storeResolved) : path.join(realRoot, 'store');
+    const realTarget = fs.realpathSync(resolved);
+    if (!norm(realTarget).startsWith(norm(realRoot) + path.sep)) {
+      throw new Error('Connector file path cannot escape the allowed data directory via symlink.');
+    }
+    if (norm(realTarget) === norm(realStore) || norm(realTarget).startsWith(norm(realStore) + path.sep)) {
+      throw new Error('Access to internal platform store directory is forbidden.');
+    }
   }
   return resolved;
 }

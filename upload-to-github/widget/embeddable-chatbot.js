@@ -674,7 +674,7 @@
               </div>
               <label class="ec-consent ec-full">
                 <input type="checkbox" id="ec-lead-consent" required />
-                <span>${escapeHtml(cfg.privacyNotice)}${cfg.privacyPolicyUrl ? ` <a href="${escapeHtml(cfg.privacyPolicyUrl)}" target="_blank" rel="noopener noreferrer">Privacy Policy</a>` : ''}</span>
+                <span>${escapeHtml(cfg.privacyNotice)}${cfg.privacyPolicyUrl && sanitizeUrl(cfg.privacyPolicyUrl) ? ` <a href="${escapeHtml(sanitizeUrl(cfg.privacyPolicyUrl))}" target="_blank" rel="noopener noreferrer">Privacy Policy</a>` : ''}</span>
               </label>
               <div class="ec-full">
                 <button class="ec-btn ec-btn-primary" type="submit" id="ec-lead-submit" style="width:100%;">Send enquiry</button>

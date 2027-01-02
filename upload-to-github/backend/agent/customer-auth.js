@@ -43,7 +43,9 @@ function verifyCustomerToken(token, expectedConfigId, secretOverride) {
   const secret = getCustomerSecret(secretOverride);
   if (!secret) return null;
 
-  const [body, sig] = token.split('.');
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
   if (!body || !sig) return null;
 
   const expectedSig = toBase64Url(crypto.createHmac('sha256', secret).update(body).digest());

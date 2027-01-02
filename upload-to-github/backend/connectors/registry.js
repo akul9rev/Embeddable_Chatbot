@@ -10,7 +10,7 @@ const { DocsConnector } = require('./docs-connector');
 const { WebsiteConnector } = require('./website-connector');
 const { RestApiConnector } = require('./rest-api-connector');
 const { PostgresConnector } = require('./postgres-connector');
-const { classifyConnector, isConnectorCloudEligible } = require('../security/privacy-policy');
+const { classifyConnector, isConnectorCloudEligible, stripInternalKeys } = require('../security/privacy-policy');
 
 const STORE_DIR = path.join(__dirname, '..', '..', 'data', 'store');
 const CONNECTORS_FILE = path.join(STORE_DIR, 'connectors.json');
@@ -128,7 +128,10 @@ class ConnectorRegistry {
     const id = String(rawDef.id || `conn_${crypto.randomBytes(5).toString('hex')}`).trim();
     const capability = String(rawDef.capability || 'general').toLowerCase();
     const requiresCustomerAuth = Boolean(rawDef.requiresCustomerAuth);
-    const settings = rawDef.settings && typeof rawDef.settings === 'object' ? rawDef.settings : {};
+    const rawSettings = rawDef.settings && typeof rawDef.settings === 'object' ? rawDef.settings : {};
+    // Always strip underscore-prefixed internal test hooks (`_allowPrivateInTest`, `_fetchFn`, etc.)
+    // so persisted or HTTP-supplied connectors can NEVER bypass SSRF/security guards!
+    const settings = stripInternalKeys(rawSettings);
     const dataClassification = classifyConnector({
       capability,
       requiresCustomerAuth,

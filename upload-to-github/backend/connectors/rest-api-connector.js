@@ -3,6 +3,7 @@
 const { BaseConnector, projectRecord } = require('./base-connector');
 const { assertPublicHost } = require('../url-inspector');
 const { filterRecords } = require('./json-connector');
+const { isAllowedConnectorApiKeyEnv, isSafeHttpHeaderName } = require('../security/privacy-policy');
 
 const MAX_RESPONSE_BYTES = 256 * 1024;
 const TIMEOUT_MS = 5000;
@@ -47,10 +48,18 @@ class RestApiConnector extends BaseConnector {
   buildHeaders() {
     const headers = { Accept: 'application/json', 'User-Agent': 'EmbeddableChatbotConnector/3.0' };
     const apiKeyEnv = String(this.settings.apiKeyEnv || '').trim();
-    if (apiKeyEnv && process.env[apiKeyEnv]) {
-      const headerName = String(this.settings.authHeader || 'Authorization').trim();
-      const prefix = this.settings.authPrefix !== undefined ? String(this.settings.authPrefix) : (headerName.toLowerCase() === 'authorization' ? 'Bearer ' : '');
-      headers[headerName] = `${prefix}${process.env[apiKeyEnv]}`;
+    if (apiKeyEnv) {
+      if (!isAllowedConnectorApiKeyEnv(apiKeyEnv)) {
+        throw new Error(`Disallowed apiKeyEnv "${apiKeyEnv}". Use CONNECTOR_API_KEY_* or configure ALLOWED_CONNECTOR_ENV_VARS.`);
+      }
+      if (process.env[apiKeyEnv]) {
+        const headerName = String(this.settings.authHeader || 'Authorization').trim();
+        if (!isSafeHttpHeaderName(headerName)) {
+          throw new Error(`Invalid or forbidden authHeader "${headerName}".`);
+        }
+        const prefix = this.settings.authPrefix !== undefined ? String(this.settings.authPrefix) : (headerName.toLowerCase() === 'authorization' ? 'Bearer ' : '');
+        headers[headerName] = `${prefix}${process.env[apiKeyEnv]}`.replace(/[\r\n]/g, '');
+      }
     }
     return headers;
   }

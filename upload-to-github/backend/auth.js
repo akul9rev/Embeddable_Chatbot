@@ -38,10 +38,40 @@ function extractRequestKey(req) {
   return (req.get('X-Admin-Key') || bearer || '').trim();
 }
 
+const ADMIN_AUTH_FAIL_WINDOW_MS = Number(process.env.ADMIN_AUTH_FAIL_WINDOW_MS) || 15 * 60 * 1000;
+const MAX_ADMIN_AUTH_FAILS = Number(process.env.MAX_ADMIN_AUTH_FAILS) || 20;
+const MAX_FAILED_IP_ENTRIES = 5000;
+const failedAdminAuthMap = new Map();
+
+function checkAdminAuthLockout(ip) {
+  const rec = failedAdminAuthMap.get(ip);
+  if (!rec) return 0;
+  if (Date.now() > rec.resetAt) {
+    failedAdminAuthMap.delete(ip);
+    return 0;
+  }
+  return rec.count >= MAX_ADMIN_AUTH_FAILS ? Math.max(1, Math.ceil((rec.resetAt - Date.now()) / 1000)) : 0;
+}
+
+function recordAdminAuthFailure(ip) {
+  const now = Date.now();
+  const existing = failedAdminAuthMap.get(ip);
+  if (!existing || now > existing.resetAt) {
+    if (failedAdminAuthMap.size >= MAX_FAILED_IP_ENTRIES) {
+      const oldest = failedAdminAuthMap.keys().next().value;
+      if (oldest) failedAdminAuthMap.delete(oldest);
+    }
+    failedAdminAuthMap.set(ip, { count: 1, resetAt: now + ADMIN_AUTH_FAIL_WINDOW_MS });
+  } else {
+    existing.count += 1;
+  }
+}
+
 /**
  * Express middleware supporting:
  *  - Global ADMIN_API_KEY (full access across all businesses)
  *  - Per-business keys in BUSINESS_API_KEYS (scoped ONLY to that single configId!)
+ * Includes bounded per-IP brute-force lockout after repeated failed attempts.
  */
 function authenticateAdmin(req, res, next) {
   const globalKey = (process.env.ADMIN_API_KEY || '').trim();
@@ -54,23 +84,37 @@ function authenticateAdmin(req, res, next) {
     });
   }
 
+  const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+  const retryAfter = checkAdminAuthLockout(clientIp);
+  if (retryAfter > 0) {
+    res.setHeader('Retry-After', String(retryAfter));
+    return res.status(429).json({
+      success: false,
+      error: 'Too many failed authentication attempts. Please try again later.',
+      retryAfter
+    });
+  }
+
   const provided = extractRequestKey(req);
   if (!provided) {
     return res.status(401).json({ success: false, error: 'Authentication required.' });
   }
 
   if (globalKey && safeEqual(globalKey, provided)) {
+    failedAdminAuthMap.delete(clientIp);
     req.auth = { role: 'superadmin', allowedConfigIds: null };
     return next();
   }
 
   for (const [configId, key] of businessKeys.entries()) {
     if (safeEqual(key, provided)) {
+      failedAdminAuthMap.delete(clientIp);
       req.auth = { role: 'business', allowedConfigIds: [configId] };
       return next();
     }
   }
 
+  recordAdminAuthFailure(clientIp);
   return res.status(401).json({ success: false, error: 'Invalid credentials.' });
 }
 

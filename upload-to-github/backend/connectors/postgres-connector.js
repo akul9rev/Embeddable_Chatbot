@@ -2,6 +2,7 @@
 
 const { Pool } = require('pg');
 const { BaseConnector } = require('./base-connector');
+const { isAllowedConnectorDbEnv } = require('../security/privacy-policy');
 
 const SAFE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
 
@@ -58,7 +59,12 @@ class PostgresConnector extends BaseConnector {
 
   getConnectionString() {
     const envName = String(this.settings.connectionStringEnv || '').trim();
-    if (envName && process.env[envName]) return process.env[envName];
+    if (envName) {
+      if (!isAllowedConnectorDbEnv(envName)) {
+        throw new Error(`Disallowed connectionStringEnv "${envName}". Use CONNECTOR_DB_URL_* or configure ALLOWED_CONNECTOR_DB_ENV_VARS.`);
+      }
+      if (process.env[envName]) return process.env[envName];
+    }
     return String(this.settings.connectionString || '').trim();
   }
 

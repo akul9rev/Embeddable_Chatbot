@@ -8,6 +8,8 @@
  * Includes idempotency key and bounded retries with backoff.
  */
 
+const { assertPublicHost } = require('./url-inspector');
+
 const RETRY_DELAYS_MS = [300, 900];
 
 async function sendWithRetry(url, init, options = {}) {
@@ -21,7 +23,7 @@ async function sendWithRetry(url, init, options = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetchFn(url, { ...init, signal: controller.signal });
+      const res = await fetchFn(url, { ...init, redirect: 'manual', signal: controller.signal });
       lastStatus = res.status;
       if (res.ok) {
         return { sent: true, status: res.status, attempts: attempt };
@@ -72,6 +74,13 @@ async function notifyLeadWebhook(lead, options = {}) {
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     return { sent: false, reason: 'unsupported_protocol' };
   }
+  if (!options.fetchFn || options.enforceSsrf === true) {
+    try {
+      await assertPublicHost(parsed.toString(), options.lookupFn);
+    } catch {
+      return { sent: false, reason: 'blocked_host' };
+    }
+  }
 
   return sendWithRetry(
     parsed.toString(),
@@ -101,6 +110,13 @@ async function notifyLeadEmail(lead, options = {}) {
   }
 
   const endpoint = String(options.emailEndpoint || process.env.EMAIL_API_URL || 'https://api.resend.com/emails');
+  if (!options.fetchFn || options.enforceSsrf === true) {
+    try {
+      await assertPublicHost(endpoint, options.lookupFn);
+    } catch {
+      return { sent: false, reason: 'blocked_host' };
+    }
+  }
   return sendWithRetry(
     endpoint,
     {
