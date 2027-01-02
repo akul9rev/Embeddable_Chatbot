@@ -1304,15 +1304,87 @@ class StorageAdapter {
     await this.ensureReady();
     const allow = Array.isArray(allowedConfigIds) ? new Set(allowedConfigIds) : null;
     const byScope = row => !allow || allow.has(row.configId || row.id);
+    if (this.dbReady && this.pool) {
+      const cfgRows = (await this.pool.query('SELECT id, is_demo, draft_json, published_json, version, status, updated_at, published_at FROM ec_configs ORDER BY id ASC')).rows;
+      const verRows = (await this.pool.query('SELECT config_id, version, config_json, note, published_at FROM ec_config_versions ORDER BY config_id ASC, version ASC')).rows;
+      const verByCfg = new Map();
+      for (const v of verRows) {
+        if (allow && !allow.has(v.config_id)) continue;
+        if (!verByCfg.has(v.config_id)) verByCfg.set(v.config_id, []);
+        verByCfg.get(v.config_id).push({ version: Number(v.version), config: v.config_json, note: v.note || '', publishedAt: v.published_at || null });
+      }
+      const configs = cfgRows.filter(r => !allow || allow.has(r.id)).map(r => ({
+        id: r.id, isDemo: Boolean(r.is_demo), draft: r.draft_json || null, published: r.published_json || null,
+        version: Number(r.version) || 1, status: r.status, updatedAt: r.updated_at, publishedAt: r.published_at,
+        versions: verByCfg.get(r.id) || []
+      }));
+      const leads = (await this.pool.query('SELECT id, config_id AS "configId", name, email, phone, message, preferred_contact AS "preferredContact", status, notes, session_id AS "sessionId", page_url AS "pageUrl", consent_given AS "consentGiven", notification_status AS "notificationStatus", created_at AS "createdAt", updated_at AS "updatedAt" FROM ec_leads ORDER BY created_at DESC')).rows.filter(byScope);
+      const conversations = (await this.pool.query('SELECT session_id AS "sessionId", config_id AS "configId", messages_json AS messages, resolved, message_count AS "messageCount", created_at AS "createdAt", updated_at AS "updatedAt" FROM ec_conversations ORDER BY updated_at DESC')).rows.filter(byScope);
+      const unanswered = (await this.pool.query('SELECT id, config_id AS "configId", topic_key AS "topicKey", sample_question AS "sampleQuestion", count, status, first_seen_at AS "firstSeenAt", last_seen_at AS "lastSeenAt" FROM ec_unanswered ORDER BY count DESC')).rows.filter(byScope);
+      const feedback = (await this.pool.query('SELECT id, config_id AS "configId", session_id AS "sessionId", message_id AS "messageId", rating, comment, created_at AS "createdAt" FROM ec_feedback ORDER BY created_at DESC')).rows.filter(byScope);
+      const analyticsEvents = (await this.pool.query('SELECT id, config_id AS "configId", event_type AS "eventType", session_id AS "sessionId", meta_json AS meta, created_at AS "createdAt" FROM ec_analytics_events ORDER BY id ASC')).rows.filter(byScope);
+      const connectors = (await this.listConnectorDefs()).filter(byScope);
+      const businessProfiles = (await this.pool.query('SELECT config_id AS "configId", version, profile_json AS profile, updated_at AS "updatedAt" FROM ec_business_profiles ORDER BY config_id ASC')).rows.filter(byScope);
+      return {
+        exportedAt: new Date().toISOString(),
+        storageMode: 'postgres',
+        counts: {
+          configs: configs.length,
+          configVersions: configs.reduce((s, c) => s + c.versions.length, 0),
+          connectors: connectors.length,
+          businessProfiles: businessProfiles.length,
+          leads: leads.length,
+          conversations: conversations.length,
+          unanswered: unanswered.length,
+          feedback: feedback.length,
+          analyticsEvents: analyticsEvents.length
+        },
+        configs, connectors, businessProfiles, leads, conversations, unanswered, feedback, analyticsEvents
+      };
+    }
+
+    const configsMap = this.loadLocalConfigsMap();
+    const configs = Object.entries(configsMap)
+      .filter(([id]) => !allow || allow.has(id))
+      .map(([id, rec]) => ({
+        id,
+        isDemo: Boolean(rec?.isDemo || rec?.published?.isDemo || rec?.draft?.isDemo),
+        draft: rec?.draft || null,
+        published: rec?.published || null,
+        version: Number(rec?.version) || 1,
+        status: rec?.status || (rec?.published ? 'published' : 'draft'),
+        updatedAt: rec?.updatedAt || null,
+        publishedAt: rec?.publishedAt || null,
+        versions: Array.isArray(rec?.versions) ? rec.versions : []
+      }));
+    const leads = this.loadLocalLeads().filter(byScope);
+    const conversations = readJsonFile(this.file('conversations.json'), []).filter(byScope);
+    const unanswered = readJsonFile(this.file('unanswered.json'), []).filter(byScope);
+    const feedback = readJsonFile(this.file('feedback.json'), []).filter(byScope);
+    const analyticsEvents = readJsonFile(this.file('analytics.json'), []).filter(byScope);
+    const connectors = readJsonFile(this.file('connectors.json'), []).filter(byScope);
+    const profilesDir = path.join(this.dataDir, 'profiles');
+    const businessProfiles = fs.existsSync(profilesDir)
+      ? fs.readdirSync(profilesDir)
+          .filter(f => f.endsWith('.json'))
+          .map(f => ({ configId: f.replace(/\.json$/i, ''), profile: readJsonFile(path.join(profilesDir, f), null) }))
+          .filter(bp => bp.profile && byScope(bp))
+      : [];
     return {
       exportedAt: new Date().toISOString(),
       storageMode: this.mode,
-      configs: await this.listWidgetConfigs({ allowedConfigIds }),
-      leads: await this.listLeads({ allowedConfigIds }),
-      conversations: await this.listConversations({ allowedConfigIds }),
-      unanswered: await this.listUnanswered({ allowedConfigIds }),
-      feedback: (await this.listFeedback()).filter(byScope),
-      connectors: (await this.listConnectorDefs()).filter(byScope)
+      counts: {
+        configs: configs.length,
+        configVersions: configs.reduce((s, c) => s + c.versions.length, 0),
+        connectors: connectors.length,
+        businessProfiles: businessProfiles.length,
+        leads: leads.length,
+        conversations: conversations.length,
+        unanswered: unanswered.length,
+        feedback: feedback.length,
+        analyticsEvents: analyticsEvents.length
+      },
+      configs, connectors, businessProfiles, leads, conversations, unanswered, feedback, analyticsEvents
     };
   }
 

@@ -166,6 +166,11 @@ const MIGRATIONS = [
         profile_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS ec_migrated_events (
+        event_key TEXT PRIMARY KEY,
+        migrated_at TEXT NOT NULL
+      );
     `
   }
 ];
@@ -954,23 +959,224 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
     await this.ensureReady();
     const allow = Array.isArray(allowedConfigIds) ? new Set(allowedConfigIds) : null;
     const byScope = row => !allow || allow.has(row.configId || row.id);
-    const configs = (await this.listWidgetConfigs({ allowedConfigIds }))
-      .map(c => ({ ...c }));
-    const leads = await this.listLeads({ allowedConfigIds });
-    const conversations = await this.listConversations({ allowedConfigIds });
-    const unanswered = await this.listUnanswered({ allowedConfigIds });
-    const feedback = (await this.listFeedback()).filter(byScope);
+
+    // Complete un-truncated queries (NEVER reuse dashboard-limited list methods!)
+    const cfgRows = this.db.prepare('SELECT id, is_demo, draft_json, published_json, version, status, updated_at, published_at FROM ec_configs ORDER BY id ASC').all();
+    const verRows = this.db.prepare('SELECT config_id, version, config_json, note, published_at FROM ec_config_versions ORDER BY config_id ASC, version ASC').all();
+    const verByCfg = new Map();
+    for (const v of verRows) {
+      if (allow && !allow.has(v.config_id)) continue;
+      if (!verByCfg.has(v.config_id)) verByCfg.set(v.config_id, []);
+      verByCfg.get(v.config_id).push({
+        version: Number(v.version),
+        config: safeJsonParse(v.config_json, {}),
+        note: v.note || '',
+        publishedAt: v.published_at || null
+      });
+    }
+    const configs = cfgRows
+      .filter(r => !allow || allow.has(r.id))
+      .map(r => ({
+        id: r.id,
+        isDemo: Boolean(r.is_demo),
+        draft: r.draft_json ? safeJsonParse(r.draft_json, null) : null,
+        published: r.published_json ? safeJsonParse(r.published_json, null) : null,
+        version: Number(r.version) || 1,
+        status: r.status,
+        updatedAt: r.updated_at,
+        publishedAt: r.published_at,
+        versions: verByCfg.get(r.id) || []
+      }));
+
+    const leads = this.db.prepare('SELECT * FROM ec_leads ORDER BY created_at DESC').all()
+      .map(r => this._mapLeadRow(r)).filter(byScope);
+    const conversations = this.db.prepare('SELECT session_id, config_id, messages_json, resolved, message_count, created_at, updated_at FROM ec_conversations ORDER BY updated_at DESC').all()
+      .map(r => ({
+        sessionId: r.session_id,
+        configId: r.config_id,
+        messages: safeJsonParse(r.messages_json, []),
+        resolved: Boolean(r.resolved),
+        messageCount: r.message_count,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at
+      })).filter(byScope);
+    const unanswered = this.db.prepare('SELECT id, config_id AS configId, topic_key AS topicKey, sample_question AS sampleQuestion, count, status, first_seen_at AS firstSeenAt, last_seen_at AS lastSeenAt FROM ec_unanswered ORDER BY count DESC, last_seen_at DESC').all()
+      .filter(byScope);
+    const feedback = this.db.prepare('SELECT id, config_id AS configId, session_id AS sessionId, message_id AS messageId, rating, comment, created_at AS createdAt FROM ec_feedback ORDER BY created_at DESC').all()
+      .filter(byScope);
+    const analyticsEvents = this.db.prepare('SELECT id, config_id AS configId, event_type AS eventType, session_id AS sessionId, meta_json AS metaJson, created_at AS createdAt FROM ec_analytics_events ORDER BY id ASC').all()
+      .map(r => ({ id: r.id, configId: r.configId, eventType: r.eventType, sessionId: r.sessionId, meta: safeJsonParse(r.metaJson, {}), createdAt: r.createdAt }))
+      .filter(byScope);
     const connectors = (await this.listConnectorDefs()).filter(byScope);
+    const businessProfiles = this.db.prepare('SELECT config_id AS configId, version, profile_json AS profileJson, updated_at AS updatedAt FROM ec_business_profiles ORDER BY config_id ASC').all()
+      .map(r => ({ configId: r.configId, version: Number(r.version) || 1, profile: safeJsonParse(r.profileJson, null), updatedAt: r.updatedAt }))
+      .filter(byScope);
+
     return {
       exportedAt: new Date().toISOString(),
       storageMode: this.mode,
+      counts: {
+        configs: configs.length,
+        configVersions: configs.reduce((sum, c) => sum + c.versions.length, 0),
+        connectors: connectors.length,
+        businessProfiles: businessProfiles.length,
+        leads: leads.length,
+        conversations: conversations.length,
+        unanswered: unanswered.length,
+        feedback: feedback.length,
+        analyticsEvents: analyticsEvents.length
+      },
       configs,
+      connectors,
+      businessProfiles,
       leads,
       conversations,
       unanswered,
       feedback,
-      connectors
+      analyticsEvents
     };
+  }
+
+  /**
+   * Idempotent exact-record import helpers (used by verified migration & backup restore).
+   * Preserves drafts separately from published configs, full version history, exact
+   * unanswered counts/timestamps, and deduplicated analytics events.
+   */
+  async importConfigRecord(rawId, rec = {}) {
+    await this.ensureReady();
+    const id = sanitizeConfigId(rawId);
+    const nowIso = new Date().toISOString();
+    const draft = rec.draft ? normalizeConfig({ ...rec.draft, id }, id) : null;
+    const published = rec.published ? normalizeConfig({ ...rec.published, id }, id) : null;
+    const versions = Array.isArray(rec.versions) ? rec.versions : [];
+    const maxVer = Math.max(
+      Number(rec.version) || 1,
+      ...versions.map(v => Number(v.version) || 0),
+      published ? (Number(published.version) || 1) : 1
+    );
+    const status = published ? 'published' : 'draft';
+    const isDemo = Boolean(rec.isDemo || published?.isDemo || draft?.isDemo);
+
+    this._withTx(() => {
+      this.db.prepare(`
+        INSERT INTO ec_configs (id, is_demo, draft_json, published_json, version, status, updated_at, published_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          is_demo = excluded.is_demo,
+          draft_json = excluded.draft_json,
+          published_json = excluded.published_json,
+          version = excluded.version,
+          status = excluded.status,
+          updated_at = excluded.updated_at,
+          published_at = excluded.published_at
+      `).run(
+        id,
+        isDemo ? 1 : 0,
+        draft ? JSON.stringify(draft) : null,
+        published ? JSON.stringify(published) : null,
+        maxVer,
+        status,
+        rec.updatedAt || nowIso,
+        rec.publishedAt || (published ? (rec.updatedAt || nowIso) : null)
+      );
+
+      for (const v of versions) {
+        const vNum = Number(v.version);
+        if (!Number.isInteger(vNum) || vNum < 1) continue;
+        const vCfg = v.config ? normalizeConfig({ ...v.config, id, version: vNum }, id) : (published || draft);
+        if (!vCfg) continue;
+        this.db.prepare(`
+          INSERT OR REPLACE INTO ec_config_versions (config_id, version, config_json, note, published_at)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(id, vNum, JSON.stringify(vCfg), String(v.note || '').slice(0, 200), v.publishedAt || nowIso);
+      }
+      if (published && versions.length === 0) {
+        this.db.prepare(`
+          INSERT OR IGNORE INTO ec_config_versions (config_id, version, config_json, note, published_at)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(id, Number(published.version) || maxVer, JSON.stringify(published), 'Migrated published version', rec.publishedAt || rec.updatedAt || nowIso);
+      }
+    });
+  }
+
+  async importUnansweredRecord(item = {}) {
+    await this.ensureReady();
+    const cid = sanitizeConfigId(item.configId || 'default');
+    const topicKey = String(item.topicKey || normalizeTopicKey(item.sampleQuestion || '')).trim();
+    if (!topicKey) return null;
+    const id = item.id || ('uq_' + crypto.randomBytes(6).toString('hex'));
+    const count = Math.max(1, Number(item.count) || 1);
+    const status = ['open', 'answered', 'dismissed'].includes(item.status) ? item.status : 'open';
+    const firstSeen = item.firstSeenAt || item.lastSeenAt || new Date().toISOString();
+    const lastSeen = item.lastSeenAt || firstSeen;
+    this.db.prepare(`
+      INSERT INTO ec_unanswered (id, config_id, topic_key, sample_question, count, status, first_seen_at, last_seen_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(config_id, topic_key) DO UPDATE SET
+        sample_question = excluded.sample_question,
+        count = MAX(ec_unanswered.count, excluded.count),
+        status = excluded.status,
+        first_seen_at = MIN(ec_unanswered.first_seen_at, excluded.first_seen_at),
+        last_seen_at = MAX(ec_unanswered.last_seen_at, excluded.last_seen_at)
+    `).run(id, cid, topicKey, redactPii(item.sampleQuestion || topicKey), count, status, firstSeen, lastSeen);
+    return { id, configId: cid, topicKey, count, status };
+  }
+
+  async importAnalyticsEvent(ev = {}, sourceKey = null) {
+    await this.ensureReady();
+    this.db.exec(`CREATE TABLE IF NOT EXISTS ec_migrated_events (event_key TEXT PRIMARY KEY, migrated_at TEXT NOT NULL);`);
+    const dedupeKey = sourceKey || crypto.createHash('sha256').update(JSON.stringify({
+      c: sanitizeConfigId(ev.configId || 'default'),
+      t: String(ev.eventType || ''),
+      s: String(ev.sessionId || ''),
+      at: String(ev.createdAt || ''),
+      m: ev.meta || {}
+    })).digest('hex');
+    const existing = this.db.prepare('SELECT 1 FROM ec_migrated_events WHERE event_key = ?').get(dedupeKey);
+    if (existing) return false;
+    this._withTx(() => {
+      this.db.prepare('INSERT INTO ec_migrated_events (event_key, migrated_at) VALUES (?, ?)').run(dedupeKey, new Date().toISOString());
+      this.db.prepare('INSERT INTO ec_analytics_events (config_id, event_type, session_id, meta_json, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(sanitizeConfigId(ev.configId || 'default'), String(ev.eventType || 'event'), String(ev.sessionId || '').slice(0, 128), JSON.stringify(ev.meta || {}), ev.createdAt || new Date().toISOString());
+    });
+    return true;
+  }
+
+  async restoreFromExport(snapshot) {
+    await this.ensureReady();
+    if (!snapshot || typeof snapshot !== 'object') throw new Error('Invalid export snapshot.');
+    for (const c of (Array.isArray(snapshot.configs) ? snapshot.configs : [])) {
+      await this.importConfigRecord(c.id, c);
+    }
+    for (const conn of (Array.isArray(snapshot.connectors) ? snapshot.connectors : [])) {
+      await this.saveConnectorDef(conn);
+    }
+    for (const bp of (Array.isArray(snapshot.businessProfiles) ? snapshot.businessProfiles : [])) {
+      if (bp?.configId && bp?.profile) await this.saveBusinessProfile(bp.configId, bp.profile);
+    }
+    for (const l of (Array.isArray(snapshot.leads) ? snapshot.leads : [])) {
+      await this.saveLead(l);
+    }
+    for (const conv of (Array.isArray(snapshot.conversations) ? snapshot.conversations : [])) {
+      await this.saveConversation({
+        id: conv.sessionId || conv.id,
+        configId: conv.configId || 'default',
+        messages: Array.isArray(conv.messages) ? conv.messages : [],
+        createdAt: conv.createdAt,
+        lastActivity: conv.updatedAt
+      }, { retentionDays: 365 });
+      if (conv.resolved) await this.setConversationResolved(conv.sessionId || conv.id, true, null);
+    }
+    for (const u of (Array.isArray(snapshot.unanswered) ? snapshot.unanswered : [])) {
+      await this.importUnansweredRecord(u);
+    }
+    for (const fb of (Array.isArray(snapshot.feedback) ? snapshot.feedback : [])) {
+      await this.saveFeedback(fb);
+    }
+    for (let i = 0; i < (Array.isArray(snapshot.analyticsEvents) ? snapshot.analyticsEvents.length : 0); i += 1) {
+      await this.importAnalyticsEvent(snapshot.analyticsEvents[i], `restore:${snapshot.analyticsEvents[i].id ?? i}:${snapshot.analyticsEvents[i].createdAt || ''}:${snapshot.analyticsEvents[i].eventType || ''}`);
+    }
+    return { ok: true, summary: await this.getStorageSummary() };
   }
 
   async deleteBusinessData(configId) {

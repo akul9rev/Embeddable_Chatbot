@@ -1727,6 +1727,21 @@ app.get('/api/admin/storage/summary', authenticateAdmin, async (req, res, next) 
     const health = await storage.healthCheck();
     const aiStatus = providerRegistry.getPublicStatus();
     const isSuper = req.auth.role === 'superadmin';
+    const visibleConnectors = connectorRegistry.listPublicSummaries(null, req.auth.allowedConfigIds)
+      .filter(c => c.enabled !== false);
+    const externalConnectorTypes = [...new Set(
+      visibleConnectors
+        .filter(c => ['rest-api', 'graphql', 'website', 'postgres', 'supabase', 'neon', 'mysql', 'mariadb', 'mongodb'].includes(c.type))
+        .map(c => c.type)
+    )];
+    const webhooksActive = Boolean((process.env.LEAD_WEBHOOK_URL || '').trim());
+    const emailAlertsActive = Boolean(process.env.EMAIL_API_KEY && process.env.NOTIFICATION_EMAIL_TO);
+    const externalFlows = [];
+    if (aiStatus.activeCloudProvider) externalFlows.push(`Cloud AI (${aiStatus.activeCloudProvider}) — PUBLIC approved fields only`);
+    if (externalConnectorTypes.length) externalFlows.push(`External connectors (${externalConnectorTypes.join(', ')})`);
+    if (webhooksActive) externalFlows.push('Lead notification webhook');
+    if (emailAlertsActive) externalFlows.push('Lead email notifications');
+
     res.json({
       success: true,
       storage: isSuper ? summary : { mode: summary.mode, connected: summary.connected, persistentConfirmed: summary.persistentConfirmed, capabilities: summary.capabilities },
@@ -1735,9 +1750,12 @@ app.get('/api/admin/storage/summary', authenticateAdmin, async (req, res, next) 
         businessDataLocation: 'Remains in your connected read-only sources (unless you imported a CSV/JSON snapshot).',
         applicationDataStorage: summary.mode,
         conversationHistoryStored: STORE_CONVERSATIONS,
+        externalFlows,
         externalAiProcessing: Boolean(aiStatus.activeCloudProvider)
-          ? `Enabled only for PUBLIC owner-approved fields via ${aiStatus.activeCloudProvider}.`
-          : 'Disabled (built-in local intelligence active — no data leaves your server).'
+          ? `Cloud AI enabled only for PUBLIC owner-approved fields via ${aiStatus.activeCloudProvider}.`
+          : (externalFlows.length
+              ? `Cloud AI is disabled. Outbound network calls may still occur for: ${externalFlows.join('; ')}.`
+              : 'Cloud AI is disabled and no outbound webhooks or remote connectors are currently active.')
       }
     });
   } catch (error) {

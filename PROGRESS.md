@@ -19,6 +19,17 @@
 3. **Security & Privacy Enforcement**
    - Preserves all v18–v21 security fixes: `_`-prefixed internal key stripping, `apiKeyEnv` / `connectionStringEnv` allowlists, `authHeader` validation, `data/store/` & symlink blocking in `resolveSafeLocalPath()`, `superadmin`-only `filePath` / direct `connectionString`, Host header validation + `Vary: Host` on `/embed.js` & `/embed-frame`, per-IP failed admin auth lockout (`429`), webhook/email SSRF checks, strict 2-part HMAC token validation, `sanitizeUrl()` on `privacyPolicyUrl`, and `X-Frame-Options: SAMEORIGIN` outside `/embed-frame`.
 
+## v4.0.1 Audit Fixes Completed (from `d4e4adf` independent audit)
+
+- **P0-1 Fixed (`registry.js`):** `ConnectorRegistry` now uses `_usesDurableStorage()` (`postgres` OR `sqlite`) consistently across hydration, reads, saves, refreshes, and deletes — spreadsheet imports under SQLite are immediately visible to the dashboard and chatbot and survive server restarts.
+- **P0-2 Fixed (`business-profile.js`):** `BusinessProfileStore` routes `saveAsync()`, `getAsync()`, and `deleteAsync()` through the active `sqlite` or `postgres` adapter with zero stray local JSON writes.
+- **P0-3, P0-4 & P1-2 Fixed (`migration-tool.js`, `sqlite-storage.js`):** Migration strictly validates source directory and JSON structure (missing/corrupted files fail with `verified: false`), preserves drafts separately from published configs, preserves full version history, preserves exact unanswered counts/timestamps, deduplicates analytics events via `ec_migrated_events`, stays idempotent across reruns, and performs record-level reconciliation via complete `exportAll()`.
+- **P0-5 & P1-7 Fixed (`sqlite-connector.js`):** Registers deterministic `ec_num` SQL function using `parseStrictNumeric()` (`"1,499"` → `1499`, `"12,34,567"` → `1234567`, ambiguous `"1.499,00"` → `null`) across filters, sorting, and `SUM`/`MIN`/`MAX`/`AVG`. `aggregate()` reuses `_buildWhereClause()` for filtered counts and rejects unsupported filters loudly (`UNSUPPORTED_FILTER`).
+- **P1-1 Fixed (`sqlite-storage.js`, `storage.js`):** `exportAll()` queries all tables without dashboard `LIMIT`s (verified with 520 records), includes full `configs` (`draft`, `published`, `versions`), `businessProfiles`, `analyticsEvents`, and `counts`. Added `restoreFromExport()`.
+- **P1-6 Fixed (`mysql-connector.js`, `mongodb-connector.js`):** Added `minPrice`, `maxPrice`, inclusive/exclusive bounds, `category`, `sku`/`id`, and stable `sortBy` parity; rejects unsupported filters loudly (`UNSUPPORTED_FILTER`).
+- **P1-3, P1-4 & P1-5 Fixed (`demo/dashboard.html`):** Added `ensureWizBusinessSelected()` so onboarding buttons create/select the intended business (`new-shop`) before opening Knowledge/Connections; exposed `neon`, `sqlite`, `mysql`, `mariadb`, `mongodb`, and `graphql` in `#cn-type` with guided fields; replaced `SHOP_DATABASE_URL` / `SHOP_API_KEY` with `CONNECTOR_DB_URL_SHOP` / `CONNECTOR_API_KEY_SHOP`.
+- **P1-14 Fixed (`server.js`):** `/api/admin/storage/summary` explicitly discloses outbound external connectors, webhooks, and email notifications even when cloud AI is disabled.
+
 ## Implementation Status
 
 ### Implemented and locally tested

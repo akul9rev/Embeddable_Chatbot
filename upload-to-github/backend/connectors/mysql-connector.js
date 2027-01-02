@@ -39,8 +39,10 @@ class MySqlConnector extends BaseConnector {
     super({ ...def, type: def.type === 'mariadb' ? 'mariadb' : 'mysql' });
     this.allowedTables = Array.isArray(this.settings.allowedTables) ? this.settings.allowedTables.map(String) : [];
     this.table = String(this.settings.table || this.allowedTables[0] || '').trim();
+    this.idColumn = String(this.settings.idColumn || this.settings.skuColumn || '').trim();
     this.priceColumn = String(this.settings.priceColumn || '').trim();
     this.stockColumn = String(this.settings.stockColumn || '').trim();
+    this.categoryColumn = String(this.settings.categoryColumn || '').trim();
     this.nameColumn = String(this.settings.nameColumn || '').trim();
   }
 
@@ -137,6 +139,15 @@ class MySqlConnector extends BaseConnector {
     const access = this.assertCustomerAccess(context);
     if (!access.ok) return access;
 
+    // Loudly reject unsupported filters — never silently drop constraints!
+    for (const badKey of ['dietary', 'minRating', 'color', 'size', 'filterExpr', 'excludeCategory', 'excludeKeywords', 'minRamGb', 'brand']) {
+      if (params[badKey] !== undefined && params[badKey] !== null && params[badKey] !== '' && !(Array.isArray(params[badKey]) && params[badKey].length === 0)) {
+        const err = new Error(`UNSUPPORTED_FILTER: "${badKey}" is not supported by ${this.type} connector.`);
+        err.code = 'UNSUPPORTED_FILTER';
+        throw err;
+      }
+    }
+
     const table = assertIdent(this.table, this.allowedTables, 'table');
     const cols = this.allowedFields.map(c => assertIdent(c, this.allowedFields, 'column'));
     const where = [];
@@ -146,16 +157,47 @@ class MySqlConnector extends BaseConnector {
       where.push(`${qMy(assertIdent(this.customerIdField, this.allowedFields, 'customerIdField'))} = ?`);
       values.push(String(context.verifiedCustomerId));
     }
-    if (params.maxPrice != null && Number.isFinite(Number(params.maxPrice)) && this.priceColumn) {
-      where.push(`${qMy(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'))} <= ?`);
+    if (params.sku || params.id) {
+      if (!this.idColumn) throw new Error('UNSUPPORTED_FILTER: id/sku column is not configured.');
+      where.push(`LOWER(${qMy(assertIdent(this.idColumn, this.allowedFields, 'idColumn'))}) = LOWER(?)`);
+      values.push(String(params.sku || params.id).trim());
+    }
+    if (params.category) {
+      if (!this.categoryColumn) throw new Error('UNSUPPORTED_FILTER: category column is not configured.');
+      where.push(`LOWER(${qMy(assertIdent(this.categoryColumn, this.allowedFields, 'categoryColumn'))}) LIKE LOWER(?)`);
+      values.push(`%${String(params.category).trim().slice(0, 80)}%`);
+    }
+    if (params.maxPrice != null && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice))) {
+      if (!this.priceColumn) throw new Error('UNSUPPORTED_FILTER: price column is not configured.');
+      where.push(`${qMy(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'))} ${params.maxPriceInclusive === false ? '<' : '<='} ?`);
       values.push(Number(params.maxPrice));
     }
-    if (params.inStockOnly && this.stockColumn) {
+    if (params.minPrice != null && params.minPrice !== '' && Number.isFinite(Number(params.minPrice))) {
+      if (!this.priceColumn) throw new Error('UNSUPPORTED_FILTER: price column is not configured.');
+      where.push(`${qMy(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'))} ${params.minPriceInclusive === false ? '>' : '>='} ?`);
+      values.push(Number(params.minPrice));
+    }
+    if (params.inStockOnly) {
+      if (!this.stockColumn) throw new Error('UNSUPPORTED_FILTER: stock column is not configured.');
       where.push(`${qMy(assertIdent(this.stockColumn, this.allowedFields, 'stockColumn'))} > 0`);
     }
     if (params.query && this.nameColumn && this.allowedFields.includes(this.nameColumn)) {
       where.push(`LOWER(${qMy(assertIdent(this.nameColumn, this.allowedFields, 'nameColumn'))}) LIKE LOWER(?)`);
       values.push(`%${String(params.query).trim().slice(0, 120)}%`);
+    }
+
+    const tieCol = this.idColumn && this.allowedFields.includes(this.idColumn)
+      ? qMy(assertIdent(this.idColumn, this.allowedFields, 'idColumn'))
+      : (this.nameColumn && this.allowedFields.includes(this.nameColumn) ? qMy(assertIdent(this.nameColumn, this.allowedFields, 'nameColumn')) : null);
+    let orderSql = '';
+    if (params.sortBy === 'price_asc' && this.priceColumn) {
+      const pCol = qMy(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'));
+      orderSql = `ORDER BY ${pCol} IS NULL ASC, ${pCol} ASC${tieCol ? `, ${tieCol} ASC` : ''}`;
+    } else if (params.sortBy === 'price_desc' && this.priceColumn) {
+      const pCol = qMy(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'));
+      orderSql = `ORDER BY ${pCol} IS NULL ASC, ${pCol} DESC${tieCol ? `, ${tieCol} ASC` : ''}`;
+    } else if (tieCol) {
+      orderSql = `ORDER BY ${tieCol} ASC`;
     }
 
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
@@ -166,7 +208,7 @@ class MySqlConnector extends BaseConnector {
       const [cntRows] = await conn.execute(`SELECT COUNT(*) AS n FROM ${qMy(table)} ${whereSql}`, values);
       const totalMatched = Number(cntRows?.[0]?.n || 0);
       const [rows] = await conn.execute(
-        `SELECT ${cols.map(qMy).join(', ')} FROM ${qMy(table)} ${whereSql} LIMIT ? OFFSET ?`,
+        `SELECT ${cols.map(qMy).join(', ')} FROM ${qMy(table)} ${whereSql} ${orderSql} LIMIT ? OFFSET ?`,
         [...values, limit, offset]
       );
       return {

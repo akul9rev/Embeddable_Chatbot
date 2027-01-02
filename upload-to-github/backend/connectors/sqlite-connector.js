@@ -3,21 +3,25 @@
 /**
  * Read-Only SQLite Business Data Connector (v4.0) using Node's native `node:sqlite`.
  *
- * Security guarantees:
+ * Security & Correctness guarantees:
  * - Strictly opened with `{ readOnly: true }`.
  * - Path restricted through `resolveSafeLocalPath()` (blocks `data/store/` & symlink escapes).
  * - Allowlisted tables and columns only; identifier validation regex prevents SQL injection.
  * - Parameterized values only (`?`).
- * - Customer-scoped tables ALWAYS inject `WHERE "customerIdField" = ?`.
- * - Supports `discoverSchema()`, `suggestMappings()`, `search()`, `getById()`, `aggregate()`.
+ * - Consistent strict numeric parsing (`ec_num` deterministic SQL function) across
+ *   filtering, sorting, aggregation, AND output normalization so `"1,499"` NEVER becomes `1`
+ *   and ambiguous regional strings like `"1.499,00"` are rejected cleanly instead of misread!
+ * - Shared `_buildWhereClause()` used by BOTH `query()` and `aggregate()`, rejecting
+ *   unsupported filter constraints loudly instead of silently ignoring them.
  */
 
 const fs = require('node:fs');
 const { BaseConnector, projectRecord } = require('./base-connector');
-const { resolveSafeLocalPath, parsePriceValue } = require('./json-connector');
+const { resolveSafeLocalPath } = require('./json-connector');
 const { mapTableColumns } = require('../understanding/field-mapper');
 
 const SAFE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
+const UNSUPPORTED_FILTER_KEYS = ['dietary', 'minRating', 'color', 'size', 'filterExpr', 'excludeCategory', 'excludeKeywords', 'minRamGb', 'brand'];
 
 function assertIdent(name, allowlist, label) {
   const clean = String(name || '').trim();
@@ -30,6 +34,33 @@ function assertIdent(name, allowlist, label) {
 
 function qIdent(name) {
   return `"${String(name).replace(/"/g, '""')}"`;
+}
+
+/**
+ * Strict numeric parser for prices/quantities stored as TEXT or numbers.
+ * Accepts: 799, "799", "1,499", "₹1,499.50", "$19.99", "12,34,567" (Indian grouping).
+ * Rejects (returns null): ambiguous European "1.499,00", negative, Infinity, NaN, formulas.
+ */
+function parseStrictNumeric(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'number') return Number.isFinite(raw) && raw >= 0 ? raw : null;
+  const s = String(raw).trim();
+  if (!s || /^(?:=|\+|-?infinity$|nan$)/i.test(s)) return null;
+  const stripped = s
+    .replace(/\b(?:rs\.|rs|inr|usd|eur|gbp|aud|cad|aed)(?=\s|\d|$)/gi, '')
+    .replace(/[₹$€£\s]/g, '');
+  // Plain non-negative decimal
+  if (/^\d+(?:\.\d+)?$/.test(stripped)) {
+    const n = Number(stripped);
+    return Number.isFinite(n) ? n : null;
+  }
+  // Standard Western (1,499 / 1,234,567.50) OR Indian (12,34,567.50) comma grouping ONLY
+  if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(stripped) || /^\d{1,2}(?:,\d{2})*,\d{3}(?:\.\d+)?$/.test(stripped)) {
+    const n = Number(stripped.replace(/,/g, ''));
+    return Number.isFinite(n) ? n : null;
+  }
+  // Ambiguous or non-numeric format (e.g. "1.499,00", "approx 500") -> null (do NOT guess!)
+  return null;
 }
 
 function loadSqlite() {
@@ -60,6 +91,7 @@ class SqliteConnector extends BaseConnector {
       search: true,
       getById: Boolean(this.idColumn),
       aggregate: true,
+      filteredAggregate: true,
       discoverSchema: true,
       suggestMappings: true,
       pagination: true,
@@ -87,7 +119,82 @@ class SqliteConnector extends BaseConnector {
     const dbPath = this._resolvePath();
     if (!fs.existsSync(dbPath)) throw new Error('SQLite database file not found.');
     const { DatabaseSync } = loadSqlite();
-    return new DatabaseSync(dbPath, { readOnly: true });
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    // Register deterministic numeric normalizer so formatted TEXT like "1,499" works accurately in SQL
+    db.function('ec_num', { deterministic: true }, val => parseStrictNumeric(val));
+    return db;
+  }
+
+  _assertSupportedFilters(params = {}) {
+    for (const k of UNSUPPORTED_FILTER_KEYS) {
+      if (params[k] !== undefined && params[k] !== null && params[k] !== '' && !(Array.isArray(params[k]) && params[k].length === 0)) {
+        const err = new Error(`UNSUPPORTED_FILTER: "${k}" is not supported by SQLite connector.`);
+        err.code = 'UNSUPPORTED_FILTER';
+        throw err;
+      }
+    }
+  }
+
+  _buildWhereClause(params = {}, context = {}, cols = []) {
+    this._assertSupportedFilters(params);
+    const where = [];
+    const values = [];
+
+    if (this.requiresCustomerAuth) {
+      const cidCol = assertIdent(this.customerIdField, this.allowedFields, 'customerIdField');
+      where.push(`${qIdent(cidCol)} = ?`);
+      values.push(String(context.verifiedCustomerId));
+    }
+
+    if (params.sku || params.id) {
+      if (!this.idColumn) throw new Error('UNSUPPORTED_FILTER: sku/id column is not configured.');
+      const idCol = assertIdent(this.idColumn, this.allowedFields, 'idColumn');
+      where.push(`LOWER(CAST(${qIdent(idCol)} AS TEXT)) = LOWER(?)`);
+      values.push(String(params.sku || params.id).trim());
+    }
+
+    if (params.category) {
+      if (!this.categoryColumn) throw new Error('UNSUPPORTED_FILTER: category column is not configured.');
+      const catCol = assertIdent(this.categoryColumn, this.allowedFields, 'categoryColumn');
+      where.push(`LOWER(${qIdent(catCol)}) LIKE LOWER(?)`);
+      values.push(`%${String(params.category).trim()}%`);
+    }
+
+    if (params.maxPrice != null && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice))) {
+      if (!this.priceColumn) throw new Error('UNSUPPORTED_FILTER: price column is not configured.');
+      const pCol = assertIdent(this.priceColumn, this.allowedFields, 'priceColumn');
+      where.push(`ec_num(${qIdent(pCol)}) IS NOT NULL AND ec_num(${qIdent(pCol)}) ${params.maxPriceInclusive === false ? '<' : '<='} ?`);
+      values.push(Number(params.maxPrice));
+    }
+
+    if (params.minPrice != null && params.minPrice !== '' && Number.isFinite(Number(params.minPrice))) {
+      if (!this.priceColumn) throw new Error('UNSUPPORTED_FILTER: price column is not configured.');
+      const pCol = assertIdent(this.priceColumn, this.allowedFields, 'priceColumn');
+      where.push(`ec_num(${qIdent(pCol)}) IS NOT NULL AND ec_num(${qIdent(pCol)}) ${params.minPriceInclusive === false ? '>' : '>='} ?`);
+      values.push(Number(params.minPrice));
+    }
+
+    if (params.inStockOnly) {
+      if (!this.stockColumn) throw new Error('UNSUPPORTED_FILTER: stock column is not configured.');
+      const sCol = assertIdent(this.stockColumn, this.allowedFields, 'stockColumn');
+      where.push(`ec_num(${qIdent(sCol)}) > 0`);
+    }
+
+    if (params.query) {
+      const searchCols = (this.searchableColumns.length ? this.searchableColumns : (this.nameColumn ? [this.nameColumn] : cols.slice(0, 3)))
+        .filter(c => this.allowedFields.includes(c))
+        .map(c => assertIdent(c, this.allowedFields, 'searchColumn'));
+      if (searchCols.length) {
+        const q = `%${String(params.query).trim().slice(0, 120)}%`;
+        where.push(`(${searchCols.map(c => `LOWER(CAST(${qIdent(c)} AS TEXT)) LIKE LOWER(?)`).join(' OR ')})`);
+        for (let i = 0; i < searchCols.length; i += 1) values.push(q);
+      }
+    }
+
+    return {
+      whereSql: where.length ? `WHERE ${where.join(' AND ')}` : '',
+      values
+    };
   }
 
   async testConnection() {
@@ -153,61 +260,21 @@ class SqliteConnector extends BaseConnector {
     const table = assertIdent(this.table, this.allowedTables, 'table');
     if (!this.allowedFields.length) throw new Error('allowedFields allowlist is required.');
     const cols = this.allowedFields.map(c => assertIdent(c, this.allowedFields, 'column'));
-    const where = [];
-    const values = [];
+    const { whereSql, values } = this._buildWhereClause(params, context, cols);
 
-    if (this.requiresCustomerAuth) {
-      const cidCol = assertIdent(this.customerIdField, this.allowedFields, 'customerIdField');
-      where.push(`${qIdent(cidCol)} = ?`);
-      values.push(String(context.verifiedCustomerId));
-    }
+    const tieCol = this.idColumn && this.allowedFields.includes(this.idColumn)
+      ? qIdent(assertIdent(this.idColumn, this.allowedFields, 'idColumn'))
+      : (this.nameColumn && this.allowedFields.includes(this.nameColumn) ? qIdent(assertIdent(this.nameColumn, this.allowedFields, 'nameColumn')) : null);
 
-    if ((params.sku || params.id) && this.idColumn) {
-      const idCol = assertIdent(this.idColumn, this.allowedFields, 'idColumn');
-      where.push(`LOWER(CAST(${qIdent(idCol)} AS TEXT)) = LOWER(?)`);
-      values.push(String(params.sku || params.id).trim());
-    }
-
-    if (params.category && this.categoryColumn) {
-      const catCol = assertIdent(this.categoryColumn, this.allowedFields, 'categoryColumn');
-      where.push(`LOWER(${qIdent(catCol)}) LIKE LOWER(?)`);
-      values.push(`%${String(params.category).trim()}%`);
-    }
-
-    if (params.maxPrice != null && Number.isFinite(Number(params.maxPrice)) && this.priceColumn) {
-      const pCol = assertIdent(this.priceColumn, this.allowedFields, 'priceColumn');
-      where.push(`CAST(${qIdent(pCol)} AS REAL) ${params.maxPriceInclusive === false ? '<' : '<='} ?`);
-      values.push(Number(params.maxPrice));
-    }
-
-    if (params.minPrice != null && Number.isFinite(Number(params.minPrice)) && this.priceColumn) {
-      const pCol = assertIdent(this.priceColumn, this.allowedFields, 'priceColumn');
-      where.push(`CAST(${qIdent(pCol)} AS REAL) ${params.minPriceInclusive === false ? '>' : '>='} ?`);
-      values.push(Number(params.minPrice));
-    }
-
-    if (params.inStockOnly && this.stockColumn) {
-      const sCol = assertIdent(this.stockColumn, this.allowedFields, 'stockColumn');
-      where.push(`CAST(${qIdent(sCol)} AS REAL) > 0`);
-    }
-
-    if (params.query) {
-      const searchCols = (this.searchableColumns.length ? this.searchableColumns : (this.nameColumn ? [this.nameColumn] : cols.slice(0, 3)))
-        .filter(c => this.allowedFields.includes(c))
-        .map(c => assertIdent(c, this.allowedFields, 'searchColumn'));
-      if (searchCols.length) {
-        const q = `%${String(params.query).trim().slice(0, 120)}%`;
-        where.push(`(${searchCols.map(c => `LOWER(CAST(${qIdent(c)} AS TEXT)) LIKE LOWER(?)`).join(' OR ')})`);
-        for (let i = 0; i < searchCols.length; i += 1) values.push(q);
-      }
-    }
-
-    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     let orderSql = '';
     if (params.sortBy === 'price_asc' && this.priceColumn) {
-      orderSql = `ORDER BY CAST(${qIdent(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'))} AS REAL) ASC`;
+      const pExpr = `ec_num(${qIdent(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'))})`;
+      orderSql = `ORDER BY ${pExpr} IS NULL ASC, ${pExpr} ASC${tieCol ? `, ${tieCol} ASC` : ''}`;
     } else if (params.sortBy === 'price_desc' && this.priceColumn) {
-      orderSql = `ORDER BY CAST(${qIdent(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'))} AS REAL) DESC`;
+      const pExpr = `ec_num(${qIdent(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'))})`;
+      orderSql = `ORDER BY ${pExpr} IS NULL ASC, ${pExpr} DESC${tieCol ? `, ${tieCol} ASC` : ''}`;
+    } else if (tieCol) {
+      orderSql = `ORDER BY ${tieCol} ASC`;
     }
 
     const limit = Math.min(200, Math.max(1, Number(params.limit) || 20));
@@ -222,8 +289,9 @@ class SqliteConnector extends BaseConnector {
       ).all(...values, limit, offset);
       const records = rawRows.map(r => {
         const out = projectRecord(r, this.allowedFields);
-        if (this.priceColumn && out[this.priceColumn] !== undefined && out.price === undefined) {
-          out.price = parsePriceValue(out[this.priceColumn]) ?? out[this.priceColumn];
+        if (this.priceColumn && out[this.priceColumn] !== undefined) {
+          const parsed = parseStrictNumeric(out[this.priceColumn]);
+          if (parsed !== null && out.price === undefined) out.price = parsed;
         }
         return out;
       });
@@ -243,33 +311,34 @@ class SqliteConnector extends BaseConnector {
     }
   }
 
-  async aggregate({ op = 'count', field = null } = {}, context = {}) {
+  async aggregate(params = {}, context = {}) {
     const access = this.assertCustomerAccess(context);
     if (!access.ok) return access;
 
     const table = assertIdent(this.table, this.allowedTables, 'table');
-    const where = [];
-    const values = [];
-    if (this.requiresCustomerAuth) {
-      const cidCol = assertIdent(this.customerIdField, this.allowedFields, 'customerIdField');
-      where.push(`${qIdent(cidCol)} = ?`);
-      values.push(String(context.verifiedCustomerId));
-    }
-    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const opUpper = String(op || 'count').toUpperCase();
+    const cols = this.allowedFields.map(c => assertIdent(c, this.allowedFields, 'column'));
+    const { whereSql, values } = this._buildWhereClause(params, context, cols);
+
+    const opUpper = String(params.op || 'count').toUpperCase();
     if (!['COUNT', 'MIN', 'MAX', 'AVG', 'SUM'].includes(opUpper)) {
-      throw new Error(`Unsupported aggregation operation "${op}".`);
+      throw new Error(`Unsupported aggregation operation "${params.op}".`);
     }
     let expr = 'COUNT(*)';
     if (opUpper !== 'COUNT') {
-      const col = assertIdent(field || this.priceColumn, this.allowedFields, 'aggregateField');
-      expr = `${opUpper}(CAST(${qIdent(col)} AS REAL))`;
+      const col = assertIdent(params.field || this.priceColumn, this.allowedFields, 'aggregateField');
+      expr = `${opUpper}(ec_num(${qIdent(col)}))`;
     }
+
     let db = null;
     try {
       db = this._openReadOnly();
       const row = db.prepare(`SELECT ${expr} AS value FROM ${qIdent(table)} ${whereSql}`).get(...values);
-      return { ok: true, op: opUpper.toLowerCase(), field: field || (opUpper === 'COUNT' ? '*' : this.priceColumn), value: row?.value ?? null };
+      return {
+        ok: true,
+        op: opUpper.toLowerCase(),
+        field: params.field || (opUpper === 'COUNT' ? '*' : this.priceColumn),
+        value: row?.value ?? null
+      };
     } finally {
       if (db) db.close();
     }
@@ -292,4 +361,4 @@ class SqliteConnector extends BaseConnector {
   }
 }
 
-module.exports = { SqliteConnector };
+module.exports = { SqliteConnector, parseStrictNumeric };

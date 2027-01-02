@@ -63,7 +63,11 @@ class ConnectorRegistry {
     this.connectorsFile = options.connectorsFile || (envStoreDir ? path.join(envStoreDir, 'connectors.json') : CONNECTORS_FILE);
     this.seedFile = options.seedFile || DEMO_CONNECTORS_FILE;
     this.storage = options.storage || null;
-    this.memoryCache = null; // hydrated from durable DB when storage.mode === 'postgres'
+    this.memoryCache = null; // hydrated from active durable storage adapter (postgres or sqlite)
+  }
+
+  _usesDurableStorage() {
+    return Boolean(this.storage && (this.storage.mode === 'postgres' || this.storage.mode === 'sqlite'));
   }
 
   attachStorage(storage) {
@@ -82,7 +86,7 @@ class ConnectorRegistry {
   }
 
   loadCustomDefs() {
-    if (this.storage?.mode === 'postgres' && Array.isArray(this.memoryCache)) {
+    if (this._usesDurableStorage() && Array.isArray(this.memoryCache)) {
       return this.memoryCache;
     }
     const custom = readJsonSafe(this.connectorsFile, []);
@@ -296,7 +300,7 @@ class ConnectorRegistry {
     if (idx === -1) list.push(clean);
     else list[idx] = clean;
     if (Array.isArray(this.memoryCache)) this.memoryCache = list;
-    if (this.storage?.mode !== 'postgres') {
+    if (!this._usesDurableStorage()) {
       writeJsonAtomic(this.connectorsFile, list);
     }
     return instantiateConnector(clean).toPublicSummary();
@@ -320,7 +324,7 @@ class ConnectorRegistry {
     const next = list.filter(d => d.id !== connectorId);
     if (next.length === list.length) return false;
     if (Array.isArray(this.memoryCache)) this.memoryCache = next;
-    if (this.storage?.mode !== 'postgres') {
+    if (!this._usesDurableStorage()) {
       writeJsonAtomic(this.connectorsFile, next);
     }
     return true;

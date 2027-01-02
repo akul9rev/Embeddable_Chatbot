@@ -113,6 +113,7 @@
     .subnav{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:26px;border-bottom:1px solid var(--line);padding-bottom:14px}
     main{min-width:0;margin:auto;margin-block:0;padding-top:40px}
     .card{min-width:0;overflow-wrap:anywhere}
+    .card th{overflow-wrap:normal;word-break:normal;min-width:110px}
     .grid-2>*{min-width:0}
     @media(max-width:820px){
       aside{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;padding:14px}
@@ -303,7 +304,7 @@
           </div>
 
           <div id="wiz-src-database" class="hidden" style="border-top:1px solid var(--border);padding-top:14px;">
-            <p class="card-sub">Advanced: connect read-only <strong>PostgreSQL / Supabase</strong> views and auto-discover column meanings safely without scanning your rows (MySQL, MongoDB, and Firebase are planned).</p>
+            <p class="card-sub">Advanced: connect read-only <strong>PostgreSQL, Supabase, Neon, SQLite, GraphQL, or REST APIs</strong> and auto-discover column meanings safely without scanning your rows (MySQL, MariaDB, and MongoDB use optional drivers; Firebase is planned).</p>
             <button type="button" class="btn btn-dark" id="wiz-open-adv-db">Open Advanced Connections</button>
           </div>
 
@@ -460,26 +461,54 @@
           <p class="card-sub">No JSON required — pick your data source and fill the plain-English fields below.</p>
           <div class="grid-2">
             <div class="field"><label for="cn-name">Display name</label><input id="cn-name" placeholder="e.g. Live Product Catalog" /></div>
-            <div class="field"><label for="cn-type">Source type</label><select id="cn-type"><option value="postgres">PostgreSQL</option><option value="supabase">Supabase (PostgreSQL)</option><option value="rest-api">REST API (GET)</option><option value="website">Website Content</option><option value="json">JSON File</option><option value="csv">CSV File</option><option value="docs">Docs / Markdown / PDF</option></select></div>
+            <div class="field"><label for="cn-type">Source type</label><select id="cn-type"><option value="postgres">PostgreSQL</option><option value="supabase">Supabase (PostgreSQL)</option><option value="neon">Neon (PostgreSQL)</option><option value="sqlite">SQLite Database (local read-only)</option><option value="mysql">MySQL (optional mysql2)</option><option value="mariadb">MariaDB (optional mysql2)</option><option value="mongodb">MongoDB / Atlas (optional mongodb)</option><option value="graphql">GraphQL API (read-only query)</option><option value="rest-api">REST API (GET)</option><option value="website">Website Content</option><option value="json">JSON File</option><option value="csv">CSV File</option><option value="docs">Docs / Markdown / PDF</option></select></div>
             <div class="field"><label for="cn-cap">What is this data for?</label><select id="cn-cap"><option value="products">Products &amp; Inventory</option><option value="menu">Restaurant Menu</option><option value="appointments">Appointments</option><option value="docs">Documentation / PDF</option><option value="orders">Customer Orders (login required)</option><option value="website">Website Content</option><option value="general">General</option></select></div>
             <div class="field"><label for="cn-fields">Approved fields to share (comma-separated)</label><input id="cn-fields" placeholder="name, price, stock, category, description" /></div>
           </div>
 
           <div id="cn-guided-pg" class="grid-2">
             <div class="field"><label for="cn-pg-table">Table or view name</label><input id="cn-pg-table" placeholder="products" /></div>
-            <div class="field"><label for="cn-pg-env">Server env var holding DB URL</label><input id="cn-pg-env" placeholder="SHOP_DATABASE_URL" /></div>
+            <div class="field"><label for="cn-pg-env">Server env var holding DB URL</label><input id="cn-pg-env" placeholder="CONNECTOR_DB_URL_SHOP" /></div>
             <div class="field"><label for="cn-pg-search">Searchable name/text columns</label><input id="cn-pg-search" placeholder="name, description, category" /></div>
             <div class="field"><label for="cn-pg-price">Price column (optional)</label><input id="cn-pg-price" placeholder="price" /></div>
             <div class="field"><label for="cn-pg-stock">Stock / quantity column (optional)</label><input id="cn-pg-stock" placeholder="stock" /></div>
             <div class="field"><label for="cn-pg-cat">Category column (optional)</label><input id="cn-pg-cat" placeholder="category" /></div>
             <div class="field"><label for="cn-pg-name">Product name column (optional)</label><input id="cn-pg-name" placeholder="name or product_title" /></div>
             <div class="field"><label for="cn-pg-sku">SKU / code column (optional)</label><input id="cn-pg-sku" placeholder="sku or item_code" /></div>
+            <div id="cn-pg-opt-note" class="hidden" style="grid-column:1/-1;font-size:12px;color:var(--muted);">Requires optional package <code>mysql2</code> installed on your server (<code>npm install mysql2</code>). Env var must start with <code>CONNECTOR_DB_URL_</code> or be allowlisted via <code>ALLOWED_CONNECTOR_DB_ENV_VARS</code>.</div>
+          </div>
+
+          <div id="cn-guided-sqlite" class="grid-2 hidden">
+            <div class="field"><label for="cn-sq-path">SQLite file path inside data/</label><input id="cn-sq-path" placeholder="catalog/shop.sqlite" /></div>
+            <div class="field"><label for="cn-sq-table">Table or view name</label><input id="cn-sq-table" placeholder="products" /></div>
+            <div class="field"><label for="cn-sq-price">Price column (optional)</label><input id="cn-sq-price" placeholder="price" /></div>
+            <div class="field"><label for="cn-sq-stock">Stock column (optional)</label><input id="cn-sq-stock" placeholder="stock" /></div>
+            <div class="field"><label for="cn-sq-cat">Category column (optional)</label><input id="cn-sq-cat" placeholder="category" /></div>
+            <div class="field"><label for="cn-sq-name">Product name column (optional)</label><input id="cn-sq-name" placeholder="name" /></div>
+            <div style="grid-column:1/-1;font-size:12px;color:var(--muted);">Opened strictly read-only using built-in <code>node:sqlite</code>. Platform <code>data/store/</code> is blocked.</div>
+          </div>
+
+          <div id="cn-guided-mongo" class="grid-2 hidden">
+            <div class="field"><label for="cn-mo-env">Server env var holding MongoDB URI</label><input id="cn-mo-env" placeholder="CONNECTOR_DB_URL_MONGO" /></div>
+            <div class="field"><label for="cn-mo-db">Database name (optional)</label><input id="cn-mo-db" placeholder="shop" /></div>
+            <div class="field"><label for="cn-mo-coll">Collection name</label><input id="cn-mo-coll" placeholder="products" /></div>
+            <div class="field"><label for="cn-mo-price">Price field (optional)</label><input id="cn-mo-price" placeholder="price" /></div>
+            <div class="field"><label for="cn-mo-stock">Stock field (optional)</label><input id="cn-mo-stock" placeholder="stock" /></div>
+            <div class="field"><label for="cn-mo-name">Name field (optional)</label><input id="cn-mo-name" placeholder="name" /></div>
+            <div style="grid-column:1/-1;font-size:12px;color:var(--muted);">Requires optional package <code>mongodb</code> installed on your server (<code>npm install mongodb</code>).</div>
+          </div>
+
+          <div id="cn-guided-graphql" class="grid-2 hidden">
+            <div class="field"><label for="cn-gql-url">HTTPS GraphQL endpoint URL</label><input id="cn-gql-url" type="url" placeholder="https://api.yoursite.com/graphql" /></div>
+            <div class="field"><label for="cn-gql-path">Response data path</label><input id="cn-gql-path" placeholder="products" /></div>
+            <div class="field"><label for="cn-gql-env">Optional API key env var name</label><input id="cn-gql-env" placeholder="CONNECTOR_API_KEY_SHOP" /></div>
+            <div class="field" style="grid-column:1/-1;"><label for="cn-gql-query">Predefined read-only query document</label><textarea id="cn-gql-query" rows="3" placeholder="query ($limit: Int) { products(limit: $limit) { sku name price stock } }"></textarea></div>
           </div>
 
           <div id="cn-guided-api" class="grid-2 hidden">
             <div class="field"><label for="cn-api-url">Read-only GET endpoint URL</label><input id="cn-api-url" type="url" placeholder="https://api.yoursite.com/products?max_price={maxPrice}" /></div>
             <div class="field"><label for="cn-api-path">Response array path (optional)</label><input id="cn-api-path" placeholder="data.items" /></div>
-            <div class="field"><label for="cn-api-env">Optional API key env var name</label><input id="cn-api-env" placeholder="SHOP_API_KEY" /></div>
+            <div class="field"><label for="cn-api-env">Optional API key env var name</label><input id="cn-api-env" placeholder="CONNECTOR_API_KEY_SHOP" /></div>
           </div>
 
           <div id="cn-guided-web" class="grid-2 hidden">
@@ -929,7 +958,12 @@
 
     function updateConnectorFormFields() {
       const t = document.getElementById('cn-type').value;
-      document.getElementById('cn-guided-pg').classList.toggle('hidden', t !== 'postgres' && t !== 'supabase');
+      const isSqlRemote = ['postgres', 'supabase', 'neon', 'mysql', 'mariadb'].includes(t);
+      document.getElementById('cn-guided-pg').classList.toggle('hidden', !isSqlRemote);
+      document.getElementById('cn-pg-opt-note')?.classList.toggle('hidden', !(t === 'mysql' || t === 'mariadb'));
+      document.getElementById('cn-guided-sqlite').classList.toggle('hidden', t !== 'sqlite');
+      document.getElementById('cn-guided-mongo').classList.toggle('hidden', t !== 'mongodb');
+      document.getElementById('cn-guided-graphql').classList.toggle('hidden', t !== 'graphql');
       document.getElementById('cn-guided-api').classList.toggle('hidden', t !== 'rest-api');
       document.getElementById('cn-guided-web').classList.toggle('hidden', t !== 'website');
       document.getElementById('cn-guided-file').classList.toggle('hidden', !['json', 'csv', 'docs'].includes(t));
@@ -946,7 +980,7 @@
         let settings = {};
         if (rawOverride) {
           settings = JSON.parse(rawOverride);
-        } else if (type === 'postgres' || type === 'supabase') {
+        } else if (['postgres', 'supabase', 'neon', 'mysql', 'mariadb'].includes(type)) {
           const tbl = document.getElementById('cn-pg-table').value.trim();
           settings = {
             table: tbl,
@@ -958,6 +992,35 @@
             categoryColumn: document.getElementById('cn-pg-cat').value.trim(),
             nameColumn: document.getElementById('cn-pg-name').value.trim(),
             skuColumn: document.getElementById('cn-pg-sku').value.trim()
+          };
+        } else if (type === 'sqlite') {
+          const tbl = document.getElementById('cn-sq-table').value.trim();
+          settings = {
+            filePath: document.getElementById('cn-sq-path').value.trim(),
+            table: tbl,
+            allowedTables: tbl ? [tbl] : [],
+            priceColumn: document.getElementById('cn-sq-price').value.trim(),
+            stockColumn: document.getElementById('cn-sq-stock').value.trim(),
+            categoryColumn: document.getElementById('cn-sq-cat').value.trim(),
+            nameColumn: document.getElementById('cn-sq-name').value.trim()
+          };
+        } else if (type === 'mongodb') {
+          const coll = document.getElementById('cn-mo-coll').value.trim();
+          settings = {
+            connectionStringEnv: document.getElementById('cn-mo-env').value.trim(),
+            database: document.getElementById('cn-mo-db').value.trim(),
+            collection: coll,
+            allowedCollections: coll ? [coll] : [],
+            priceField: document.getElementById('cn-mo-price').value.trim() || 'price',
+            stockField: document.getElementById('cn-mo-stock').value.trim() || 'stock',
+            nameField: document.getElementById('cn-mo-name').value.trim() || 'name'
+          };
+        } else if (type === 'graphql') {
+          settings = {
+            endpoint: document.getElementById('cn-gql-url').value.trim(),
+            dataPath: document.getElementById('cn-gql-path').value.trim(),
+            apiKeyEnv: document.getElementById('cn-gql-env').value.trim(),
+            queryDocument: document.getElementById('cn-gql-query').value.trim()
           };
         } else if (type === 'rest-api') {
           settings = {
@@ -1494,8 +1557,49 @@
     document.getElementById('wiz-slug')?.addEventListener('change', resetWizDraftState);
     document.querySelectorAll('#wiz-source-grid [data-src]').forEach(btn => btn.addEventListener('click', () => selectWizSource(btn.dataset.src)));
     document.querySelectorAll('[data-jump-src]').forEach(btn => btn.addEventListener('click', () => selectWizSource(btn.dataset.jumpSrc)));
-    document.getElementById('wiz-open-adv-db')?.addEventListener('click', () => switchTab('connections'));
-    document.getElementById('wiz-manual-btn-doc')?.addEventListener('click', () => switchTab('knowledge'));
+    async function ensureWizBusinessSelected() {
+      const slugInput = document.getElementById('wiz-slug');
+      const rawSlug = (slugInput?.value || '').trim().toLowerCase();
+      if (!rawSlug) return true; // Keep current business if no new ID was entered
+      if (!/^[a-z0-9][a-z0-9_-]{1,47}$/.test(rawSlug)) {
+        showToast('Use 2–48 lowercase letters, numbers, hyphens, or underscores for the business ID.', 'warn');
+        return false;
+      }
+      if (activeBiz === rawSlug) return true;
+      try {
+        const listRes = await api('/api/admin/configs');
+        const exists = (listRes.configs || []).some(c => c.id === rawSlug);
+        if (!exists) {
+          await api('/api/admin/configs', {
+            method: 'POST',
+            body: JSON.stringify({
+              id: rawSlug,
+              businessName: document.getElementById('wiz-name')?.value?.trim() || rawSlug
+            })
+          });
+          showToast(`Created draft chatbot "${rawSlug}".`, 'ok');
+        }
+        activeBiz = rawSlug;
+        const refreshedList = await api('/api/admin/configs');
+        const sel = document.getElementById('biz-select');
+        if (sel) {
+          sel.innerHTML = (refreshedList.configs || []).map(c => `<option value="${esc(c.id)}">${esc(c.title)} (${esc(c.id)})</option>`).join('');
+          sel.value = rawSlug;
+        }
+        await refreshAll();
+        return activeBiz === rawSlug;
+      } catch (err) {
+        showToast(`Could not switch to "${rawSlug}": ${err.message}`, 'err');
+        return false;
+      }
+    }
+
+    document.getElementById('wiz-open-adv-db')?.addEventListener('click', async () => {
+      if (await ensureWizBusinessSelected()) switchTab('connections');
+    });
+    document.getElementById('wiz-manual-btn-doc')?.addEventListener('click', async () => {
+      if (await ensureWizBusinessSelected()) switchTab('knowledge');
+    });
 
     document.getElementById('wiz-csv-file')?.addEventListener('change', async e => {
       const f = e.target.files?.[0];

@@ -21,13 +21,17 @@ class BusinessProfileStore {
     this.storage = options.storage || null;
   }
 
+  _usesAdapter() {
+    return Boolean(this.storage && (this.storage.mode === 'postgres' || this.storage.mode === 'sqlite'));
+  }
+
   async getAsync(configId) {
     if (this.storage) return this.storage.getBusinessProfile(configId);
     return this.get(configId);
   }
 
   async saveAsync(configId, profileData, note = 'Updated profile') {
-    if (this.storage?.mode === 'postgres') {
+    if (this._usesAdapter()) {
       const existing = await this.storage.getBusinessProfile(configId);
       const nextVersion = existing ? (Number(existing.version) || 1) + 1 : 1;
       const base = this.createDefaultProfile(configId, profileData);
@@ -43,7 +47,7 @@ class BusinessProfileStore {
   }
 
   async deleteAsync(configId) {
-    if (this.storage?.mode === 'postgres' && typeof this.storage.deleteBusinessProfile === 'function') {
+    if (this._usesAdapter() && typeof this.storage.deleteBusinessProfile === 'function') {
       return this.storage.deleteBusinessProfile(configId);
     }
     const p = this.profilePath(configId);

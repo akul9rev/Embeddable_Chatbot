@@ -38,6 +38,8 @@ class MongoDbConnector extends BaseConnector {
     this.allowedCollections = Array.isArray(this.settings.allowedCollections) ? this.settings.allowedCollections.map(String) : [];
     this.collection = String(this.settings.collection || this.allowedCollections[0] || '').trim();
     this.dbName = String(this.settings.database || '').trim();
+    this.idField = String(this.settings.idField || this.settings.skuField || 'sku').trim();
+    this.categoryField = String(this.settings.categoryField || 'category').trim();
     this.priceField = String(this.settings.priceField || 'price').trim();
     this.stockField = String(this.settings.stockField || 'stock').trim();
     this.nameField = String(this.settings.nameField || 'name').trim();
@@ -137,14 +139,36 @@ class MongoDbConnector extends BaseConnector {
     const access = this.assertCustomerAccess(context);
     if (!access.ok) return access;
 
+    // Loudly reject unsupported filters — never silently drop constraints!
+    for (const badKey of ['dietary', 'minRating', 'color', 'size', 'filterExpr', 'excludeCategory', 'excludeKeywords', 'minRamGb', 'brand']) {
+      if (params[badKey] !== undefined && params[badKey] !== null && params[badKey] !== '' && !(Array.isArray(params[badKey]) && params[badKey].length === 0)) {
+        const err = new Error(`UNSUPPORTED_FILTER: "${badKey}" is not supported by MongoDB connector.`);
+        err.code = 'UNSUPPORTED_FILTER';
+        throw err;
+      }
+    }
+
     const collName = this._assertCollection(this.collection);
     const filter = {};
     if (this.requiresCustomerAuth) {
       filter[this.customerIdField] = String(context.verifiedCustomerId);
     }
-    if (params.maxPrice != null && Number.isFinite(Number(params.maxPrice))) {
-      filter[this.priceField] = { $lte: Number(params.maxPrice) };
+    if (params.sku || params.id) {
+      filter[this.idField] = String(params.sku || params.id).trim();
     }
+    if (params.category) {
+      const catEsc = String(params.category).trim().slice(0, 80).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      filter[this.categoryField] = { $regex: catEsc, $options: 'i' };
+    }
+    const priceCond = {};
+    if (params.maxPrice != null && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice))) {
+      priceCond[params.maxPriceInclusive === false ? '$lt' : '$lte'] = Number(params.maxPrice);
+    }
+    if (params.minPrice != null && params.minPrice !== '' && Number.isFinite(Number(params.minPrice))) {
+      priceCond[params.minPriceInclusive === false ? '$gt' : '$gte'] = Number(params.minPrice);
+    }
+    if (Object.keys(priceCond).length > 0) filter[this.priceField] = priceCond;
+
     if (params.inStockOnly) {
       filter[this.stockField] = { $gt: 0 };
     }
@@ -154,6 +178,12 @@ class MongoDbConnector extends BaseConnector {
     }
     assertSafeFilter(filter);
 
+    const sort = params.sortBy === 'price_asc'
+      ? { [this.priceField]: 1, [this.idField]: 1 }
+      : params.sortBy === 'price_desc'
+        ? { [this.priceField]: -1, [this.idField]: 1 }
+        : { [this.idField]: 1 };
+
     const projection = { _id: 0 };
     for (const f of this.allowedFields) projection[f] = 1;
     const limit = Math.min(200, Math.max(1, Number(params.limit) || 20));
@@ -162,7 +192,9 @@ class MongoDbConnector extends BaseConnector {
     return this._withClient(async db => {
       const coll = db.collection(collName);
       const totalMatched = await coll.countDocuments(filter);
-      const docs = await coll.find(filter, { projection }).skip(skip).limit(limit).toArray();
+      const cursor = coll.find(filter, { projection });
+      const sorted = typeof cursor.sort === 'function' ? cursor.sort(sort) : cursor;
+      const docs = await sorted.skip(skip).limit(limit).toArray();
       return {
         ok: true,
         connectorId: this.id,
