@@ -811,11 +811,12 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
       .sort((a, b) => ((Number(b.priority) || 0) - (Number(a.priority) || 0)) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   };
 
-  // Handle explicit "start over" filter reset (also clears any active quotation!)
-  if (plan.asksReset || /^(?:cancel|clear|reset)\s+(?:my\s+|the\s+)?(?:quote|quotation|order|cart|list)\b/i.test(plan.raw)) {
+  // Handle explicit "start over" / "remove all items" / "clear quote" reset (clears any active quotation!)
+  const isClearQuotePhrase = /^(?:cancel|clear|reset|empty|delete|remove|drop)\s+(?:all\s+(?:the\s+)?(?:items?|products?|things?)|everything|(?:my\s+|the\s+)?(?:quote|quotation|order|cart|list))(?:\s+please)?[.!?\s]*$/i.test(plan.raw);
+  if (plan.asksReset || isClearQuotePhrase) {
     return {
       handled: true,
-      answer: /^(?:cancel|clear|reset)\s+(?:my\s+|the\s+)?(?:quote|quotation|order|cart|list)\b/i.test(plan.raw)
+      answer: isClearQuotePhrase
         ? 'Cleared your estimated quotation. Let me know if you want to start a new one.'
         : 'Cleared your previous filters. What would you like to look for?',
       cards: [],
@@ -1089,6 +1090,45 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         } else {
           aggregated.set(idKey, { rec, qty: effectiveQty, name: itemName });
           matchedRecs.push(rec);
+        }
+      } else if (op.op === 'subtract') {
+        if (op.quantity <= 0) {
+          hasInvalidQty = true;
+          allAvailable = false;
+          allHaveKnownPrice = false;
+          lines.push(`- **Remove ${op.quantity} × ${op.phrase}** — please specify a quantity of at least **1**.`);
+          continue;
+        }
+        const subPlan = { ...plan, normalized: op.phrase, raw: op.phrase, query: op.phrase, sku: null, purchaseItems: [], purchaseOps: [], purchaseUnresolved: [] };
+        const hits = await findMentionedProducts(subPlan, connectors, context);
+        if (hits.length !== 1) {
+          allAvailable = false;
+          allHaveKnownPrice = false;
+          lines.push(`- **Removal of ${op.quantity} × "${op.phrase}"** — could not uniquely identify the product; please clarify.`);
+          continue;
+        }
+        const { rec } = hits[0];
+        const skuKey = String(rec.sku || '').trim().toLowerCase();
+        const nameKey = String(rec.name || rec.dish || '').trim().toLowerCase();
+        const idKey = skuKey ? `sku:${skuKey}` : (nameKey ? `name:${nameKey}` : `id:${String(rec.id || op.phrase).toLowerCase()}`);
+        if (!aggregated.has(idKey)) {
+          allAvailable = false;
+          allHaveKnownPrice = false;
+          lines.push(`- **Removal of ${op.quantity} × "${rec.name || op.phrase}"** — that item wasn't in your quotation; please clarify.`);
+          continue;
+        }
+        const entry = aggregated.get(idKey);
+        if (op.quantity > entry.qty) {
+          allAvailable = false;
+          allHaveKnownPrice = false;
+          lines.push(`- **Removal of ${op.quantity} × ${entry.name}** — you only have **${entry.qty}** in your quotation; please clarify.`);
+          continue;
+        }
+        entry.qty -= op.quantity;
+        if (entry.qty === 0) {
+          aggregated.delete(idKey);
+          const rmIdx = matchedRecs.findIndex(r => r === rec);
+          if (rmIdx >= 0) matchedRecs.splice(rmIdx, 1);
         }
       } else if (op.op === 'remove') {
         const subPlan = { ...plan, normalized: op.phrase, raw: op.phrase, query: op.phrase, sku: null, purchaseItems: [], purchaseOps: [], purchaseUnresolved: [] };

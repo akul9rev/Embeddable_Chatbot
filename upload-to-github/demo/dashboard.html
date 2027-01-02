@@ -724,12 +724,22 @@
                 ${c.requiresCustomerAuth ? '<span class="badge warn">auth required</span>' : ''}
               </div>
               <div class="btn-row">
-                ${c.isDemoSeed ? '' : `<button type="button" class="btn" style="padding:4px 10px;font-size:12px;" data-toggle-cloud="${esc(c.id)}" data-cur-cloud="${c.cloudAiEnabled ? '1' : '0'}" data-cur-class="${esc(c.dataClassification || 'PUBLIC')}">${c.cloudAiEnabled ? 'Make local-only' : 'Allow cloud'}</button>`}
+                ${c.isDemoSeed ? '' : `
+                  <select class="btn" style="padding:3px 6px;font-size:11.5px;" data-class-conn="${esc(c.id)}" data-cur-class="${esc(c.dataClassification || 'PUBLIC')}" title="Data classification">
+                    <option value="PUBLIC" ${c.dataClassification === 'PUBLIC' ? 'selected' : ''}>PUBLIC</option>
+                    <option value="BUSINESS_INTERNAL" ${c.dataClassification === 'BUSINESS_INTERNAL' ? 'selected' : ''}>BUSINESS_INTERNAL</option>
+                    <option value="CUSTOMER_PRIVATE" ${c.dataClassification === 'CUSTOMER_PRIVATE' ? 'selected' : ''}>CUSTOMER_PRIVATE</option>
+                    <option value="RESTRICTED" ${c.dataClassification === 'RESTRICTED' ? 'selected' : ''}>RESTRICTED</option>
+                    <option value="SECRET" ${c.dataClassification === 'SECRET' ? 'selected' : ''}>SECRET</option>
+                  </select>
+                  <button type="button" class="btn" style="padding:4px 10px;font-size:12px;" data-toggle-cloud="${esc(c.id)}" data-cur-cloud="${c.cloudAiEnabled ? '1' : '0'}" data-cur-class="${esc(c.dataClassification || 'PUBLIC')}">${c.cloudAiEnabled ? 'Disable cloud AI' : 'Enable cloud AI'}</button>
+                `}
                 <button type="button" class="btn" style="padding:4px 10px;font-size:12px;" data-test-conn="${esc(c.id)}">Test</button>
                 ${c.isDemoSeed ? '' : `<button type="button" class="btn btn-danger" style="padding:4px 10px;font-size:12px;" data-del-conn="${esc(c.id)}">Delete</button>`}
               </div>
             </div>
             <div style="font-size:12.5px;color:var(--muted);margin-top:4px;">${esc(c.description || c.capability)}${c.allowedFields?.length ? ` · Fields: ${esc(c.allowedFields.join(', '))}` : ''}${c.cloudAllowedFields?.length ? ` · Cloud-approved: ${esc(c.cloudAllowedFields.join(', '))}` : ''}</div>
+            ${c.isDemoSeed ? '' : `<div style="display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap;"><input type="text" id="cloud-fields-${esc(c.id)}" value="${esc((c.cloudAllowedFields || []).join(', '))}" placeholder="Cloud-approved fields (comma-separated)" style="flex:1;min-width:180px;padding:4px 8px;font-size:11.5px;border:1px solid var(--line);border-radius:6px;" /><button type="button" class="btn" style="padding:3px 9px;font-size:11.5px;" data-save-cloud-fields="${esc(c.id)}">Save approved fields</button></div>`}
             <div id="conn-res-${esc(c.id)}" style="font-size:12px;margin-top:6px;"></div>
           </div>
         `).join('');
@@ -745,18 +755,53 @@
             out.textContent = err.message;
           }
         }));
+        listEl.querySelectorAll('[data-class-conn]').forEach(sel => sel.addEventListener('change', async () => {
+          const nextClass = sel.value;
+          const prevClass = sel.dataset.curClass || 'PUBLIC';
+          if (nextClass === 'PUBLIC' && prevClass !== 'PUBLIC' && !confirm('Change this data source classification to PUBLIC? Only confirm if it contains zero private or internal data.')) {
+            sel.value = prevClass;
+            return;
+          }
+          try {
+            const patch = { dataClassification: nextClass };
+            if (nextClass !== 'PUBLIC') patch.cloudAiEnabled = false;
+            await api(`/api/admin/connectors/${encodeURIComponent(sel.dataset.classConn)}`, { method: 'PATCH', body: JSON.stringify(patch) });
+            showToast(`Classification updated to ${nextClass}.`);
+            await loadConnections();
+          } catch (err) {
+            showToast(err.message, 'err');
+            await loadConnections();
+          }
+        }));
         listEl.querySelectorAll('[data-toggle-cloud]').forEach(btn => btn.addEventListener('click', async () => {
           const isCloud = btn.dataset.curCloud === '1';
           const curClass = btn.dataset.curClass || 'PUBLIC';
+          if (!isCloud && curClass !== 'PUBLIC') {
+            showToast(`Cannot enable cloud AI while classified as ${curClass}. Change classification separately first if appropriate.`, 'err');
+            return;
+          }
+          if (!isCloud && !confirm('Authorize sending approved fields from this PUBLIC connector to your configured cloud AI provider?')) return;
           try {
-            const patch = isCloud
-              ? { cloudAiEnabled: false, dataClassification: curClass === 'PUBLIC' ? 'BUSINESS_INTERNAL' : curClass }
-              : { cloudAiEnabled: true, dataClassification: 'PUBLIC' };
             await api(`/api/admin/connectors/${encodeURIComponent(btn.dataset.toggleCloud)}`, {
               method: 'PATCH',
-              body: JSON.stringify(patch)
+              body: JSON.stringify({ cloudAiEnabled: !isCloud })
             });
-            showToast(isCloud ? 'Source switched to local processing only.' : 'Public cloud AI access enabled.');
+            showToast(isCloud ? 'Cloud AI disabled for this source (local only).' : 'Cloud AI enabled for approved fields.');
+            await loadConnections();
+          } catch (err) {
+            showToast(err.message, 'err');
+          }
+        }));
+        listEl.querySelectorAll('[data-save-cloud-fields]').forEach(btn => btn.addEventListener('click', async () => {
+          const id = btn.dataset.saveCloudFields;
+          const raw = document.getElementById('cloud-fields-' + id)?.value || '';
+          const fields = raw.split(',').map(x => x.trim()).filter(Boolean);
+          try {
+            await api(`/api/admin/connectors/${encodeURIComponent(id)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ cloudAllowedFields: fields })
+            });
+            showToast(`Saved ${fields.length} approved cloud field(s).`);
             await loadConnections();
           } catch (err) {
             showToast(err.message, 'err');

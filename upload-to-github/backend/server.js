@@ -332,14 +332,34 @@ function invalidateConfigCaches(configId) {
 }
 
 /**
+ * Builds a collision-free, Unicode-safe sourceKey and connectorId from a display
+ * name (preserving ASCII readability when present + SHA-256 digest of NFC name).
+ * Ensures distinct non-ASCII names (e.g. `फैन` vs `लाइट`) and names sharing a
+ * long ASCII prefix NEVER collide or overwrite each other!
+ */
+function buildStableSourceIdentity(configId, sourceName) {
+  const nfc = String(sourceName || 'Spreadsheet Catalog').trim().normalize('NFC').toLowerCase();
+  const digest = crypto.createHash('sha256').update(nfc).digest('hex').slice(0, 10);
+  const ascii = nfc.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24);
+  const slug = ascii ? `${ascii}_${digest}` : `src_${digest}`;
+  return {
+    nfcName: nfc,
+    sourceKey: `${configId}:${slug}`,
+    connectorId: `sheet_${configId}_${slug}`
+  };
+}
+
+/**
  * Centralized spreadsheet preparation pipeline used by BOTH spreadsheet replacement
  * and combined dashboard publication.
  *
- * Rule preservation semantics:
- *   - `clearRules: true` -> intentional removal (applies `[]`)
- *   - non-empty `rules` array -> validate and apply explicit rules
- *   - omitted `rules` (or empty `[]` without `clearRules: true`) -> preserve existing
- *     connector / profile rules BEFORE normalizing prices or filtering visibility!
+ * Ownership & Rule preservation invariants:
+ *   - Every connector OWNS its own `businessRules` (NEVER inherits another
+ *     connector's rules from `profileStore.rules`!).
+ *   - `clearRules: true` -> intentional persistent removal (`rulesCleared: true`, `businessRules: []`).
+ *   - non-empty `rules` array -> validate and apply explicit connector rules (`rulesCleared: false`).
+ *   - omitted `rules` (or empty `[]` without `clearRules: true`) -> preserve ONLY
+ *     `existingMatch.businessRules` when refreshing that exact connector!
  */
 async function prepareSpreadsheetImport({ configId, sheet = {}, mode = 'replace' }) {
   const analysis = analyzeSpreadsheetCsv(sheet.csvText || sheet.content || '', {
@@ -357,25 +377,40 @@ async function prepareSpreadsheetImport({ configId, sheet = {}, mode = 'replace'
   const capability = analysis.detectedBusinessType.primary === 'restaurant' ? 'menu'
     : analysis.detectedBusinessType.primary === 'education' ? 'courses'
       : 'products';
-  const sourceName = String(sheet.sourceName || 'Spreadsheet Catalog').slice(0, 80);
-  const sourceSlug = sourceName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 36) || 'sheet';
-  const sourceKey = `${configId}:${sourceSlug}`;
+  const sourceName = String(sheet.sourceName || 'Spreadsheet Catalog').trim().slice(0, 80);
+  const identity = buildStableSourceIdentity(configId, sourceName);
+  const sourceKey = identity.sourceKey;
   const existingDefs = connectorRegistry.loadAllDefs(configId);
-  const existingMatch = mode === 'replace'
-    ? existingDefs.find(d => !d.isDemoSeed && (d.sourceKey === sourceKey || String(d.name || '').toLowerCase() === sourceName.toLowerCase()))
-    : null;
+  const explicitConnectorId = typeof sheet.connectorId === 'string' && sheet.connectorId.trim() ? sheet.connectorId.trim() : null;
+  const legacyAsciiSlug = sourceName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 36);
+  const existingMatch = explicitConnectorId
+    ? (existingDefs.find(d => !d.isDemoSeed && d.id === explicitConnectorId) || null)
+    : (mode === 'replace'
+        ? (existingDefs.find(d => !d.isDemoSeed && (
+            d.sourceKey === sourceKey ||
+            String(d.name || '').trim().normalize('NFC').toLowerCase() === identity.nfcName ||
+            (legacyAsciiSlug && d.sourceKey === `${configId}:${legacyAsciiSlug}`)
+          )) || null)
+        : null);
   const prevProfile = await profileStore.getAsync(configId);
 
-  const priorRules = (Array.isArray(existingMatch?.businessRules) && existingMatch.businessRules.length > 0)
+  // Connector-scoped rules ONLY — never bleed another connector's rules via profileStore!
+  const priorRules = (existingMatch && !existingMatch.rulesCleared && Array.isArray(existingMatch.businessRules) && existingMatch.businessRules.length > 0)
     ? existingMatch.businessRules
-    : ((Array.isArray(prevProfile?.rules) && prevProfile.rules.length > 0) ? prevProfile.rules : []);
+    : [];
 
   let effectiveRules;
   let preservedExistingRules = false;
+  let rulesCleared = false;
   if (sheet.clearRules === true) {
     effectiveRules = [];
+    rulesCleared = true;
   } else if (Array.isArray(sheet.rules) && sheet.rules.length > 0) {
     effectiveRules = sheet.rules;
+    rulesCleared = false;
+  } else if (existingMatch?.rulesCleared === true) {
+    effectiveRules = [];
+    rulesCleared = true;
   } else {
     effectiveRules = priorRules;
     preservedExistingRules = priorRules.length > 0;
@@ -399,7 +434,7 @@ async function prepareSpreadsheetImport({ configId, sheet = {}, mode = 'replace'
 
   const connectorId = existingMatch
     ? existingMatch.id
-    : (mode === 'add' ? `sheet_${configId}_${sourceSlug}_${Date.now().toString(36)}` : `sheet_${configId}_${sourceSlug}`);
+    : (mode === 'add' ? `${identity.connectorId}_${crypto.randomBytes(3).toString('hex')}` : identity.connectorId);
   const explicitPriority = Number.isFinite(Number(sheet.priority)) ? Number(sheet.priority) : undefined;
   const excludedCount = Math.max(0, baseNorm.normalizedRows.length - ruled.rows.length);
 
@@ -419,6 +454,7 @@ async function prepareSpreadsheetImport({ configId, sheet = {}, mode = 'replace'
     appliedRules: ruled.appliedRules,
     ruleWarnings: ruled.warnings,
     preservedExistingRules,
+    rulesCleared,
     excludedCount
   };
 }
@@ -981,9 +1017,9 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
     let newUnapprovedColumns = [];
     if (preparedSheet) {
       try {
-        if (preparedSheet.appliedRules.length > 0) {
+        if (sheet?.applyBusinessWide === true && preparedSheet.appliedRules.length > 0) {
           const existingProf = prevProfile || profileStore.createDefaultProfile(configId);
-          await profileStore.saveAsync(configId, { ...existingProf, rules: preparedSheet.appliedRules }, 'Saved spreadsheet rules');
+          await profileStore.saveAsync(configId, { ...existingProf, rules: preparedSheet.appliedRules }, 'Saved business-wide rules');
         }
         const refreshed = await connectorRegistry.refreshConnectorDataAsync(prevConnector, {
           id: preparedSheet.connectorId,
@@ -997,6 +1033,7 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
           description: `Imported spreadsheet v${preparedSheet.nextVersion} (${preparedSheet.normalizedRows.length} rows, approved public columns only).`,
           allowedFields: preparedSheet.allowedFields,
           businessRules: preparedSheet.appliedRules,
+          rulesCleared: preparedSheet.rulesCleared,
           settings: { records: preparedSheet.normalizedRows, indexedSnapshot: true }
         });
         savedConnector = refreshed.saved;
@@ -1448,9 +1485,9 @@ app.post('/api/understanding/spreadsheet', authenticateAdmin, rateLimit, async (
       }
       const { allRecords, ...publicAnalysis } = prepared.analysis;
 
-      if (prepared.appliedRules.length > 0 || req.body?.clearRules === true) {
+      if (req.body?.applyBusinessWide === true && (prepared.appliedRules.length > 0 || req.body?.clearRules === true)) {
         const existingProf = prepared.prevProfile || profileStore.createDefaultProfile(configId);
-        await profileStore.saveAsync(configId, { ...existingProf, rules: prepared.appliedRules }, 'Saved spreadsheet rules');
+        await profileStore.saveAsync(configId, { ...existingProf, rules: prepared.appliedRules }, 'Saved business-wide rules');
       }
 
       const { saved, newUnapprovedColumns } = await connectorRegistry.refreshConnectorDataAsync(prepared.existingMatch, {
@@ -1465,6 +1502,7 @@ app.post('/api/understanding/spreadsheet', authenticateAdmin, rateLimit, async (
         description: `Imported spreadsheet v${prepared.nextVersion} (${prepared.normalizedRows.length} rows, approved public columns only).`,
         allowedFields: prepared.allowedFields,
         businessRules: prepared.appliedRules,
+        rulesCleared: prepared.rulesCleared,
         settings: { records: prepared.normalizedRows, indexedSnapshot: true }
       });
 

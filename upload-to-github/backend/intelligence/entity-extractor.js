@@ -196,10 +196,13 @@ function isContinuationPurchaseSentence(sentence) {
   return false;
 }
 
+const CLEAR_QUOTE_RE = /^(?:cancel|clear|reset|empty|delete|remove|drop)\s+(?:all\s+(?:the\s+)?(?:items?|products?|things?)|everything|(?:my\s+|the\s+)?(?:quote|quotation|order|cart|list))(?:\s+please)?[.!?\s]*$/i;
+
 /**
  * Parses a single purchase correction sentence (e.g. "Actually make it 3 Desk Fans",
- * "I want 3 Desk Fans instead of 2", "Change Table Fan to 2", "Remove Table Fan").
- * Returns `{ op, quantity?, phrase, unit? }`, `{ unresolved: true, text }`, or `null`.
+ * "Actually make it 3 Desk Fans and 2 Table Fans", "I want 3 Desk Fans instead of 2",
+ * "Change Table Fan to 2", "Remove 1 Desk Fan", "Remove Table Fan").
+ * Returns an ARRAY of `{ op, quantity?, phrase, unit? }`, `{ unresolved: true, text }`, or `null`.
  */
 function parseCorrectionSentence(sent, itemRe, parseUnitAndPhrase) {
   const cleanSent = String(sent || '').replace(/^[.!;,\s]+|[.!;,\s]+$/g, '').trim();
@@ -209,33 +212,46 @@ function parseCorrectionSentence(sent, itemRe, parseUnitAndPhrase) {
   const chg = cleanSent.match(CHANGE_ITEM_TO_RE);
   if (chg) {
     const parsed = parseUnitAndPhrase(chg[2], chg[3], chg[1]);
-    return parsed ? { op: 'replace', ...parsed } : { unresolved: true, text: cleanSent };
+    return parsed ? [{ op: 'replace', ...parsed }] : [{ unresolved: true, text: cleanSent }];
   }
   // 2. "(I want) 3 Desk Fans instead of 2" / "3 Desk Fans rather than 2"
   const inst = cleanSent.match(REPLACE_QTY_INSTEAD_RE);
   if (inst) {
     const parsed = parseUnitAndPhrase(inst[1], inst[2], inst[3]);
-    return parsed ? { op: 'replace', ...parsed } : { unresolved: true, text: cleanSent };
+    return parsed ? [{ op: 'replace', ...parsed }] : [{ unresolved: true, text: cleanSent }];
   }
-  // 3. "Actually make it 3 Desk Fans" / "I want 3 Desk Fans instead of 2"
+  // 3. "Actually make it 3 Desk Fans" OR multi-item "Actually make it 3 Desk Fans and 2 Table Fans"
   const rep = cleanSent.match(REPLACE_OP_RE);
   if (rep) {
-    const target = stripTrailingModifiers(rep[1].replace(/\s+(?:instead(?:\s+of\s+.+)?|rather\s+than\s+.+)$/i, '').replace(/^[.!;,\s]+|[.!;,\s]+$/g, ''));
-    const m = target.match(itemRe);
-    if (m) {
-      const parsed = parseUnitAndPhrase(m[1], m[2], m[3]);
-      return parsed ? { op: 'replace', ...parsed } : { unresolved: true, text: cleanSent };
+    const rawTarget = stripTrailingModifiers(rep[1].replace(/\s+(?:instead(?:\s+of\s+.+)?|rather\s+than\s+.+)$/i, '').replace(/^[.!;,\s]+|[.!;,\s]+$/g, ''));
+    const parts = rawTarget.split(PURCHASE_BODY_SPLIT_RE).map(p => stripTrailingModifiers(p)).filter(Boolean);
+    if (parts.length > 0) {
+      const parsedOps = [];
+      let allOk = true;
+      for (const part of parts) {
+        const m = part.match(itemRe);
+        const parsed = m ? parseUnitAndPhrase(m[1], m[2], m[3]) : null;
+        if (!parsed) { allOk = false; break; }
+        parsedOps.push({ op: 'replace', ...parsed });
+      }
+      if (allOk && parsedOps.length > 0) return parsedOps;
     }
-    return { unresolved: true, text: cleanSent };
+    return [{ unresolved: true, text: cleanSent }];
   }
-  // 4. "Remove Table Fan" / "Drop Ceiling Fan" / "Actually no Table Fan"
+  // 4. "Remove 1 Desk Fan" (partial quantity subtraction!) vs "Remove Table Fan" (full product removal!)
   const rem = cleanSent.match(REMOVE_OP_RE);
   if (rem) {
     const target = stripTrailingModifiers(rem[1].replace(/^[.!;,\s]+|[.!;,\s]+$/g, ''));
-    if (target && !/^(?:it|that|them|this|one)$/i.test(target)) {
-      return { op: 'remove', phrase: target };
+    if (!target || /^(?:it|that|them|this|one)$/i.test(target)) {
+      return [{ unresolved: true, text: cleanSent }];
     }
-    return { unresolved: true, text: cleanSent };
+    const qtyMatch = target.match(itemRe);
+    if (qtyMatch) {
+      const parsed = parseUnitAndPhrase(qtyMatch[1], qtyMatch[2], qtyMatch[3]);
+      if (parsed) return [{ op: 'subtract', ...parsed }];
+      return [{ unresolved: true, text: cleanSent }];
+    }
+    return [{ op: 'remove', phrase: target }];
   }
   return null;
 }
@@ -243,12 +259,12 @@ function parseCorrectionSentence(sent, itemRe, parseUnitAndPhrase) {
 /**
  * Extracts standalone multi-turn quotation operations (when a message has NO
  * initial "How much for..." base list, e.g. Turn 2: "Actually make it 3 Desk Fans."
- * or Turn 3: "Remove Table Fan.").
+ * or "Remove 1 Desk Fan." or "Remove all items.").
  */
 function extractQuotationOps(text) {
   const s = stripThousandsCommasOnly(normalizeText(text)).trim();
   if (!s) return { ops: [], cancel: false, unresolved: [] };
-  if (/^(?:cancel|clear|reset)\s+(?:my\s+|the\s+)?(?:quote|quotation|order|cart|list)\b/i.test(s)) {
+  if (CLEAR_QUOTE_RE.test(s)) {
     return { ops: [], cancel: true, unresolved: [] };
   }
   const itemRe = new RegExp(`^(${QTY_TOKEN_SRC})\\s+${UNIT_QUALIFIER_SRC}?(?:the\\s+|a\\s+|an\\s+)?([a-z0-9][a-z0-9\\s_-]{1,50}?)$`, 'i');
@@ -270,10 +286,15 @@ function extractQuotationOps(text) {
   const ops = [];
   const unresolved = [];
   for (const sent of sentences) {
-    const c = parseCorrectionSentence(sent, itemRe, parseUnitAndPhrase);
-    if (c) {
-      if (c.unresolved) unresolved.push(c.text);
-      else ops.push(c);
+    if (CLEAR_QUOTE_RE.test(sent)) {
+      return { ops: [], cancel: true, unresolved: [] };
+    }
+    const corrList = parseCorrectionSentence(sent, itemRe, parseUnitAndPhrase);
+    if (corrList) {
+      for (const c of corrList) {
+        if (c.unresolved) unresolved.push(c.text);
+        else ops.push(c);
+      }
       continue;
     }
     if (/^(?:also\s+add|add|also\s+include|include|plus)\s+/i.test(sent)) {
@@ -353,10 +374,12 @@ function extractPurchaseItems(text) {
     const sent = rawSentences[i].trim();
     if (!isContinuationPurchaseSentence(sent)) continue;
 
-    const corr = parseCorrectionSentence(sent, itemRe, parseUnitAndPhrase);
-    if (corr) {
-      if (corr.unresolved) unresolved.push(corr.text);
-      else ops.push(corr);
+    const corrList = parseCorrectionSentence(sent, itemRe, parseUnitAndPhrase);
+    if (corrList) {
+      for (const corr of corrList) {
+        if (corr.unresolved) unresolved.push(corr.text);
+        else ops.push(corr);
+      }
       continue;
     }
     // Unrecognized correction-like sentence ("Actually ...", "I want ... instead ...", etc.) -> fail closed!

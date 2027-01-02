@@ -167,6 +167,7 @@ class ConnectorRegistry {
       cloudAiEnabled,
       cloudAllowedFields,
       businessRules: Array.isArray(rawDef.businessRules) ? rawDef.businessRules : [],
+      rulesCleared: Boolean(rawDef.rulesCleared),
       settings,
       updatedAt: new Date().toISOString()
     };
@@ -207,9 +208,17 @@ class ConnectorRegistry {
     }
 
     const prevRules = Array.isArray(existingDef.businessRules) ? existingDef.businessRules : [];
-    const nextRules = Array.isArray(dataPatch.businessRules) && dataPatch.businessRules.length > 0
-      ? dataPatch.businessRules
-      : prevRules;
+    const hasExplicitRules = Object.prototype.hasOwnProperty.call(dataPatch, 'businessRules');
+    const nextRulesCleared = dataPatch.rulesCleared === true
+      ? true
+      : (hasExplicitRules && Array.isArray(dataPatch.businessRules) && dataPatch.businessRules.length > 0
+          ? false
+          : Boolean(existingDef.rulesCleared));
+    const nextRules = nextRulesCleared
+      ? []
+      : (hasExplicitRules && Array.isArray(dataPatch.businessRules) && dataPatch.businessRules.length > 0
+          ? dataPatch.businessRules
+          : prevRules);
 
     const mergedDef = this.buildCleanConnectorDef({
       ...existingDef,
@@ -244,6 +253,7 @@ class ConnectorRegistry {
         : prevCloudAllowed,
       allowedFields: nextAllowed,
       businessRules: nextRules,
+      rulesCleared: nextRulesCleared,
       settings: mergedSettings
     });
 
