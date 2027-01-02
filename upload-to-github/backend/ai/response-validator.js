@@ -197,26 +197,46 @@ function normalizeDurationUnit(unit) {
  * so KB "1-year warranty" NEVER permits hallucinated "lifetime warranty",
  * KB "7 days" NEVER permits "same-day delivery", and rating 3.1 NEVER permits 4.9!
  */
+/**
+ * Normalizes duration claims to months/days so "2 years" === "24 months"
+ * and "1 year" === "12 months"!
+ */
+function normalizeWarrantyMonths(num, unit) {
+  const u = normalizeDurationUnit(unit);
+  if (u === 'year') return num * 12;
+  if (u === 'month') return num;
+  if (u === 'day') return num / 30;
+  return num;
+}
+
 function extractWarrantyClaims(text) {
   const out = [];
-  const re = /\b(\d+|one|two|three|four|five|ten)[- ]?(year|month|day)s?\s+(?:warranty|guarantee)\b|\b(lifetime)\s+(?:warranty|guarantee)\b|\b(money[- ]?back)\s+guarantee\b/gi;
+  const re = /\b(?:(\d+|one|two|three|four|five|ten)[- ]?(year|month|day)s?\s+(?:warranty|guarantee)|warranty\b[^.!?]{0,28}?\b(\d+|one|two|three|four|five|ten)\s*(year|month|day)s?|(lifetime)\s+(?:warranty|guarantee)|warranty\b[^.!?]{0,20}?\blifetime|(money[- ]?back)\s+guarantee)\b/gi;
   let m;
   while ((m = re.exec(text)) !== null) {
-    if (m[3]) out.push({ kind: 'lifetime', raw: m[0] });
-    else if (m[4]) out.push({ kind: 'moneyback', raw: m[0] });
-    else out.push({ kind: `${parseNumOrWord(m[1])}_${normalizeDurationUnit(m[2])}`, raw: m[0] });
+    if (m[5] || /\blifetime\b/i.test(m[0])) out.push({ kind: 'lifetime', raw: m[0] });
+    else if (m[6]) out.push({ kind: 'moneyback', raw: m[0] });
+    else {
+      const n = parseNumOrWord(m[1] || m[3]);
+      const u = m[2] || m[4];
+      const months = normalizeWarrantyMonths(n, u);
+      out.push({ kind: `months:${Math.round(months * 10) / 10}`, raw: m[0] });
+    }
   }
   return out;
 }
 
 function extractDeliveryClaims(text) {
   const out = [];
-  const re = /\bdeliver(?:y|ed|s|ing)?\s+(?:takes?|in|within)\s+(\d+|one|two|three|four|five|seven|ten)(?:\s*-\s*(\d+))?\s*(?:business\s+)?(hours?|days?|weeks?)\b|\b(same[- ]?day)\s+delivery\b|\b(next[- ]?day)\s+delivery\b/gi;
+  const re = /\b(?:deliver(?:y|ed|s|ing)?|arriv(?:e|es|ed|ing)|ships?|shipping|receive(?:d)?)\s+(?:takes?|in|within|by|on)?\s*(\d+|one|two|three|four|five|seven|ten)(?:\s*-\s*(\d+))?\s*(?:business\s+)?(hours?|days?|weeks?)\b|\b(same[- ]?day)\s+(?:delivery|shipping)\b|\b(next[- ]?day)\s+(?:delivery|shipping)\b|\b(?:arriv(?:e|es|ing)|deliver(?:ed|y)|ships?)\s+(tomorrow|today|tonight|overnight)\b/gi;
   let m;
   while ((m = re.exec(text)) !== null) {
     if (m[4]) out.push({ kind: 'same_day', raw: m[0] });
     else if (m[5]) out.push({ kind: 'next_day', raw: m[0] });
-    else {
+    else if (m[6]) {
+      const t = m[6].toLowerCase();
+      out.push({ kind: t === 'today' || t === 'tonight' ? 'same_day' : 'next_day', raw: m[0] });
+    } else {
       const n1 = parseNumOrWord(m[1]);
       const n2 = m[2] ? parseNumOrWord(m[2]) : null;
       const u = normalizeDurationUnit(m[3]);
@@ -228,7 +248,7 @@ function extractDeliveryClaims(text) {
 
 function extractReturnWindowClaims(text) {
   const out = [];
-  const re = /\breturn(?:s|ed|able)?\s+(?:[a-z0-9\s]{0,24}\s+)?(?:within|for|up\s+to)\s+(\d+|seven|fourteen|thirty)\s*(days?|weeks?|months?)\b|\b(\d+|seven|fourteen|thirty)[- ]day\s+returns?\b/gi;
+  const re = /\b(?:return(?:s|ed|able)?|refund(?:s|ed)?|send\s+(?:it\s+)?back)\s+(?:[a-z0-9\s]{0,24}\s+)?(?:within|for|up\s+to)\s+(\d+|seven|fourteen|thirty|sixty|ninety)\s*(days?|weeks?|months?)\b|\b(\d+|seven|fourteen|thirty|sixty|ninety)[- ]day\s+returns?\b/gi;
   let m;
   while ((m = re.exec(text)) !== null) {
     const num = parseNumOrWord(m[1] || m[3]);
@@ -240,13 +260,18 @@ function extractReturnWindowClaims(text) {
 
 function extractRatingClaims(text) {
   const out = [];
-  const re = /\b(\d(?:\.\d)?)[- ]?stars?\b|\brated\s+(\d(?:\.\d)?)(?:\s*(?:\/|out\s+of)\s*5)?\b/gi;
+  const re = /\b(\d(?:\.\d)?)[- ]?stars?\b|\b(?:rated|scores?|average\s+of)\s+(\d(?:\.\d)?)(?:\s*(?:\/|out\s+of)\s*5)?\b|\b(\d(?:\.\d)?)\s+out\s+of\s+5\b/gi;
   let m;
   while ((m = re.exec(text)) !== null) {
-    const val = Number(m[1] || m[2]);
+    const val = Number(m[1] || m[2] || m[3]);
     if (Number.isFinite(val)) out.push({ val, raw: m[0] });
   }
   return out;
+}
+
+function isNegatedClaimRefusal(text, matchIdx) {
+  const before = text.slice(Math.max(0, matchIdx - 48), matchIdx).toLowerCase();
+  return /\b(?:don'?t|do\s+not|no|not|without|never|aren'?t|isn'?t|cannot|can'?t|unconfirmed|unavailable|unverified|not\s+listed|not\s+provided|not\s+offered|not\s+included)\b/.test(before);
 }
 
 function validatePolicyAndPromiseClaims(raw, kbTextLow, entities = []) {
@@ -275,15 +300,23 @@ function validatePolicyAndPromiseClaims(raw, kbTextLow, entities = []) {
     }
   }
 
-  // 3. EXACT Warranty / guarantee matching (KB "1-year warranty" MUST NOT allow "lifetime warranty"!)
+  // 3. Domain-level Warranty / Guarantee check (handles "lasts 24 months" === "2 years", rejects ANY unapproved warranty!)
   const kbWarranties = new Set(extractWarrantyClaims(kbTextLow).map(c => c.kind));
-  for (const wc of extractWarrantyClaims(raw)) {
+  const rawWarranties = extractWarrantyClaims(raw);
+  for (const wc of rawWarranties) {
     if (!kbWarranties.has(wc.kind)) {
       return { ok: false, reason: 'unverified_warranty', offendingClaim: wc.raw, text: '' };
     }
   }
+  const bareWarrantyRe = /\b(?:warranty|warranties|guarantee|guaranteed)\b/gi;
+  let bwm;
+  while ((bwm = bareWarrantyRe.exec(raw)) !== null) {
+    if (kbWarranties.size === 0 && !/\b(?:warranty|guarantee)\b/i.test(kbTextLow) && !isNegatedClaimRefusal(raw, bwm.index)) {
+      return { ok: false, reason: 'unverified_warranty', offendingClaim: bwm[0], text: '' };
+    }
+  }
 
-  // 4. EXACT Delivery timeline matching (KB "7 days" MUST NOT allow "same-day delivery"!)
+  // 4. Domain-level Delivery / Arrival timing check (catches "will arrive tomorrow", "ships overnight", etc.!)
   const kbDeliveries = new Set(extractDeliveryClaims(kbTextLow).map(c => c.kind));
   for (const dc of extractDeliveryClaims(raw)) {
     if (!kbDeliveries.has(dc.kind)) {
@@ -291,7 +324,7 @@ function validatePolicyAndPromiseClaims(raw, kbTextLow, entities = []) {
     }
   }
 
-  // 5. EXACT Return window matching (KB "7-day returns" MUST NOT allow "90-day returns"!)
+  // 5. Domain-level Return / Refund window check
   const kbReturns = new Set(extractReturnWindowClaims(kbTextLow).map(c => c.kind));
   for (const rc of extractReturnWindowClaims(raw)) {
     if (!kbReturns.has(rc.kind)) {
@@ -299,7 +332,7 @@ function validatePolicyAndPromiseClaims(raw, kbTextLow, entities = []) {
     }
   }
 
-  // 6. EXACT Rating matching (actual rating 3.1 MUST NOT allow "4.9/5"!)
+  // 6. Exact Rating matching (actual rating 3.1 MUST NOT allow "4.9/5"!)
   const kbRatings = extractRatingClaims(kbTextLow).map(c => c.val);
   const entityRatings = entities.map(e => e.rating).filter(r => r !== null);
   const allowedRatings = [...kbRatings, ...entityRatings];
@@ -310,10 +343,12 @@ function validatePolicyAndPromiseClaims(raw, kbTextLow, entities = []) {
     }
   }
 
-  // 7. General unauthorized policy promises
+  // 7. Domain-level Shipping/Delivery Cost & Policy Promises (catches "at no extra cost", "ships free", "no shipping fee", etc.!)
+  const FREE_SHIP_RE = /\b(?:free\s+(?:\w+\s+)?(?:shipping|delivery)|(?:shipping|delivery)\s+(?:is|comes|will\s+be)\s+free|ships?\s+(?:for\s+)?free|ships?\s+at\s+no\s+(?:extra\s+|additional\s+)?(?:cost|charge|fee)|no\s+(?:extra\s+|additional\s+)?(?:shipping|delivery)\s+(?:cost|charge|fee)|at\s+no\s+(?:extra\s+|additional\s+)?cost|zero\s+(?:shipping|delivery)\s+(?:cost|fee)|complimentary\s+(?:shipping|delivery)|shipping\s+is\s+included)\b/i;
+  if (FREE_SHIP_RE.test(raw) && !FREE_SHIP_RE.test(kbTextLow)) {
+    return { ok: false, reason: 'unverified_policy_claim', offendingClaim: 'free shipping', text: '' };
+  }
   const POLICY_CLAIMS = [
-    { re: /\bfree\s+(?:\w+\s+)?shipping\b|\bshipping\s+(?:is|comes|will\s+be)\s+free\b/i, label: 'free shipping' },
-    { re: /\bfree\s+(?:\w+\s+)?delivery\b|\bdelivery\s+(?:is|comes|will\s+be)\s+free\b/i, label: 'free delivery' },
     { re: /\b24\/7\s+(?:support|availability|service)\b/i, label: '24/7 support' },
     { re: /\bfull\s+refund\b/i, label: 'full refund' },
     { re: /\bno\s+questions?\s+asked\b/i, label: 'no questions asked' }

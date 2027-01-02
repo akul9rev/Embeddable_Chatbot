@@ -8,7 +8,7 @@
  * Also builds structured `cards` for rich widget rendering (never fabricated!).
  */
 
-const { extractProductTypeTokens } = require('../connectors/json-connector');
+const { extractProductTypeTokens, getRecordCurrency, getDistinctCurrencies, parsePriceValue } = require('../connectors/json-connector');
 
 function formatMoney(value, currency = 'INR') {
   if (value === null || value === undefined || value === '' || !Number.isFinite(Number(value))) return '';
@@ -140,18 +140,23 @@ function composeEmptyReply(plan, intentLabel = 'items') {
   if (plan.color) constraints.push(`in ${plan.color}`);
   if (plan.size) constraints.push(`in size ${plan.size}`);
   const cur = plan.currency || 'INR';
-  if (plan.minPrice != null && plan.maxPrice != null) constraints.push(`between ${formatMoney(plan.minPrice, cur)} and ${formatMoney(plan.maxPrice, cur)}`);
+  if (plan.filterExpr?.operator === 'OR' && Array.isArray(plan.filterExpr.conditions)) {
+    const condTxt = plan.filterExpr.conditions.map(c => `${c.operator} ${formatMoney(c.value, c.currency || cur)}`).join(' or ');
+    constraints.push(`with price ${condTxt}`);
+  } else if (plan.minPrice != null && plan.maxPrice != null) constraints.push(`between ${formatMoney(plan.minPrice, cur)} and ${formatMoney(plan.maxPrice, cur)}`);
   else if (plan.maxPrice != null) constraints.push(`under ${formatMoney(plan.maxPrice, cur)}`);
   else if (plan.minPrice != null) constraints.push(`above ${formatMoney(plan.minPrice, cur)}`);
+  if (plan.minStock != null) constraints.push(`with at least ${plan.minStock} unit${plan.minStock === 1 ? '' : 's'} in stock`);
   if (plan.availabilityStatus === 'out_of_stock') constraints.push('currently out of stock');
   else if (plan.availabilityStatus === 'preorder') constraints.push('on preorder');
   else if (plan.inStockOnly || plan.availabilityStatus === 'in_stock') constraints.push('currently in stock');
   const suffix = constraints.length ? ` ${constraints.join(' ')}` : '';
+  const convNote = plan.currencyExplicit ? ` (Note: prices in other currencies are not converted automatically.)` : '';
 
   if (isHinglishOrHindi(plan.language)) {
     return `Abhi koi **${subject}**${suffix} nahi mila. Kya aap budget ya category badal kar dekhna chahenge?`;
   }
-  return `I couldn't find any **${subject}**${suffix}. Would you like to adjust your budget or explore other available options?`;
+  return `I couldn't find any **${subject}**${suffix}.${convNote} Would you like to adjust your budget or explore other available options?`;
 }
 
 function pluralizeLabel(rawLabel, count) {
@@ -273,6 +278,25 @@ function composeRecordsReply(records = [], plan, options = {}) {
 
   // Superlative answer ("cheapest", "most expensive", "highest rated")
   if (plan.superlative && records.length >= 1) {
+    // Guard: NEVER compare raw numeric amounts across mixed currencies without an exchange rate!
+    if (plan.superlative === 'cheapest' || plan.superlative === 'most expensive') {
+      const currencies = getDistinctCurrencies(records, 'INR');
+      if (currencies.length > 1) {
+        const lines = currencies.map(cur => {
+          const subset = records
+            .filter(r => getRecordCurrency(r, 'INR') === cur && parsePriceValue(r.price) !== null)
+            .sort((a, b) => plan.superlative === 'cheapest'
+              ? parsePriceValue(a.price) - parsePriceValue(b.price)
+              : parsePriceValue(b.price) - parsePriceValue(a.price));
+          const best = subset[0];
+          return best ? `- **${cur}:** **${best.name || best.dish}** at **${formatMoney(best.price, cur)}**` : null;
+        }).filter(Boolean);
+        return {
+          text: `These items use different currencies (${currencies.join(', ')}), and automatic currency conversion isn't configured, so I can't compare them directly. Here is the ${plan.superlative} option in each currency:\n\n${lines.join('\n')}`,
+          cards: []
+        };
+      }
+    }
     const top = records[0];
     const name = top.name || top.dish || 'Item';
     const price = formatMoney(top.price, top.currency);
@@ -293,8 +317,13 @@ function composeRecordsReply(records = [], plan, options = {}) {
 
   // Single exact product / menu item
   if (records.length === 1) {
+    let text = describeSingleProductNatural(records[0], lang);
+    const recCur = getRecordCurrency(records[0], 'INR');
+    if (plan.requestedCurrency && plan.requestedCurrency !== recCur) {
+      text += ` (Currency conversion from ${recCur} to ${plan.requestedCurrency} isn't configured, so I'm showing the verified ${recCur} price.)`;
+    }
     return {
-      text: describeSingleProductNatural(records[0], lang),
+      text,
       cards: buildProductCards(records)
     };
   }

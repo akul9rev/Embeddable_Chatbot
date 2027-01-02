@@ -88,17 +88,143 @@ function normalizeText(text) {
     .join(' ');
 }
 
+function detectCurrencyInfo(s) {
+  const low = String(s || '');
+  if (/\b(eur|euro|euros)\b|€/i.test(low)) return { currency: 'EUR', explicit: true };
+  if (/\b(gbp|pound|pounds)\b|£/i.test(low)) return { currency: 'GBP', explicit: true };
+  if (/\b(usd|dollar|dollars)\b|\$/i.test(low)) return { currency: 'USD', explicit: true };
+  if (/\b(inr|rupee|rupees|rs\.?)\b|₹/i.test(low)) return { currency: 'INR', explicit: true };
+  return { currency: 'INR', explicit: false };
+}
+
+function extractRequestedDisplayCurrency(text) {
+  const m = String(text || '').match(/\bin\s+(dollars?|usd|euros?|eur|pounds?|gbp|rupees?|inr)\b/i);
+  if (!m) return null;
+  const tok = m[1].toLowerCase();
+  if (tok.startsWith('dollar') || tok === 'usd') return 'USD';
+  if (tok.startsWith('euro') || tok === 'eur') return 'EUR';
+  if (tok.startsWith('pound') || tok === 'gbp') return 'GBP';
+  return 'INR';
+}
+
+/**
+ * Extracts typed non-price numeric attributes so stock quantities, ratings,
+ * discounts, capacity, and delivery days are NEVER misread as prices!
+ */
+function extractTypedNumericAttributes(text) {
+  const s = normalizeText(text).replace(/,/g, '');
+  const out = {
+    minStock: null,
+    minStockInclusive: true,
+    maxStock: null,
+    maxStockInclusive: true,
+    purchaseQuantity: null,
+    minRating: null,
+    minRatingInclusive: true,
+    minDiscountPct: null,
+    capacity: null,
+    deliveryDays: null
+  };
+
+  // Stock quantity constraints: "at least 4 units in stock", "more than 3 left", "with 5+ in stock", "at most 10 units"
+  const stockMinMatch = s.match(/(?:at\s+least|min(?:imum)?|>=?)\s*(\d+)\s*(?:units?|items?|pcs|pieces?)?(?:\s+(?:left|remaining|in\s+stock|available))\b|(?:at\s+least|min(?:imum)?)\s*(\d+)\s+(?:units?|items?|pcs|pieces?)\b|\b(\d+)\+\s*(?:units?|items?|pcs|pieces?)?\s*(?:left|in\s+stock|available)\b/i);
+  if (stockMinMatch) {
+    const val = Number(stockMinMatch[1] || stockMinMatch[2] || stockMinMatch[3]);
+    if (Number.isFinite(val)) {
+      out.minStock = val;
+      out.minStockInclusive = !/^>\s*\d/.test(stockMinMatch[0]);
+    }
+  }
+  const stockGtMatch = s.match(/\b(?:more\s+than|over|greater\s+than)\s*(\d+)\s*(?:units?|items?|pcs|pieces?)\b(?:\s+(?:left|in\s+stock|available))?/i);
+  if (out.minStock === null && stockGtMatch) {
+    out.minStock = Number(stockGtMatch[1]);
+    out.minStockInclusive = false;
+  }
+  const stockMaxMatch = s.match(/\b(?:at\s+most|no\s+more\s+than|max(?:imum)?|under|less\s+than|below)\s*(\d+)\s*(?:units?|items?|pcs|pieces?)\b/i);
+  if (stockMaxMatch) {
+    out.maxStock = Number(stockMaxMatch[1]);
+    out.maxStockInclusive = !/(?:under|less\s+than|below)/i.test(stockMaxMatch[0]);
+  }
+
+  // Purchase quantity: "Can I buy 6 Orbit Lamps?", "How much for 3 Orbit Lamps?", "order 5 of ..."
+  const buyMatch = s.match(/\b(?:buy|order|purchase|get|need|want|how\s+much\s+(?:for|is|are)|price\s+(?:for|of)|total\s+(?:for|of)|cost\s+(?:for|of))\s+(\d{1,4})\s+(?:units?\s+of\s+|pieces?\s+of\s+|pcs\s+of\s+)?(?:the\s+)?[a-z]/i);
+  if (buyMatch) {
+    const qty = Number(buyMatch[1]);
+    if (Number.isFinite(qty) && qty >= 1) out.purchaseQuantity = qty;
+  }
+
+  // Ratings: "above 4 stars", "at least 4.5 stars", "4+ stars", "rating above 4"
+  const ratingMatch = s.match(/\b(?:(above|over|more\s+than|greater\s+than)|(at\s+least|min(?:imum)?))?\s*(\d(?:\.\d)?)\s*\+?\s*(?:stars?|rating|\/5)\b|\brating\s*(above|over|>=?|>)\s*(\d(?:\.\d)?)\b/i);
+  if (ratingMatch) {
+    const val = Number(ratingMatch[3] || ratingMatch[5]);
+    if (Number.isFinite(val) && val <= 5) {
+      out.minRating = val;
+      out.minRatingInclusive = !ratingMatch[1] && ratingMatch[4] !== '>';
+    }
+  }
+
+  // Discounts: "20% discount", "at least 20% off"
+  const discMatch = s.match(/\b(\d{1,2})\s*%\s*(?:off|discount)\b/i);
+  if (discMatch) out.minDiscountPct = Number(discMatch[1]);
+
+  // Capacity: "for 5 people", "seats 4", "table for 6"
+  const capMatch = s.match(/\b(?:for|seats?)\s+(\d{1,3})\s*(?:people|persons?|guests?|adults?|seats?)\b/i);
+  if (capMatch) out.capacity = Number(capMatch[1]);
+
+  // Delivery days: "within 3 days"
+  const delMatch = s.match(/\b(?:within|in)\s+(\d{1,2})\s*(?:business\s+)?days?\b/i);
+  if (delMatch) out.deliveryDays = Number(delMatch[1]);
+
+  return out;
+}
+
+/**
+ * Parses disjoint logical price OR expressions like:
+ *   "Show lamps under 500 or above 950"
+ * into a structured AST `{ operator: 'OR', conditions: [...] }`.
+ */
+function extractDisjointPriceExpr(text) {
+  const s = normalizeText(text).replace(/,/g, '');
+  const curInfo = detectCurrencyInfo(s);
+  const orMatch = s.match(/\b((?:under|below|less\s+than|at\s+most|up\s+to|<=|<)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*\d+(?:\.\d+)?\s*k?)\s+or\s+((?:above|over|more\s+than|at\s+least|greater\s+than|>=|>)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*\d+(?:\.\d+)?\s*k?)\b/i)
+    || s.match(/\b((?:above|over|more\s+than|at\s+least|greater\s+than|>=|>)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*\d+(?:\.\d+)?\s*k?)\s+or\s+((?:under|below|less\s+than|at\s+most|up\s+to|<=|<)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*\d+(?:\.\d+)?\s*k?)\b/i);
+  if (!orMatch) return null;
+
+  const parseClause = clause => {
+    const m = clause.match(/^(under|below|less\s+than|at\s+most|up\s+to|<=|<|above|over|more\s+than|at\s+least|greater\s+than|>=|>)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?$/i);
+    if (!m) return null;
+    const kw = m[1].toLowerCase();
+    const val = normalizeNumberToken(m[2], m[3]);
+    if (val === null) return null;
+    let op = '<';
+    if (kw === '<=' || /at\s+most|up\s+to/.test(kw)) op = '<=';
+    else if (kw === '<' || /under|below|less\s+than/.test(kw)) op = '<';
+    else if (kw === '>=' || /at\s+least/.test(kw)) op = '>=';
+    else op = '>';
+    return { field: 'price', operator: op, value: val, ...(curInfo.explicit ? { currency: curInfo.currency } : {}) };
+  };
+
+  const left = parseClause(orMatch[1]);
+  const right = parseClause(orMatch[2]);
+  if (!left || !right) return null;
+  return { operator: 'OR', conditions: [left, right] };
+}
+
 function extractPriceBounds(text) {
   const s = normalizeText(text).replace(/,/g, '');
   let minPrice = null;
   let maxPrice = null;
   let maxPriceInclusive = true;
   let minPriceInclusive = true;
-  const currency = /\b(eur|euro|euros)\b|€/i.test(s)
-    ? 'EUR'
-    : (/\b(gbp|pound|pounds)\b|£/i.test(s)
-        ? 'GBP'
-        : (/\b(usd|dollar|dollars)\b|\$/i.test(s) ? 'USD' : 'INR'));
+  const curInfo = detectCurrencyInfo(s);
+  const currency = curInfo.currency;
+  const currencyExplicit = curInfo.explicit;
+
+  // Check logical OR disjoint price expression FIRST ("under 500 or above 950")
+  const filterExpr = extractDisjointPriceExpr(s);
+  if (filterExpr) {
+    return { minPrice: null, maxPrice: null, minPriceInclusive, maxPriceInclusive, currency, currencyExplicit, filterExpr };
+  }
 
   // Between X and Y (supports 1.5k / 2k, guards reversed bounds)
   const between = s.match(/\bbetween\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\s*(?:and|to|-|–)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b/i);
@@ -109,7 +235,7 @@ function extractPriceBounds(text) {
       minPrice = Math.min(a, b);
       maxPrice = Math.max(a, b);
     }
-    return { minPrice, maxPrice, minPriceInclusive, maxPriceInclusive, currency };
+    return { minPrice, maxPrice, minPriceInclusive, maxPriceInclusive, currency, currencyExplicit, filterExpr: null };
   }
 
   // Range "1500-3000", "1.5k to 3k", or "$20 to $50" (small currency-prefixed USD/EUR/GBP ranges!)
@@ -121,23 +247,23 @@ function extractPriceBounds(text) {
     if (a !== null && b !== null && a < b && (hasCurrencyPrefix || range[3] || range[6] || b >= 100)) {
       minPrice = a;
       maxPrice = b;
-      return { minPrice, maxPrice, minPriceInclusive, maxPriceInclusive, currency };
+      return { minPrice, maxPrice, minPriceInclusive, maxPriceInclusive, currency, currencyExplicit, filterExpr: null };
     }
   }
 
   // Symbolic comparators: <= 600, < 600, >= 600, > 600
-  const symMax = s.match(/(<=|<)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b/i);
+  const symMax = s.match(/(<=|<)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b(?!\s*(?:units?|items?|pcs|pieces?|left|stars?|people|guests?|persons?|seats?|gb|tb|mb|days?|hours?)\b)/i);
   if (symMax) {
     maxPrice = normalizeNumberToken(symMax[2], symMax[3]);
     maxPriceInclusive = symMax[1] === '<=';
   }
-  const symMin = s.match(/(>=|>)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b/i);
+  const symMin = s.match(/(>=|>)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b(?!\s*(?:units?|items?|pcs|pieces?|left|stars?|people|guests?|persons?|seats?|gb|tb|mb|days?|hours?)\b)/i);
   if (symMin) {
     minPrice = normalizeNumberToken(symMin[2], symMin[3]);
     minPriceInclusive = symMin[1] === '>=';
   }
 
-  const NON_PRICE_UNIT_RE = '(?!\\s*(?:gb|tb|mb|mah|hrs?|hours?|days?|nights?|years?|months?|cm|mm|inch(?:es)?|kg|ml|hz|fps|%|percent)\\b)';
+  const NON_PRICE_UNIT_RE = '(?!\\s*(?:gb|tb|mb|mah|hrs?|hours?|days?|nights?|years?|months?|cm|mm|inch(?:es)?|kg|ml|hz|fps|%|percent|units?|items?|pcs|pieces?|left|in\\s+stock|stars?|rating|people|guests?|persons?|seats?)\\b)';
 
   // Negated upper bounds FIRST (so "no more than 600" / "not over 600" / "600 or less" NEVER flip into minPrice!)
   if (maxPrice === null) {
@@ -211,7 +337,7 @@ function extractPriceBounds(text) {
     }
   }
 
-  return { minPrice, maxPrice, minPriceInclusive, maxPriceInclusive, currency };
+  return { minPrice, maxPrice, minPriceInclusive, maxPriceInclusive, currency, currencyExplicit, filterExpr: null };
 }
 
 function extractDietary(text) {
@@ -362,6 +488,16 @@ function extractDateHint(text) {
 
 function extractSortAndLimit(text) {
   const s = normalizeText(text).toLowerCase();
+  // Check EXPLICIT multi-item sort directions FIRST (so "sorted by price highest first" -> price_desc!)
+  if (/\b(?:sort(?:ed)?|order(?:ed)?)\s+by\s+price\s*(?:desc|descending|high\s+to\s+low|highest\s+first|most\s+expensive\s+first|high|expensive)\b|\b(?:high\s+to\s+low|highest\s+(?:price\s+)?first|most\s+expensive\s+first|expensive\s+to\s+cheap|priciest\s+first|price\s+desc(?:ending)?)\b/i.test(s)) {
+    return { sortBy: 'price_desc', single: false, superlative: null };
+  }
+  if (/\b(?:sort(?:ed)?|order(?:ed)?)\s+by\s+price\s*(?:asc|ascending|low\s+to\s+high|lowest\s+first|cheapest\s+first|low|cheap)\b|\b(?:low\s+to\s+high|lowest\s+(?:price\s+)?first|cheapest\s+first|cheap\s+to\s+expensive|price\s+asc(?:ending)?)\b/i.test(s)) {
+    return { sortBy: 'price_asc', single: false, superlative: null };
+  }
+  if (/\b(?:sort(?:ed)?|order(?:ed)?)\s+by\s+price\b/i.test(s)) {
+    return { sortBy: 'price_asc', single: false, superlative: null };
+  }
   if (/\b(cheapest|lowest\s+price|least\s+expensive|most\s+affordable|sabse\s+sast[aei]|sasta\s+wala|सबसे\s*सस्त[ाेी])\b/.test(s)) {
     return { sortBy: 'price_asc', single: true, superlative: 'cheapest' };
   }
@@ -370,12 +506,6 @@ function extractSortAndLimit(text) {
   }
   if (/\b(highest\s+rated|best\s+rated|top\s+rated)\b/.test(s)) {
     return { sortBy: 'rating_desc', single: true, superlative: 'highest rated' };
-  }
-  if (/\b(sort|order)\s+by\s+price\s*(?:desc|high|expensive)|high\s+to\s+low/i.test(s)) {
-    return { sortBy: 'price_desc', single: false, superlative: null };
-  }
-  if (/\b(sort|order)\s+by\s+price|low\s+to\s+high|cheapest\s+first/i.test(s)) {
-    return { sortBy: 'price_asc', single: false, superlative: null };
   }
   return { sortBy: null, single: false, superlative: null };
 }
@@ -407,11 +537,18 @@ function extractOrdinalRef(text) {
 function extractEntities(text) {
   const normalized = normalizeText(text);
   const price = extractPriceBounds(normalized);
+  const typed = extractTypedNumericAttributes(normalized);
   const sort = extractSortAndLimit(normalized);
   const asksBattery = /\b(best\s+battery|longest\s+battery|battery\s+life)\b/i.test(normalized);
+  const negatedOutOfStock = /\b(?:not|never|no|without|exclude|excluding|except)\s+(?:the\s+)?(?:out\s+of\s+stock|sold\s+out|unavailable)\b/i.test(normalized);
+  const asksComparative = /\b(?:is|are)\s+.+?\s+(?:more\s+expensive|pricier|costlier|cheaper|less\s+expensive)\s+than\s+.+/i.test(normalized)
+    || /\bwhich\s+(?:is|costs)\s+(?:cheaper|less|more|pricier|more\s+expensive)[,:]?\s+.+\s+or\s+.+/i.test(normalized)
+    || /\bprice\s+difference\s+between\s+.+\s+and\s+.+/i.test(normalized);
   return {
     normalized,
     ...price,
+    ...typed,
+    requestedCurrency: extractRequestedDisplayCurrency(normalized),
     dietary: extractDietary(normalized),
     category: extractCategory(normalized),
     brand: extractBrand(normalized),
@@ -430,11 +567,16 @@ function extractEntities(text) {
     single: asksBattery ? true : sort.single,
     superlative: asksBattery ? 'longest battery life' : sort.superlative,
     asksBattery,
+    asksComparative,
+    asksRemainingStock: /\b(?:how\s+many\s+(?:are\s+|is\s+)?left|how\s+many\s+(?:units?\s+|items?\s+)?(?:are\s+)?(?:left|remaining|in\s+stock)|stock\s+left|quantity\s+left|units?\s+left|kitn[aei]\s+(?:bach[aei]|left)|kitna\s+stock\s+hai)\b/i.test(normalized),
     asksCount: /\b(how\s+many|count|number\s+of|kitn[aei]\s+(?:hai|hain|options?|items?|products?|jackets?|dishes?|slots?|lamps?|chairs?)|total\s+(?:available|in\s+stock|number\s+of))\b/i.test(normalized),
     asksCheaper: /\b(anything\s+cheaper|cheaper\s+option|lower\s+price|thoda\s+sasta|aur\s+sasta|sasta\s+dikhao|less\s+expensive)\b/i.test(normalized),
-    asksInStockOnly: /\b(?:in\s+stock\s+only|only\s+in\s+stock|only\s+available|available\s+only|available\s+products?\s+only|available\s+now|currently\s+available|ready\s+to\s+ship|exclude\s+sold\s+out|sirf\s+available|cheapest\s+in\s+stock|most\s+expensive\s+in\s+stock|show\s+(?:me\s+)?(?:only\s+)?(?:in\s+stock|available))\b/i.test(normalized)
-      || (/\b(?:in\s+stock|available)\s+(?:jackets?|coats?|tees?|trousers?|knits?|bags?|shoes?|items?|products?|lamps?|dishes?|books?|desks?|chairs?|monitors?|laptops?)\b/i.test(normalized) && !/^(?:is|are)\s+/i.test(normalized)),
-    asksOutOfStockOnly: (/\b(?:out\s+of\s+stock|sold\s+out|unavailable|zero\s+stock|not\s+in\s+stock|not\s+available|stock\s+khatam)\b/i.test(normalized)
+    asksInStockOnly: negatedOutOfStock
+      || /\b(?:in\s+stock\s+only|only\s+in\s+stock|only\s+available|available\s+only|available\s+products?\s+only|available\s+now|currently\s+available|ready\s+to\s+ship|exclude\s+sold\s+out|sirf\s+available|cheapest\s+in\s+stock|most\s+expensive\s+in\s+stock|show\s+(?:me\s+)?(?:only\s+)?(?:in\s+stock|available))\b/i.test(normalized)
+      || (/\b(?:in\s+stock|available)\s+(?:jackets?|coats?|tees?|trousers?|knits?|bags?|shoes?|items?|products?|lamps?|dishes?|books?|desks?|chairs?|monitors?|laptops?)\b/i.test(normalized) && !/^(?:is|are)\s+/i.test(normalized))
+      || (/\b(?:show|find|list|get)\b.+\b(?:in\s+stock|available)\b/i.test(normalized) && !/\b(?:includ(?:e|ing)|even|also\s+show)\s+(?:the\s+)?(?:out\s+of\s+stock|sold\s+out|unavailable)\b/i.test(normalized)),
+    asksOutOfStockOnly: (!negatedOutOfStock
+      && /\b(?:out\s+of\s+stock|sold\s+out|unavailable|zero\s+stock|not\s+in\s+stock|not\s+available|stock\s+khatam)\b/i.test(normalized)
       && !/^(?:is|are)\s+/i.test(normalized)
       && !/\b(?:includ(?:e|ing)|even|also\s+show|with)\s+(?:the\s+)?(?:out\s+of\s+stock|sold\s+out|unavailable)\b/i.test(normalized)),
     asksPreorderOnly: /\bpre[- ]?order(?:able|s)?\b/i.test(normalized) && !/^(?:is|are)\s+/i.test(normalized),
@@ -451,6 +593,10 @@ function extractEntities(text) {
 
 module.exports = {
   normalizeText,
+  detectCurrencyInfo,
+  extractRequestedDisplayCurrency,
+  extractTypedNumericAttributes,
+  extractDisjointPriceExpr,
   extractPriceBounds,
   extractDietary,
   extractCategory,

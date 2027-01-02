@@ -12,7 +12,17 @@ const { extractPriceBounds, extractDietary, extractCategory, extractExcludeCateg
 const { isFollowUpRefinement } = require('../intelligence/intent-classifier');
 const { buildQueryPlan, toConnectorParams } = require('../intelligence/query-planner');
 const { resolveReferencedProduct } = require('../intelligence/conversation-state');
-const { filterRecords, matchesPriceBounds, matchesExcludedEntityName, getRecordAvailabilityStatus } = require('../connectors/json-connector');
+const {
+  filterRecords,
+  matchesPriceBounds,
+  matchesExcludedEntityName,
+  getRecordAvailabilityStatus,
+  getRecordCurrency,
+  getDistinctCurrencies,
+  getNumericStockOrNull,
+  parsePriceValue,
+  singularize
+} = require('../connectors/json-connector');
 const { resolveAuthoritativeSources } = require('../understanding/source-priority');
 const { queryRelationalCatalog } = require('../understanding/relationship-resolver');
 const {
@@ -159,17 +169,21 @@ async function checkShadowedByHigher(rec, higherSources = [], context = {}) {
  * against ALL higher-priority sources in paginated batches (100 for lookupByIds,
  * 10 parallel targeted checks otherwise) — NO 50-row truncation!
  * Fast-skips probes when a higher-priority source is verified EMPTY (total === 0).
+ *
+ * Classifies records into:
+ *   - `kept`: VERIFIED unique (safe to include in confirmed lower-bound count!)
+ *   - `unverified`: past MAX_RECONCILE_SAFETY (NEVER added to confirmed lower bound!)
  */
 async function reconcileAgainstHigherSources(candidates = [], higherAuthorities = [], emptySourceIds = new Set(), context = {}) {
   const activeHigher = higherAuthorities.filter(h => !emptySourceIds.has(h.id));
   if (!activeHigher.length || !candidates.length) {
-    return { kept: candidates, uncertain: false };
+    return { kept: candidates, unverified: [], uncertain: false };
   }
 
   const MAX_RECONCILE_SAFETY = 5000;
   let uncertain = candidates.length > MAX_RECONCILE_SAFETY;
   const toCheck = candidates.slice(0, MAX_RECONCILE_SAFETY);
-  const remainder = candidates.slice(MAX_RECONCILE_SAFETY);
+  const unverified = candidates.slice(MAX_RECONCILE_SAFETY);
 
   const shadowedSkus = new Set();
   const batchLookupSources = activeHigher.filter(s => typeof s.lookupByIds === 'function');
@@ -215,7 +229,7 @@ async function reconcileAgainstHigherSources(candidates = [], higherAuthorities 
     }
   }
 
-  return { kept: remainder.length ? [...kept, ...remainder] : kept, uncertain };
+  return { kept, unverified, uncertain };
 }
 
 function attachFreshnessNotice(text, capability, unavailableSources = [], uncertain = false) {
@@ -275,7 +289,8 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
   const seen = createIdentityTracker();
   const higherAuthorities = [];
   const emptySourceIds = new Set();
-  const merged = [];
+  const merged = []; // VERIFIED unique records ONLY (safe for guaranteed lower-bound count!)
+  const unverifiedRecords = []; // Past MAX_RECONCILE_SAFETY — NEVER inflated into guaranteed minimum!
   const sources = [];
   const usedIds = [];
   const unavailableSources = [];
@@ -290,13 +305,16 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
 
     if (isLocal) {
       let rawRows;
+      let totalSourceSize = 0;
       try {
         const catIdx = typeof conn.getIndex === 'function' ? conn.getIndex() : null;
         if (catIdx) {
+          totalSourceSize = catIdx.records.length;
           const narrowed = catIdx.narrowCandidates(params);
           rawRows = narrowed !== null ? narrowed : catIdx.records;
         } else {
           rawRows = typeof conn.loadRecords === 'function' ? conn.loadRecords() : [];
+          totalSourceSize = rawRows.length;
         }
       } catch (err) {
         unavailableSources.push({ label: conn.name, type: conn.type, error: err?.message || 'load_failed' });
@@ -313,15 +331,20 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
 
       const recCheck = higherAuthorities.length > 0
         ? await reconcileAgainstHigherSources(localFiltered, higherAuthorities, emptySourceIds, context)
-        : { kept: localFiltered, uncertain: false };
+        : { kept: localFiltered, unverified: [], uncertain: false };
       if (recCheck.uncertain) uncertainOverlap = true;
+      if (recCheck.unverified && recCheck.unverified.length > 0) {
+        unverifiedRecords.push(...recCheck.unverified.map(r => tagRecordSource(r, conn)));
+      }
 
       for (const rec of recCheck.kept) {
         if (seen.has(rec)) continue;
         seen.add(rec);
         merged.push(tagRecordSource(rec, conn));
       }
-      if (localFiltered.length === 0 && rawRows.length === 0) emptySourceIds.add(conn.id);
+      // CRITICAL INVARIANT: A source is ONLY empty when its FULL backing catalog has 0 records!
+      // NEVER treat an empty FILTERED/INDEXED slice as an empty database!
+      if (totalSourceSize === 0) emptySourceIds.add(conn.id);
       higherAuthorities.push(conn);
       continue;
     }
@@ -375,8 +398,11 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
     const unseenRows = rows.filter(rec => !seen.has(rec));
     const recCheck = higherAuthorities.length > 0
       ? await reconcileAgainstHigherSources(unseenRows, higherAuthorities, emptySourceIds, context)
-      : { kept: unseenRows, uncertain: false };
+      : { kept: unseenRows, unverified: [], uncertain: false };
     if (recCheck.uncertain) uncertainOverlap = true;
+    if (recCheck.unverified && recCheck.unverified.length > 0) {
+      unverifiedRecords.push(...recCheck.unverified.map(r => tagRecordSource(r, conn)));
+    }
 
     for (const rec of recCheck.kept) {
       if (seen.has(rec)) continue;
@@ -400,24 +426,35 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
   }
 
   // Global sort & limit AFTER authoritative merge!
-  if (params.sortBy === 'price_asc') {
-    merged.sort((a, b) => (Number(a.price ?? Infinity)) - (Number(b.price ?? Infinity)));
-  } else if (params.sortBy === 'price_desc') {
-    merged.sort((a, b) => (Number(b.price ?? -Infinity)) - (Number(a.price ?? -Infinity)));
+  // NEVER sort mixed currencies by raw numerical value without conversion!
+  const distinctCurrencies = getDistinctCurrencies(merged, context.defaultCurrency || 'INR');
+  const mixedCurrencies = distinctCurrencies.length > 1;
+  if ((params.sortBy === 'price_asc' || params.sortBy === 'price_desc') && !mixedCurrencies) {
+    if (params.sortBy === 'price_asc') {
+      merged.sort((a, b) => (parsePriceValue(a.price) ?? Infinity) - (parsePriceValue(b.price) ?? Infinity));
+    } else {
+      merged.sort((a, b) => (parsePriceValue(b.price) ?? -Infinity) - (parsePriceValue(a.price) ?? -Infinity));
+    }
   } else if (params.sortBy === 'rating_desc') {
     merged.sort((a, b) => (Number(b.rating) || 0) - (Number(a.rating) || 0));
   } else if (params.sortBy === 'battery_desc') {
     merged.sort((a, b) => (Number(b.batteryHours) || 0) - (Number(a.batteryHours) || 0));
   }
 
-  // NEVER sum unverified overflow counts across multiple overlapping sources!
+  // NEVER sum unverified overflow counts across multiple overlapping sources,
+  // and NEVER count unverified reconciliation rows in the guaranteed lower bound!
   const multiplePartialOverlap = usedIds.length > 1 && sourcesWithOverflow > 0;
+  const verifiedTotal = merged.length;
   const finalTotal = sourcesWithOverflow > 0
-    ? Math.max(merged.length, maxSingleSourceTotal)
-    : merged.length;
-  const countIsExact = !uncertainOverlap && !multiplePartialOverlap;
+    ? Math.max(verifiedTotal, maxSingleSourceTotal)
+    : verifiedTotal;
+  const countIsExact = !uncertainOverlap && !multiplePartialOverlap && unverifiedRecords.length === 0;
 
-  const finalLimit = Math.min(200, Math.max(1, Number(params.limit) || 6));
+  // For superlative requests on mixed currencies, return enough records so composer can show per-currency winners!
+  const requestedLimit = Math.min(200, Math.max(1, Number(params.limit) || 6));
+  const finalLimit = (mixedCurrencies && (params.sortBy === 'price_asc' || params.sortBy === 'price_desc') && requestedLimit < 20)
+    ? Math.min(50, merged.length)
+    : requestedLimit;
   const uniqueSources = [];
   const seenSrc = new Set();
   for (const s of sources) {
@@ -429,8 +466,11 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
     ok: true,
     records: merged.slice(0, finalLimit),
     totalMatched: finalTotal,
+    verifiedCount: verifiedTotal,
+    unverifiedCount: unverifiedRecords.length,
     countIsExact,
-    freshnessStatus: unavailableSources.length > 0 ? 'stale_backup' : (uncertainOverlap ? 'unverified' : 'current'),
+    mixedCurrencies,
+    freshnessStatus: unavailableSources.length > 0 ? 'stale_backup' : ((uncertainOverlap || unverifiedRecords.length > 0) ? 'unverified' : 'current'),
     sources: uniqueSources,
     usedIds,
     primaryId: usedIds[0] || ordered[0]?.id,
@@ -470,10 +510,15 @@ function isSafeCatalogSku(skuRaw) {
 }
 
 function extractComparisonTargets(rawMessage) {
-  const m = String(rawMessage || '').match(/(?:compare\s+)?(.+?)\s+(?:and|vs\.?|versus)\s+([^?.!]+)/i);
-  if (!m || (!/compare/i.test(rawMessage) && !/\b(?:vs\.?|versus)\b/i.test(rawMessage))) return [];
-  return [m[1], m[2]]
-    .map(p => p.trim().replace(/^compare\s+/i, '').replace(/^(?:the|a|an)\s+/i, '').trim())
+  const s = String(rawMessage || '');
+  const compMatch = s.match(/(?:is|are)\s+(.+?)\s+(?:more\s+expensive|pricier|costlier|cheaper|less\s+expensive)\s+than\s+([^?.!]+)/i)
+    || s.match(/which\s+(?:is|costs)\s+(?:cheaper|less|more|pricier|more\s+expensive)[,:]?\s+(.+?)\s+or\s+([^?.!]+)/i)
+    || s.match(/(?:compare\s+)?(.+?)\s+(?:and|vs\.?|versus)\s+([^?.!]+)/i);
+  if (!compMatch) return [];
+  const isCompareAsk = /compare|more\s+expensive|pricier|costlier|cheaper|less\s+expensive|price\s+difference|\b(?:vs\.?|versus)\b/i.test(s);
+  if (!isCompareAsk) return [];
+  return [compMatch[1], compMatch[2]]
+    .map(p => p.trim().replace(/^(?:compare|price\s+difference\s+between)\s+/i, '').replace(/^(?:the|a|an)\s+/i, '').trim())
     .filter(p => p.length >= 2 && !/^(?:those|these|them|both|all)$/i.test(p));
 }
 
@@ -658,8 +703,10 @@ async function findMentionedProducts(plan, connectors, context) {
   }
   const orderedGroups = [...groupedByName.entries()].sort((a, b) => b[0].length - a[0].length);
   for (const [nameLow, items] of orderedGroups) {
+    // Allow optional trailing plural "s" (e.g. "6 Orbit Lamps" matches "Orbit Lamp"!)
     const spans = findNonOverlappingSpans(lowerText, nameLow);
-    for (const [s, e] of spans) {
+    const pluralSpans = spans.length ? spans : (nameLow.endsWith('s') ? [] : findNonOverlappingSpans(lowerText, `${nameLow}s`));
+    for (const [s, e] of pluralSpans) {
       if (isOccupied(s, e)) continue;
       const trailing = searchText.slice(e);
       if (VARIANT_MODIFIER_RE.test(trailing)) continue;
@@ -794,8 +841,31 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     return null;
   }
 
-  // 2. Compare products ("Compare X and Y" or "Compare those")
-  if (plan.asksCompare) {
+  // 1b. Follow-up remaining-stock question ("How many are left?")
+  if (plan.asksRemainingStock && !plan.hasExplicitCategory && prevState?.selectedProduct) {
+    const sp = prevState.selectedProduct;
+    const stockNum = getNumericStockOrNull(sp);
+    const spName = sp.name || sp.dish || 'that item';
+    const answer = stockNum !== null
+      ? (stockNum > 0
+          ? `We currently have **${stockNum}** unit${stockNum === 1 ? '' : 's'} of **${spName}** left in stock.`
+          : `**${spName}** is currently **out of stock** (0 units left).`)
+      : `I don't have an exact remaining unit count listed for **${spName}**.`;
+    return {
+      handled: true,
+      answer,
+      cards: [],
+      toolUsed: prevState.connectorId || 'context',
+      records: [sp],
+      sources: sp._ecSourceLabel ? [{ label: sp._ecSourceLabel, type: 'catalog' }] : [],
+      matched: true,
+      intent: 'inventory',
+      nextQueryState: prevState
+    };
+  }
+
+  // 2. Compare products ("Compare X and Y") & comparative arithmetic ("Is X more expensive than Y?")
+  if (plan.asksCompare || plan.asksComparative) {
     const mentioned = await findMentionedProducts(plan, connectors, context);
     if (mentioned.length >= 2) {
       const recs = mentioned.map(m => m.rec);
@@ -807,6 +877,50 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           seenSrc.add(k);
           uniqueSources.push({ label: m.conn.name, type: m.conn.type });
         }
+      }
+      if (plan.asksComparative) {
+        const a = recs[0];
+        const b = recs[1];
+        const aName = a.name || a.dish || 'Item A';
+        const bName = b.name || b.dish || 'Item B';
+        const aCur = getRecordCurrency(a, 'INR');
+        const bCur = getRecordCurrency(b, 'INR');
+        const aPrice = parsePriceValue(a.price);
+        const bPrice = parsePriceValue(b.price);
+        let answer;
+        if (aPrice === null || bPrice === null) {
+          answer = `I don't have confirmed prices for both **${aName}** and **${bName}** to compare them.`;
+        } else if (aCur !== bCur) {
+          answer = `**${aName}** is **${formatMoney(aPrice, aCur)}** (${aCur}) and **${bName}** is **${formatMoney(bPrice, bCur)}** (${bCur}). Automatic currency conversion isn't configured, so I can't compare them directly.`;
+        } else {
+          const diff = Math.abs(aPrice - bPrice);
+          const asksMore = /\b(?:more\s+expensive|pricier|costlier|more)\b/i.test(plan.raw);
+          if (aPrice === bPrice) {
+            answer = `Both **${aName}** and **${bName}** cost the same: **${formatMoney(aPrice, aCur)}**.`;
+          } else {
+            const isAGreater = aPrice > bPrice;
+            const yesNo = asksMore ? (isAGreater ? 'Yes.' : 'No.') : (isAGreater ? 'No.' : 'Yes.');
+            const rel = isAGreater ? 'more expensive' : 'cheaper';
+            answer = `${yesNo} **${aName}** costs **${formatMoney(aPrice, aCur)}**, while **${bName}** costs **${formatMoney(bPrice, bCur)}**. **${aName}** is **${formatMoney(diff, aCur)}** ${rel}.`;
+          }
+        }
+        return {
+          handled: true,
+          answer,
+          cards: [],
+          toolUsed: mentioned[0].conn.id,
+          records: recs.slice(0, 2),
+          sources: uniqueSources,
+          matched: true,
+          intent: 'compare',
+          nextQueryState: {
+            ...prevState,
+            capability: mentioned[0].conn.capability,
+            connectorId: mentioned[0].conn.id,
+            lastRecords: recs.slice(0, 2),
+            selectedProduct: null
+          }
+        };
       }
       return {
         handled: true,
@@ -983,6 +1097,53 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     }
     if (mentioned.length === 1) {
       const { rec, conn } = mentioned[0];
+      // Quantity-based purchasing & subtotal arithmetic ("Can I buy 6 Orbit Lamps?", "How much for 3 Orbit Lamps?")
+      if (plan.purchaseQuantity != null && plan.purchaseQuantity >= 1) {
+        const qty = plan.purchaseQuantity;
+        const rName = rec.name || rec.dish || 'item';
+        const stockNum = getNumericStockOrNull(rec);
+        const unitPrice = parsePriceValue(rec.price);
+        const cur = getRecordCurrency(rec, 'INR');
+        const asksBuy = /\b(?:can\s+i\s+(?:buy|order|purchase|get)|do\s+you\s+have|available|stock)\b/i.test(plan.raw);
+        let qtyText;
+        if (asksBuy && stockNum !== null && qty > stockNum) {
+          qtyText = stockNum <= 0
+            ? `Sorry, **${rName}** is currently **out of stock**, so **${qty}** units aren't available.`
+            : `Sorry, we only have **${stockNum}** unit${stockNum === 1 ? '' : 's'} of **${rName}** in stock right now, so **${qty}** aren't available. You can order up to **${stockNum}**.`;
+        } else if (unitPrice !== null) {
+          const total = unitPrice * qty;
+          const availNote = stockNum !== null
+            ? (qty <= stockNum ? ` (${stockNum} in stock)` : ` (only ${stockNum} currently in stock)`)
+            : '';
+          qtyText = asksBuy
+            ? `Yes, **${qty}** unit${qty === 1 ? '' : 's'} of **${rName}** are available${availNote}. Total: **${formatMoney(total, cur)}** (${qty} × ${formatMoney(unitPrice, cur)}).`
+            : `**${qty} × ${rName}** would be **${formatMoney(total, cur)}** (${formatMoney(unitPrice, cur)} each)${availNote}.`;
+        } else {
+          qtyText = `I don't have a confirmed unit price for **${rName}** to calculate the total for **${qty}**.`;
+        }
+        if (plan.requestedCurrency && plan.requestedCurrency !== cur) {
+          qtyText += ` (Currency conversion from ${cur} to ${plan.requestedCurrency} isn't configured.)`;
+        }
+        return {
+          handled: true,
+          answer: attachFreshnessNotice(qtyText, conn.capability, unavail, false),
+          cards: composeRecordsReply([rec], { ...plan, capability: conn.capability }).cards,
+          toolUsed: conn.id,
+          records: [rec],
+          sources: [{ label: conn.name, type: conn.type }],
+          unavailableSources: unavail,
+          freshnessStatus: unavail.length ? 'stale_backup' : 'current',
+          matched: true,
+          intent: asksBuy ? 'inventory' : 'product_price',
+          nextQueryState: {
+            ...prevState,
+            capability: conn.capability,
+            connectorId: conn.id,
+            selectedProduct: rec,
+            lastRecords: [rec]
+          }
+        };
+      }
       const hasAttr = Boolean(plan.color || plan.size);
       const baseReply = composeRecordsReply([rec], { ...plan, capability: conn.capability });
       const baseText = hasAttr

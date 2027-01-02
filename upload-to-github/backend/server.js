@@ -876,6 +876,10 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
         if (prevConnector) {
           try { await connectorRegistry.saveConnectorAsync(prevConnector); }
           catch (rbErr) { rollbackErrors.push(`connector rollback: ${rbErr.message}`); }
+        } else if (savedConnector && preparedSheet?.connectorId) {
+          // Clean up a newly created connector if a subsequent step failed after saving it
+          try { await connectorRegistry.deleteConnectorAsync(preparedSheet.connectorId); }
+          catch (rbErr) { rollbackErrors.push(`connector cleanup: ${rbErr.message}`); }
         }
         const statusMsg = rollbackErrors.length
           ? `Publish failed (${connErr.message}) and rollback encountered errors: ${rollbackErrors.join('; ')}`

@@ -1430,12 +1430,23 @@
             }
           } : {})
         };
-        await api(`/api/admin/configs/${encodeURIComponent(cfg.id)}/publish`, { method: 'POST', body: JSON.stringify(payload) });
+        const pubRes = await api(`/api/admin/configs/${encodeURIComponent(cfg.id)}/publish`, { method: 'POST', body: JSON.stringify(payload) });
+        const ruleWarnings = Array.isArray(pubRes?.ruleWarnings) ? pubRes.ruleWarnings : [];
+        const appliedRules = Array.isArray(pubRes?.appliedRules) ? pubRes.appliedRules : [];
+        if (ruleWarnings.length > 0) {
+          showToast(`Published with ${ruleWarnings.length} skipped rule warning(s) — please review below.`, 'err');
+        }
         resetWizDraftState();
         const sumRes = await api('/api/understanding/summary', { method: 'POST', body: JSON.stringify({ configId: cfg.id }) });
         const cl = (sumRes.summary?.checklist || []).map(c => `<span class="badge ${c.status === 'connected' ? 'ok' : (c.status === 'missing' ? 'warn' : '')}" style="margin:2px;">${esc(c.label)}: ${esc(c.status)}</span>`).join('');
+        const warnBox = ruleWarnings.length
+          ? `<div style="margin:8px 0;padding:10px 12px;border-radius:10px;border:1px solid #f59e0b;background:#fffbeb;color:#92400e;font-size:12.5px;"><strong>Action needed — skipped data rules:</strong><ul style="margin:4px 0 0 18px;">${ruleWarnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>`
+          : '';
+        const appliedBox = appliedRules.length
+          ? `<div style="margin:6px 0;font-size:12px;color:var(--ok,#065f46);"><strong>Applied rules (${appliedRules.length}):</strong> ${appliedRules.map(r => esc(r.interpretation || r.operator)).join(' · ')}</div>`
+          : '';
         const qs = (sumRes.summary?.suggestedQuestions || []).map(q => `<li>${esc(q)}</li>`).join('');
-        document.getElementById('wiz-readiness').innerHTML = `<div style="margin-bottom:8px;">${cl}</div>${qs ? `<div style="font-size:12.5px;color:var(--muted);"><strong>Try asking:</strong><ul style="margin:4px 0 0 18px;">${qs}</ul></div>` : ''}`;
+        document.getElementById('wiz-readiness').innerHTML = `${warnBox}${appliedBox}<div style="margin-bottom:8px;">${cl}</div>${qs ? `<div style="font-size:12.5px;color:var(--muted);"><strong>Try asking:</strong><ul style="margin:4px 0 0 18px;">${qs}</ul></div>` : ''}`;
         activeBiz = cfg.id;
         document.getElementById('wiz-snippet').textContent = `<script\n  src="${location.origin}/embed.js"\n  data-config="${cfg.id}"\n  async\n><\/script>`;
         setWizStep(5);

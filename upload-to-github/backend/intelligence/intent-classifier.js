@@ -40,9 +40,14 @@ function classifyIntent(message, options = {}) {
     }
   }
 
-  // Comparison
-  if (entities.asksCompare) {
+  // Comparison & comparative questions ("Compare X and Y", "Is X more expensive than Y?")
+  if (entities.asksCompare || entities.asksComparative) {
     return { intent: 'compare', confidence: 0.92, language, entities, isFollowUp: isFollowUpRefinement(raw) };
+  }
+
+  // Remaining-stock follow-up ("How many are left?")
+  if (entities.asksRemainingStock) {
+    return { intent: 'inventory', confidence: 0.93, language, entities, isFollowUp: true };
   }
 
   // Appointments / booking slots
@@ -95,11 +100,15 @@ function classifyIntent(message, options = {}) {
     return { intent: 'attribute_check', confidence: 0.88, language, entities, isFollowUp: entities.isAmbiguousRef };
   }
 
-  // Products / catalog / budget / sorting / SKU / brand / specs / ordinal
+  // Products / catalog / budget / sorting / SKU / brand / specs / ordinal / typed stock / quantity
   const wantsProducts = Boolean(entities.sku)
     || Boolean(entities.category)
     || Boolean(entities.brand)
     || entities.minRamGb != null
+    || entities.minStock != null
+    || entities.purchaseQuantity != null
+    || entities.minRating != null
+    || Boolean(entities.filterExpr)
     || Boolean(entities.asksBattery)
     || entities.ordinalRef !== null
     || Boolean(entities.asksReset)

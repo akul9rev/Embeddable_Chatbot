@@ -140,24 +140,66 @@ class PostgresConnector extends BaseConnector {
       where.push(`${quoteIdent(col)}::text ILIKE ${pushParam(`%${String(params.date).slice(0, 40)}%`)}`);
     }
 
-    if (params.maxPrice != null && params.maxPrice !== '') {
-      if (!this.priceColumn) throw new Error('UNSUPPORTED_FILTER: maxPrice');
-      const maxP = Number(params.maxPrice);
-      if (Number.isFinite(maxP)) {
-        const col = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
-        const op = params.maxPriceInclusive === false ? '<' : '<=';
-        where.push(`${quoteIdent(col)} ${op} ${pushParam(maxP)}`);
+    const compileFilterExpr = expr => {
+      if (!expr || typeof expr !== 'object') return null;
+      if (expr.operator === 'AND' && Array.isArray(expr.conditions)) {
+        const parts = expr.conditions.map(compileFilterExpr).filter(Boolean);
+        return parts.length ? `(${parts.join(' AND ')})` : null;
+      }
+      if (expr.operator === 'OR' && Array.isArray(expr.conditions)) {
+        const parts = expr.conditions.map(compileFilterExpr).filter(Boolean);
+        return parts.length ? `(${parts.join(' OR ')})` : null;
+      }
+      if (expr.operator === 'NOT' && expr.condition) {
+        const inner = compileFilterExpr(expr.condition);
+        return inner ? `(NOT ${inner})` : null;
+      }
+      const ops = new Set(['<', '<=', '>', '>=', '=', '!=']);
+      if (!ops.has(expr.operator)) return null;
+      const colName = expr.field === 'price' ? this.priceColumn : (expr.field === 'stock' ? this.stockColumn : '');
+      if (!colName) throw new Error(`UNSUPPORTED_FILTER: ${expr.field}`);
+      const col = assertSafeIdentifier(colName, this.allowedFields, `${expr.field}Column`);
+      const numVal = Number(expr.value);
+      if (!Number.isFinite(numVal)) return null;
+      return `${quoteIdent(col)} ${expr.operator} ${pushParam(numVal)}`;
+    };
+
+    if (params.filterExpr && typeof params.filterExpr === 'object') {
+      const exprSql = compileFilterExpr(params.filterExpr);
+      if (exprSql) where.push(exprSql);
+    } else {
+      if (params.maxPrice != null && params.maxPrice !== '') {
+        if (!this.priceColumn) throw new Error('UNSUPPORTED_FILTER: maxPrice');
+        const maxP = Number(params.maxPrice);
+        if (Number.isFinite(maxP)) {
+          const col = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
+          const op = params.maxPriceInclusive === false ? '<' : '<=';
+          where.push(`${quoteIdent(col)} ${op} ${pushParam(maxP)}`);
+        }
+      }
+
+      if (params.minPrice != null && params.minPrice !== '') {
+        if (!this.priceColumn) throw new Error('UNSUPPORTED_FILTER: minPrice');
+        const minP = Number(params.minPrice);
+        if (Number.isFinite(minP)) {
+          const col = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
+          const op = params.minPriceInclusive === false ? '>' : '>=';
+          where.push(`${quoteIdent(col)} ${op} ${pushParam(minP)}`);
+        }
       }
     }
 
-    if (params.minPrice != null && params.minPrice !== '') {
-      if (!this.priceColumn) throw new Error('UNSUPPORTED_FILTER: minPrice');
-      const minP = Number(params.minPrice);
-      if (Number.isFinite(minP)) {
-        const col = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
-        const op = params.minPriceInclusive === false ? '>' : '>=';
-        where.push(`${quoteIdent(col)} ${op} ${pushParam(minP)}`);
-      }
+    if (params.minStock != null && params.minStock !== '' && Number.isFinite(Number(params.minStock))) {
+      if (!this.stockColumn) throw new Error('UNSUPPORTED_FILTER: minStock');
+      const col = assertSafeIdentifier(this.stockColumn, this.allowedFields, 'stockColumn');
+      const op = params.minStockInclusive === false ? '>' : '>=';
+      where.push(`${quoteIdent(col)} ${op} ${pushParam(Number(params.minStock))}`);
+    }
+    if (params.maxStock != null && params.maxStock !== '' && Number.isFinite(Number(params.maxStock))) {
+      if (!this.stockColumn) throw new Error('UNSUPPORTED_FILTER: maxStock');
+      const col = assertSafeIdentifier(this.stockColumn, this.allowedFields, 'stockColumn');
+      const op = params.maxStockInclusive === false ? '<' : '<=';
+      where.push(`${quoteIdent(col)} ${op} ${pushParam(Number(params.maxStock))}`);
     }
 
     // Availability status filter ('in_stock' | 'out_of_stock' | 'preorder' | 'any')

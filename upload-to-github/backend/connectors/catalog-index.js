@@ -194,9 +194,10 @@ class CatalogIndex {
 
     const sets = [];
 
-    // 2. O(log n) sorted price-range narrowing
-    const hasMin = params.minPrice !== null && params.minPrice !== undefined && params.minPrice !== '' && Number.isFinite(Number(params.minPrice));
-    const hasMax = params.maxPrice !== null && params.maxPrice !== undefined && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice));
+    // 2. O(log n) sorted price-range narrowing (skip single range when logical OR/NOT filterExpr is active!)
+    const hasFilterExpr = Boolean(params.filterExpr && typeof params.filterExpr === 'object');
+    const hasMin = !hasFilterExpr && params.minPrice !== null && params.minPrice !== undefined && params.minPrice !== '' && Number.isFinite(Number(params.minPrice));
+    const hasMax = !hasFilterExpr && params.maxPrice !== null && params.maxPrice !== undefined && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice));
     if ((hasMin || hasMax) && this.sortedPrices.length > 0) {
       const lo = hasMin
         ? (params.minPriceInclusive === false ? upperBound(this.sortedPrices, Number(params.minPrice)) : lowerBound(this.sortedPrices, Number(params.minPrice)))

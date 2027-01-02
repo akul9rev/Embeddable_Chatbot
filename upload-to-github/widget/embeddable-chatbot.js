@@ -214,6 +214,19 @@
     } catch {}
   }
 
+  function computeIdentityScope(customerToken) {
+    const tok = String(customerToken || '').trim();
+    if (!tok) return 'anon';
+    // Non-reversible short FNV-1a fingerprint so distinct customers never share
+    // localStorage message history or session IDs on shared devices!
+    let h = 2166136261;
+    for (let i = 0; i < tok.length; i += 1) {
+      h ^= tok.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return 'cust_' + (h >>> 0).toString(36);
+  }
+
   class EmbeddableChatbot {
     constructor(config = {}) {
       const merged = { ...DEFAULT_CONFIG, ...config };
@@ -228,7 +241,7 @@
       this.unreadCount = 0;
       this.messages = [];
       this.lastFailedMessage = null;
-      this.storagePrefix = `ec_v3_${this.config.configId}`;
+      this.storagePrefix = `ec_v3_${this.config.configId}_${computeIdentityScope(this.config.customerToken)}`;
       this.sessionId = this.loadOrCreateSessionId();
 
       this.boundOutsideClick = this.handleOutsideClick.bind(this);
@@ -1429,21 +1442,27 @@
     updateConfig(newConfig = {}) {
       const prevConfigId = this.config.configId;
       const prevToken = this.config.customerToken || '';
+      const prevPrefix = this.storagePrefix;
       this.config = this.normalizeConfig({ ...this.config, ...newConfig });
-      this.storagePrefix = `ec_v3_${this.config.configId}`;
+      this.storagePrefix = `ec_v3_${this.config.configId}_${computeIdentityScope(this.config.customerToken)}`;
       this.applyThemeVariables();
       if (this.chatWindow) this.chatWindow.setAttribute('aria-label', this.config.title);
       const tokenChanged = (this.config.customerToken || '') !== prevToken;
-      if (this.config.configId !== prevConfigId || tokenChanged) {
+      if (this.config.configId !== prevConfigId || tokenChanged || this.storagePrefix !== prevPrefix) {
         this.stopGenerating();
         if (this.activePanel) this.togglePanel(null);
         this.unreadCount = 0;
         this.updateBadge();
         this.lastFailedMessage = null;
+        // On logout (token cleared), wipe prior customer's cached local history!
+        if (tokenChanged && !this.config.customerToken) {
+          safeStorageRemove(`${prevPrefix}_messages`);
+          safeStorageRemove(`${prevPrefix}_session`);
+        }
         this.messages = [];
         this.messagesEl.innerHTML = '';
         this.sessionId = this.loadOrCreateSessionId();
-        this.addWelcomeMessage();
+        this.restoreOrWelcome();
       }
     }
 

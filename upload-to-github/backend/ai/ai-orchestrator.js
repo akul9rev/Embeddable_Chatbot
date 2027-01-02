@@ -98,6 +98,7 @@ class AiOrchestrator {
     const agentContext = {
       verifiedCustomerId,
       configId,
+      defaultCurrency: config?.currency || 'INR',
       conversationState: state,
       lastQueryState: state
     };

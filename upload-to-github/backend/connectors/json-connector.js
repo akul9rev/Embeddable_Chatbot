@@ -180,8 +180,91 @@ function isInStockRecord(r) {
   return getRecordAvailabilityStatus(r) === 'in_stock' || getRecordAvailabilityStatus(r) === 'unknown';
 }
 
+function getNumericStockOrNull(r) {
+  if (!r || typeof r !== 'object') return null;
+  const parseQty = val => {
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (typeof val === 'string' && /^-?\d+(?:\.\d+)?$/.test(val.trim())) {
+      const n = Number(val.trim());
+      if (Number.isFinite(n)) return n;
+    }
+    return null;
+  };
+  const s = parseQty(r.stock);
+  if (s !== null) return s;
+  return parseQty(r.quantity);
+}
+
+function getRecordCurrency(r, defaultCurrency = 'INR') {
+  const c = String(r?.currency || '').trim().toUpperCase();
+  if (['INR', 'USD', 'EUR', 'GBP', 'AUD', 'CAD', 'AED'].includes(c)) return c;
+  // Infer from price symbol if explicit currency field is missing
+  const pStr = String(r?.price ?? '');
+  if (pStr.includes('$') || /\busd\b/i.test(pStr)) return 'USD';
+  if (pStr.includes('€') || /\beur\b/i.test(pStr)) return 'EUR';
+  if (pStr.includes('£') || /\bgbp\b/i.test(pStr)) return 'GBP';
+  if (pStr.includes('₹') || /\binr\b|\brs\.?\b/i.test(pStr)) return 'INR';
+  return String(defaultCurrency || 'INR').toUpperCase();
+}
+
+/**
+ * Evaluates a validated logical filter AST (`AND` / `OR` / `NOT` / leaf)
+ * against a single record. Used for disjoint ranges like "under 500 or above 950".
+ */
+function evaluateFilterExpr(rec, expr, defaultCurrency = 'INR') {
+  if (!expr || typeof expr !== 'object') return true;
+  if (expr.operator === 'AND' && Array.isArray(expr.conditions)) {
+    return expr.conditions.every(c => evaluateFilterExpr(rec, c, defaultCurrency));
+  }
+  if (expr.operator === 'OR' && Array.isArray(expr.conditions)) {
+    return expr.conditions.some(c => evaluateFilterExpr(rec, c, defaultCurrency));
+  }
+  if (expr.operator === 'NOT' && expr.condition) {
+    return !evaluateFilterExpr(rec, expr.condition, defaultCurrency);
+  }
+  const field = String(expr.field || '');
+  let actual = null;
+  if (field === 'price') {
+    if (expr.currency && getRecordCurrency(rec, defaultCurrency) !== String(expr.currency).toUpperCase()) {
+      return false;
+    }
+    actual = parsePriceValue(rec.price);
+  } else if (field === 'stock') {
+    actual = getNumericStockOrNull(rec);
+  } else if (field === 'rating') {
+    actual = rec.rating != null && String(rec.rating).trim() !== '' ? Number(rec.rating) : null;
+  } else if (field === 'discountPct') {
+    actual = rec.discountPct != null ? Number(rec.discountPct) : null;
+  } else {
+    actual = rec[field];
+  }
+  if (actual === null || actual === undefined || (typeof actual === 'number' && !Number.isFinite(actual))) {
+    return false;
+  }
+  const target = expr.value;
+  switch (expr.operator) {
+    case '<': return Number(actual) < Number(target);
+    case '<=': return Number(actual) <= Number(target);
+    case '>': return Number(actual) > Number(target);
+    case '>=': return Number(actual) >= Number(target);
+    case '=': return String(actual).toLowerCase() === String(target).toLowerCase();
+    case '!=': return String(actual).toLowerCase() !== String(target).toLowerCase();
+    default: return true;
+  }
+}
+
+function getDistinctCurrencies(records = [], defaultCurrency = 'INR') {
+  const set = new Set();
+  for (const r of records) {
+    if (parsePriceValue(r?.price) === null) continue;
+    set.add(getRecordCurrency(r, defaultCurrency));
+  }
+  return [...set];
+}
+
 function filterRecords(records, params = {}, connector, context = {}) {
   let rows = records.slice();
+  const defaultCur = String(context.defaultCurrency || connector.defaultCurrency || 'INR').toUpperCase();
 
   // Strict customer-level isolation for authenticated connectors
   if (connector.requiresCustomerAuth) {
@@ -293,12 +376,49 @@ function filterRecords(records, params = {}, connector, context = {}) {
     rows = rows.filter(r => String(r.date || r.day || '').toLowerCase().includes(dateStr));
   }
 
-  // Budget / price range filters (shared exact/inclusive semantics)
-  if (params.maxPrice !== null && params.maxPrice !== undefined && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice))) {
-    rows = rows.filter(r => matchesPriceBounds(r.price, { maxPrice: params.maxPrice, maxPriceInclusive: params.maxPriceInclusive !== false }));
+  // Explicit typed stock quantity filters (e.g. "at least 4 units in stock")
+  if (params.minStock !== null && params.minStock !== undefined && params.minStock !== '' && Number.isFinite(Number(params.minStock))) {
+    const minS = Number(params.minStock);
+    rows = rows.filter(r => {
+      const s = getNumericStockOrNull(r);
+      return s !== null && (params.minStockInclusive === false ? s > minS : s >= minS);
+    });
   }
-  if (params.minPrice !== null && params.minPrice !== undefined && params.minPrice !== '' && Number.isFinite(Number(params.minPrice))) {
-    rows = rows.filter(r => matchesPriceBounds(r.price, { minPrice: params.minPrice, minPriceInclusive: params.minPriceInclusive !== false }));
+  if (params.maxStock !== null && params.maxStock !== undefined && params.maxStock !== '' && Number.isFinite(Number(params.maxStock))) {
+    const maxS = Number(params.maxStock);
+    rows = rows.filter(r => {
+      const s = getNumericStockOrNull(r);
+      return s !== null && (params.maxStockInclusive === false ? s < maxS : s <= maxS);
+    });
+  }
+
+  // Minimum rating filter (e.g. "above 4 stars")
+  if (params.minRating !== null && params.minRating !== undefined && params.minRating !== '' && Number.isFinite(Number(params.minRating))) {
+    const minR = Number(params.minRating);
+    rows = rows.filter(r => {
+      const rv = r.rating != null && String(r.rating).trim() !== '' ? Number(r.rating) : NaN;
+      return Number.isFinite(rv) && (params.minRatingInclusive === false ? rv > minR : rv >= minR);
+    });
+  }
+
+  // Logical expression filter (supports AND / OR / NOT, e.g. "under 500 or above 950")
+  if (params.filterExpr && typeof params.filterExpr === 'object') {
+    rows = rows.filter(r => evaluateFilterExpr(r, params.filterExpr, defaultCur));
+  } else {
+    // Currency-aware budget / price range filters: NEVER compare raw numbers across currencies!
+    const hasMax = params.maxPrice !== null && params.maxPrice !== undefined && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice));
+    const hasMin = params.minPrice !== null && params.minPrice !== undefined && params.minPrice !== '' && Number.isFinite(Number(params.minPrice));
+    const enforceCurrency = Boolean((hasMax || hasMin) && params.currencyExplicit && params.currency);
+    const targetCurrency = enforceCurrency ? String(params.currency).toUpperCase() : null;
+    if (enforceCurrency) {
+      rows = rows.filter(r => getRecordCurrency(r, defaultCur) === targetCurrency);
+    }
+    if (hasMax) {
+      rows = rows.filter(r => matchesPriceBounds(r.price, { maxPrice: params.maxPrice, maxPriceInclusive: params.maxPriceInclusive !== false }));
+    }
+    if (hasMin) {
+      rows = rows.filter(r => matchesPriceBounds(r.price, { minPrice: params.minPrice, minPriceInclusive: params.minPriceInclusive !== false }));
+    }
   }
 
   // Explicit availabilityStatus filter: 'in_stock' | 'out_of_stock' | 'preorder' | 'unknown' | 'any'
@@ -353,10 +473,16 @@ function filterRecords(records, params = {}, connector, context = {}) {
   }
 
   // Deterministic sorting (cheapest, most expensive, highest rated)
-  if (params.sortBy === 'price_asc') {
-    rows = rows.slice().sort((a, b) => (parsePriceValue(a.price) ?? Infinity) - (parsePriceValue(b.price) ?? Infinity));
-  } else if (params.sortBy === 'price_desc') {
-    rows = rows.slice().sort((a, b) => (parsePriceValue(b.price) ?? -Infinity) - (parsePriceValue(a.price) ?? -Infinity));
+  // Guard: NEVER silently sort mixed currencies by raw numeric value!
+  const priceSortCurrencies = (params.sortBy === 'price_asc' || params.sortBy === 'price_desc')
+    ? getDistinctCurrencies(rows, defaultCur)
+    : [];
+  if ((params.sortBy === 'price_asc' || params.sortBy === 'price_desc') && priceSortCurrencies.length <= 1) {
+    if (params.sortBy === 'price_asc') {
+      rows = rows.slice().sort((a, b) => (parsePriceValue(a.price) ?? Infinity) - (parsePriceValue(b.price) ?? Infinity));
+    } else {
+      rows = rows.slice().sort((a, b) => (parsePriceValue(b.price) ?? -Infinity) - (parsePriceValue(a.price) ?? -Infinity));
+    }
   } else if (params.sortBy === 'rating_desc') {
     rows = rows.slice().sort((a, b) => (Number(b.rating) || 0) - (Number(a.rating) || 0));
   } else if (params.sortBy === 'battery_desc') {
@@ -480,6 +606,10 @@ module.exports = {
   parsePriceValue,
   matchesPriceBounds,
   matchesExcludedEntityName,
+  evaluateFilterExpr,
+  getRecordCurrency,
+  getDistinctCurrencies,
+  getNumericStockOrNull,
   singularize,
   extractProductTypeTokens,
   getRecordAvailabilityStatus,
