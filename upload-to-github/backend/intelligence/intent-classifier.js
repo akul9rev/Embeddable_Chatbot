@@ -9,10 +9,10 @@ const { detectLanguage } = require('../fallback-engine');
 const { extractEntities } = require('./entity-extractor');
 
 const POLICY_PATTERNS = [
-  ['hours', /\b(opening\s+hours?|business\s+hours?|store\s+hours?|open\s+(?:today|tomorrow|on|now|sunday|monday)|close[ds]?|timing|timings|samay|kab\s+khul|kab\s+band|sunday\s+ko\s+open)\b/i],
-  ['shipping', /\b(shipping|ship|deliver|delivery|dispatch|courier|international\s+shipping|free\s+shipping|delivery\s+charges?|kitne\s+din|bhejte)\b/i],
+  ['hours', /\b(opening\s+hours?|business\s+hours?|store\s+hours?|open\s+(?:today|tomorrow|on|now|sunday|monday)|when\s+(?:do\s+you|are\s+you)\s+(?:open|close)|timing|timings|samay|kab\s+khul|kab\s+band|sunday\s+ko\s+open)\b|\b(?:store|shop|office|restaurant|clinic|you)\s+(?:is\s+|are\s+)?closed?\b|\bclosed?\s+(?:today|tomorrow|on|now|sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/i],
+  ['shipping', /\b(shipping\s+(?:policy|info|rates?|costs?|time|days|charges?)|deliver(?:y|s)?\s+(?:policy|time|days|charges?|info)|dispatch|courier|international\s+shipping|delivery\s+charges?|kitne\s+din|bhejte)\b|^(?:do\s+you\s+(?:ship|deliver)|how\s+(?:long|much)\s+(?:does\s+|is\s+)?(?:shipping|delivery))\b|\bfree\s+shipping\s*\??$/i],
   ['returns', /\b(return|returns|refund|refunds|exchange|money\s+back|wapas|cancel\s+order|cancellation)\b/i],
-  ['location', /\b(where\s+are\s+you|location|address|located|city|directions?|pata|kahan\s+hai|office\s+address)\b/i],
+  ['location', /\b(where\s+are\s+you|location|address|located|directions?|pata|kahan\s+hai|office\s+address)\b/i],
   ['contact', /\b(contact\s+email|email\s+address|phone\s+number|call\s+you|reach\s+you|whatsapp|support\s+email|contact\s+info|contact\s+details)\b/i],
   ['handoff', /\b(talk\s+to\s+(?:a\s+)?(?:human|person|agent|team|someone)|speak\s+(?:to|with)\s+(?:a\s+)?(?:human|person|agent|someone)|human\s+support|real\s+person|call\s+back|quote|quotation|mujhe\s+kisi\s+se\s+baat|baat\s+karni\s+hai)\b/i]
 ];
@@ -52,15 +52,18 @@ function classifyIntent(message, options = {}) {
     return { intent: 'appointments', confidence: 0.92, language, entities, isFollowUp: false };
   }
 
-  // Docs / technical documentation / PDF RAG
-  if (/\b(doc|docs|documentation|guide|manual|webhook|webhooks|api|sdk|rate\s+limit|rate\s+limits|inbox\s+routing|data\s+export|configure|setup|install|pdf)\b/i.test(lower)) {
+  // Docs / technical documentation / PDF RAG (don't hijack shopping queries like "manual coffee grinder")
+  const hasShoppingSignal = Boolean(entities.category || entities.maxPrice !== null || entities.minPrice !== null || /\b(buy|price|cost|shop|grinder|treadmill|lamps?|shoes?|jackets?)\b/i.test(lower));
+  if (/\b(doc|docs|documentation|guide|webhook|webhooks|api|sdk|rate\s+limit|rate\s+limits|inbox\s+routing|data\s+export|configure|setup|pdf)\b/i.test(lower) || (!hasShoppingSignal && /\b(manual|install)\b/i.test(lower))) {
     return { intent: 'docs_rag', confidence: 0.9, language, entities, isFollowUp: false };
   }
 
-  // Menu / restaurant / dietary (includes menu categories even without the word "menu")
+  // Menu / restaurant / dietary (avoid hijacking non-food hardware like "coffee grinder" / "coffee table")
   const MENU_CATEGORIES = new Set(['mains', 'starters', 'drinks', 'desserts']);
+  const isCoffeeHardware = /\bcoffee\s+(?:grinder|maker|machine|table|mug|cup|press|pot|scale|filter|kettle)s?\b/i.test(lower);
+  const cleanedForMenu = isCoffeeHardware ? lower.replace(/\bcoffee\s+\w+/gi, ' ') : lower;
   const wantsMenu = MENU_CATEGORIES.has(entities.category)
-    || /\b(menu|dish|dishes|eat|food|vegan|vegetarian|veg|non[- ]?veg|gluten|curry|coffee|chai|starter|starters|main|mains|dessert|desserts|kulcha|khana|biryani|paneer)\b/i.test(lower)
+    || /\b(menu|dish|dishes|eat|food|vegan|vegetarian|veg|non[- ]?veg|gluten|curry|coffee|chai|starter|starters|main|mains|dessert|desserts|kulcha|khana|biryani|paneer)\b/i.test(cleanedForMenu)
     || Boolean(entities.dietary);
   if (wantsMenu) {
     return { intent: 'menu', confidence: 0.92, language, entities, isFollowUp: isFollowUpRefinement(raw) };
@@ -108,8 +111,8 @@ function classifyIntent(message, options = {}) {
 
   if (wantsProducts) {
     let intent = 'product_search';
-    if (entities.asksPrice && !entities.maxPrice && !entities.minPrice && !entities.sortBy) intent = 'product_price';
-    else if (entities.asksStock && !entities.asksInStockOnly && !entities.maxPrice && !entities.minPrice) intent = 'inventory';
+    if (entities.asksPrice && entities.maxPrice === null && entities.minPrice === null && !entities.sortBy) intent = 'product_price';
+    else if (entities.asksStock && !entities.asksInStockOnly && entities.maxPrice === null && entities.minPrice === null) intent = 'inventory';
     return { intent, confidence: 0.88, language, entities, isFollowUp: false };
   }
 

@@ -79,6 +79,10 @@ function splitIntoChunks(text, sourceLabel = 'Document', { version = '1' } = {})
   return chunks;
 }
 
+function escapeDocRe(s) {
+  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function rankChunks(chunks, query, topK = 3) {
   const tokens = tokenizeSimple(query).filter(t => !DOC_STOP_WORDS.has(t));
   if (!tokens.length || !chunks.length) return [];
@@ -89,17 +93,26 @@ function rankChunks(chunks, query, topK = 3) {
     let score = 0;
     let hits = 0;
     for (const t of tokens) {
-      if (headHay.includes(t)) {
+      const wordRe = new RegExp(`(?:^|[^a-z0-9])${escapeDocRe(t)}(?:$|[^a-z0-9])`, 'gi');
+      const headRe = new RegExp(`(?:^|[^a-z0-9])${escapeDocRe(t)}(?:$|[^a-z0-9])`, 'i');
+      if (headRe.test(headHay)) {
         score += 4.0;
         hits += 1;
-      } else if (hay.includes(t)) {
-        // Count bounded term frequency (BM25-lite saturation)
-        const freq = Math.min(3, hay.split(t).length - 1);
-        score += 1.5 + (freq - 1) * 0.6;
-        hits += 1;
-      } else if (t.length >= 5 && hay.includes(t.slice(0, 5))) {
-        score += 0.9;
-        hits += 1;
+      } else {
+        const matches = hay.match(wordRe);
+        if (matches && matches.length > 0) {
+          // Count bounded term frequency (BM25-lite saturation) on WHOLE word boundaries
+          // so "ram" never matches "program" or "diagram"!
+          const freq = Math.min(3, matches.length);
+          score += 1.5 + (freq - 1) * 0.6;
+          hits += 1;
+        } else if (t.length >= 5) {
+          const stemRe = new RegExp(`(?:^|[^a-z0-9])${escapeDocRe(t.slice(0, 5))}`, 'i');
+          if (stemRe.test(hay)) {
+            score += 0.9;
+            hits += 1;
+          }
+        }
       }
     }
     return { ...ch, score, hits };

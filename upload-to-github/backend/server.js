@@ -262,8 +262,8 @@ function csvCell(value) {
   return `"${neutralized.replace(/"/g, '""')}"`;
 }
 
-async function resolveEffectiveConfig(configId, body) {
-  const base = await storage.getWidgetConfig(configId, { includeDraft: Boolean(body?.previewDraft) });
+async function resolveEffectiveConfig(configId, body, allowDraft = false) {
+  const base = await storage.getWidgetConfig(configId, { includeDraft: Boolean(allowDraft && body?.previewDraft) });
   if (body?.context && typeof body.context === 'object' && typeof body.context.businessName === 'string') {
     const safeName = body.context.businessName.trim().slice(0, 80);
     if (safeName) return { ...base, businessName: safeName };
@@ -271,9 +271,47 @@ async function resolveEffectiveConfig(configId, body) {
   return base;
 }
 
+function canPreviewDraft(req, configId) {
+  if (!req.body?.previewDraft) return false;
+  const authHeader = req.get('Authorization') || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const provided = (req.get('X-Admin-Key') || bearer || '').trim();
+  if (!provided) return false;
+  const globalKey = (process.env.ADMIN_API_KEY || '').trim();
+  if (globalKey && provided.length === globalKey.length) {
+    try {
+      if (crypto.timingSafeEqual(Buffer.from(globalKey), Buffer.from(provided))) return true;
+    } catch {}
+  }
+  try {
+    const bizKeys = JSON.parse(process.env.BUSINESS_API_KEYS || '{}');
+    const expected = bizKeys && typeof bizKeys === 'object' ? bizKeys[String(configId).toLowerCase()] : null;
+    if (typeof expected === 'string' && expected.length === provided.length) {
+      if (crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(provided))) return true;
+    }
+  } catch {}
+  return false;
+}
+
+function invalidateConfigCaches(configId) {
+  const cid = sanitizeConfigId(configId);
+  hybridRetriever.queryCache.invalidatePrefix(`${cid}::`);
+  for (const s of chatSessions.values()) {
+    if (s.configId === cid) {
+      s.conversationState = null;
+      s.lastQueryState = null;
+    }
+  }
+}
+
 async function recordChatOutcome({ config, session, message, replyText, matched, isAI, source }) {
   const nowIso = new Date().toISOString();
   session.messages.push({ role: 'assistant', content: replyText, timestamp: nowIso });
+  // Enforce bounded conversation history (MAX_HISTORY_TURNS user+assistant pairs)
+  const maxMsgs = MAX_HISTORY_TURNS * 2;
+  if (session.messages.length > maxMsgs) {
+    session.messages = session.messages.slice(-maxMsgs);
+  }
   session.lastActivity = nowIso;
   session.lastActivityMs = Date.now();
 
@@ -370,7 +408,8 @@ app.post('/api/chat', chatRateLimit, async (req, res) => {
   }
 
   const { message, configId, sessionId, pageContext } = validated;
-  const config = await resolveEffectiveConfig(configId, req.body);
+  const allowDraft = canPreviewDraft(req, configId);
+  const config = await resolveEffectiveConfig(configId, req.body, allowDraft);
   const session = getOrCreateSession(sessionId, config.id);
   const priorHistory = [...session.messages];
   const connectors = connectorRegistry.getConnectorsForConfig(config.id, { enabledOnly: true });
@@ -415,6 +454,9 @@ app.post('/api/chat', chatRateLimit, async (req, res) => {
     confidence: result.confidence || null,
     avoidedCloudCall: Boolean(result.avoidedCloudCall),
     cached: Boolean(result.cached),
+    countIsExact: result.countIsExact,
+    freshnessStatus: result.freshnessStatus || 'current',
+    unavailableSources: result.unavailableSources || [],
     latencyMs: result.latencyMs,
     sources: result.sources || [],
     offerLead: Boolean(result.offerLead),
@@ -429,7 +471,8 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
   }
 
   const { message, configId, sessionId, pageContext } = validated;
-  const config = await resolveEffectiveConfig(configId, req.body);
+  const allowDraft = canPreviewDraft(req, configId);
+  const config = await resolveEffectiveConfig(configId, req.body, allowDraft);
   const session = getOrCreateSession(sessionId, config.id);
   const priorHistory = [...session.messages];
   const connectors = connectorRegistry.getConnectorsForConfig(config.id, { enabledOnly: true });
@@ -521,6 +564,9 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
     sources: result.sources || [],
     offerLead: Boolean(result.offerLead),
     avoidedCloudCall: Boolean(result.avoidedCloudCall),
+    countIsExact: result.countIsExact,
+    freshnessStatus: result.freshnessStatus || 'current',
+    unavailableSources: result.unavailableSources || [],
     latencyMs: result.latencyMs,
     response: result.response
   });
@@ -547,17 +593,9 @@ app.get('/api/chat/history/:sessionId', (req, res) => {
 app.delete('/api/chat/history/:sessionId', (req, res) => {
   const sessionId = String(req.params.sessionId || '').trim();
   const configId = sanitizeConfigId(req.query.configId || 'default');
-  let cleared = chatSessions.delete(sessionMapKey(configId, sessionId));
-  if (!cleared) {
-    // Also check if called without configId query parameter
-    for (const key of [...chatSessions.keys()]) {
-      if (key.endsWith(`::${sessionId}`)) {
-        chatSessions.delete(key);
-        cleared = true;
-      }
-    }
-  }
-  return res.json({ success: true, cleared, sessionId });
+  // Strictly scoped to requested configId (never delete another tenant's session!)
+  const cleared = chatSessions.delete(sessionMapKey(configId, sessionId));
+  return res.json({ success: true, cleared, sessionId, configId });
 });
 
 app.post('/api/leads', rateLimit, async (req, res, next) => {
@@ -570,7 +608,7 @@ app.post('/api/leads', rateLimit, async (req, res, next) => {
     const sessionId = sanitizeSessionId(req.body?.sessionId);
     const configId = sanitizeConfigId(req.body?.configId || 'default');
     const pageUrl = typeof req.body?.pageUrl === 'string' ? req.body.pageUrl.trim().slice(0, 300) : '';
-    const consentGiven = req.body?.consentGiven !== false;
+    const consentGiven = req.body?.consentGiven === undefined ? true : req.body.consentGiven === true;
 
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return res.status(400).json({ success: false, error: 'Please enter a valid email address.' });
@@ -829,9 +867,11 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
             await storage.deleteWidgetConfig(configId);
           }
         } catch (rbErr) { rollbackErrors.push(`config rollback: ${rbErr.message}`); }
-        if (preparedSheet.appliedRules.length > 0 && prevProfile) {
-          try { await profileStore.saveAsync(configId, prevProfile, 'Rollback after failed publish'); }
-          catch (rbErr) { rollbackErrors.push(`profile rollback: ${rbErr.message}`); }
+        if (preparedSheet.appliedRules.length > 0) {
+          try {
+            if (prevProfile) await profileStore.saveAsync(configId, prevProfile, 'Rollback after failed publish');
+            else await profileStore.deleteAsync(configId);
+          } catch (rbErr) { rollbackErrors.push(`profile rollback: ${rbErr.message}`); }
         }
         if (prevConnector) {
           try { await connectorRegistry.saveConnectorAsync(prevConnector); }
@@ -843,6 +883,8 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
         return res.status(500).json({ success: false, rollbackComplete: rollbackErrors.length === 0, error: statusMsg });
       }
     }
+
+    invalidateConfigCaches(configId);
 
     res.json({
       success: true,
@@ -862,6 +904,7 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
 app.post('/api/admin/configs/:configId/rollback', authenticateAdmin, requireConfigScope(req => req.params.configId), async (req, res) => {
   try {
     const rolled = await storage.rollbackWidgetConfig(req.params.configId, req.body?.version);
+    invalidateConfigCaches(req.params.configId);
     res.json({ success: true, version: rolled.version, published: rolled });
   } catch (error) {
     res.status(400).json({ success: false, error: error.message });
@@ -985,7 +1028,7 @@ app.get('/api/admin/conversations', authenticateAdmin, async (req, res, next) =>
 
 app.patch('/api/admin/conversations/:sessionId', authenticateAdmin, async (req, res, next) => {
   try {
-    const updated = await storage.setConversationResolved(req.params.sessionId, Boolean(req.body?.resolved));
+    const updated = await storage.setConversationResolved(req.params.sessionId, Boolean(req.body?.resolved), req.auth.allowedConfigIds);
     if (!updated) return res.status(404).json({ success: false, error: 'Conversation not found.' });
     res.json({ success: true, ...updated });
   } catch (error) {
@@ -995,7 +1038,7 @@ app.patch('/api/admin/conversations/:sessionId', authenticateAdmin, async (req, 
 
 app.delete('/api/admin/conversations/:sessionId', authenticateAdmin, async (req, res, next) => {
   try {
-    const deleted = await storage.deleteConversation(req.params.sessionId);
+    const deleted = await storage.deleteConversation(req.params.sessionId, req.auth.allowedConfigIds);
     if (!deleted) return res.status(404).json({ success: false, error: 'Conversation not found.' });
     res.json({ success: true, deleted: true });
   } catch (error) {
@@ -1046,6 +1089,7 @@ app.post('/api/admin/unanswered/:id/approve', authenticateAdmin, async (req, res
       { ...current, knowledgeBase: { ...current.knowledgeBase, faqs: nextFaqs } },
       `Added approved FAQ: ${question.slice(0, 60)}`
     );
+    invalidateConfigCaches(item.configId);
     await storage.markUnansweredStatus(item.id, 'answered');
 
     res.json({ success: true, version: published.version, faqAdded: { question, answer } });
@@ -1425,6 +1469,7 @@ app.get('/api/admin/install-check', authenticateAdmin, async (req, res, next) =>
 app.put('/api/widget/config/:configId', authenticateAdmin, requireConfigScope(req => req.params.configId), async (req, res) => {
   try {
     const saved = await storage.saveWidgetConfig(req.params.configId, req.body || {});
+    invalidateConfigCaches(req.params.configId);
     res.json({ success: true, configId: saved.id, storage: storage.mode, config: toPublicWidgetConfig(saved) });
   } catch (error) {
     res.status(400).json({ success: false, error: error.message });

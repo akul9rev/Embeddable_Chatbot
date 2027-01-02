@@ -12,9 +12,24 @@ const { extractProductTypeTokens } = require('../connectors/json-connector');
 
 function formatMoney(value, currency = 'INR') {
   if (value === null || value === undefined || value === '' || !Number.isFinite(Number(value))) return '';
+  const code = String(currency || 'INR').toUpperCase();
   const symMap = { USD: '$', EUR: '€', GBP: '£', INR: '₹' };
-  const sym = symMap[String(currency || 'INR').toUpperCase()] || '₹';
-  return `${sym}${Number(value).toLocaleString(currency === 'USD' ? 'en-US' : 'en-IN')}`;
+  const sym = symMap[code] || '₹';
+  const locale = code === 'INR' ? 'en-IN' : (code === 'GBP' || code === 'EUR' ? 'en-GB' : 'en-US');
+  return `${sym}${Number(value).toLocaleString(locale)}`;
+}
+
+function getStockNumber(r) {
+  if (!r || typeof r !== 'object') return null;
+  if (typeof r.stock === 'number' && Number.isFinite(r.stock)) return r.stock;
+  if (typeof r.stock === 'string' && /^-?\d+(?:\.\d+)?$/.test(r.stock.trim())) return Number(r.stock.trim());
+  return null;
+}
+
+function isRecordUnavailable(r) {
+  const num = getStockNumber(r);
+  if (num !== null) return num <= 0;
+  return r?.available === false || r?.inStock === false;
 }
 
 function isHinglishOrHindi(lang) {
@@ -26,14 +41,15 @@ function buildProductCards(records = []) {
     .filter(r => r && (r.name || r.dish) && !r.excerpt && !r.orderId)
     .slice(0, 5)
     .map(r => {
-      const stockText = typeof r.stock === 'number'
-        ? (r.stock > 0 ? `In stock (${r.stock} left)` : 'Out of stock')
-        : (r.available === true ? 'Available' : (r.available === false ? 'Unavailable' : ''));
+      const stockNum = getStockNumber(r);
+      const stockText = stockNum !== null
+        ? (stockNum > 0 ? `In stock (${stockNum} left)` : 'Out of stock')
+        : (r.available === true || r.inStock === true ? 'Available' : (isRecordUnavailable(r) ? 'Unavailable' : ''));
       const card = {
         title: String(r.name || r.dish),
         price: formatMoney(r.price, r.currency),
         availability: stockText,
-        available: typeof r.stock === 'number' ? r.stock > 0 : (r.available !== false),
+        available: stockNum !== null ? stockNum > 0 : !isRecordUnavailable(r),
         description: r.description ? String(r.description).slice(0, 140) : '',
         category: r.category ? String(r.category) : '',
         dietary: r.dietary ? String(r.dietary) : ''
@@ -51,10 +67,11 @@ function describeSingleProductNatural(r, lang = 'en') {
   const price = formatMoney(r.price, r.currency);
   const parts = [];
 
+  const stockNum = getStockNumber(r);
   if (isHinglishOrHindi(lang)) {
-    const stockTxt = typeof r.stock === 'number'
-      ? (r.stock > 0 ? `abhi stock mein hai (${r.stock} left)` : 'abhi out of stock hai')
-      : (r.available === false ? 'abhi available nahi hai' : 'available hai');
+    const stockTxt = stockNum !== null
+      ? (stockNum > 0 ? `abhi stock mein hai (${stockNum} left)` : 'abhi out of stock hai')
+      : (isRecordUnavailable(r) ? 'abhi available nahi hai' : 'available hai');
     parts.push(`**${name}**${price ? ` ki price **${price}** hai aur yeh` : ''} ${stockTxt}.`);
     if (r.description) parts.push(r.description);
     if (Array.isArray(r.sizes) && r.sizes.length) parts.push(`Available sizes: ${r.sizes.join(', ')}.`);
@@ -63,11 +80,11 @@ function describeSingleProductNatural(r, lang = 'en') {
   }
 
   let stockClause = '';
-  if (typeof r.stock === 'number') {
-    stockClause = r.stock > 0 ? ` and currently in stock (${r.stock} left)` : ' and currently **out of stock**';
-  } else if (r.available === true) {
+  if (stockNum !== null) {
+    stockClause = stockNum > 0 ? ` and currently in stock (${stockNum} left)` : ' and currently **out of stock**';
+  } else if (r.available === true || r.inStock === true) {
     stockClause = ' and currently available';
-  } else if (r.available === false) {
+  } else if (isRecordUnavailable(r)) {
     stockClause = ' and currently **unavailable**';
   }
 
@@ -100,8 +117,9 @@ function describeRecordLine(r) {
   if (price) meta.push(price);
   if (r.dietary) meta.push(r.dietary);
   if (r.status) meta.push(`Status: **${r.status}**`);
-  if (typeof r.stock === 'number') meta.push(r.stock > 0 ? `${r.stock} in stock` : '**Out of stock**');
-  else if (r.available === false) meta.push('Unavailable');
+  const stockNum = getStockNumber(r);
+  if (stockNum !== null) meta.push(stockNum > 0 ? `${stockNum} in stock` : '**Out of stock**');
+  else if (isRecordUnavailable(r)) meta.push('Unavailable');
   if (r.date && r.time) meta.push(`${r.date} at ${r.time}`);
   if (r.dentist) meta.push(r.dentist);
   if (r.eta) meta.push(`ETA: ${r.eta}`);
@@ -121,9 +139,10 @@ function composeEmptyReply(plan, intentLabel = 'items') {
   const constraints = [];
   if (plan.color) constraints.push(`in ${plan.color}`);
   if (plan.size) constraints.push(`in size ${plan.size}`);
-  if (plan.minPrice != null && plan.maxPrice != null) constraints.push(`between ₹${plan.minPrice.toLocaleString('en-IN')} and ₹${plan.maxPrice.toLocaleString('en-IN')}`);
-  else if (plan.maxPrice != null) constraints.push(`under ₹${plan.maxPrice.toLocaleString('en-IN')}`);
-  else if (plan.minPrice != null) constraints.push(`above ₹${plan.minPrice.toLocaleString('en-IN')}`);
+  const cur = plan.currency || 'INR';
+  if (plan.minPrice != null && plan.maxPrice != null) constraints.push(`between ${formatMoney(plan.minPrice, cur)} and ${formatMoney(plan.maxPrice, cur)}`);
+  else if (plan.maxPrice != null) constraints.push(`under ${formatMoney(plan.maxPrice, cur)}`);
+  else if (plan.minPrice != null) constraints.push(`above ${formatMoney(plan.minPrice, cur)}`);
   if (plan.availabilityStatus === 'out_of_stock') constraints.push('currently out of stock');
   else if (plan.availabilityStatus === 'preorder') constraints.push('on preorder');
   else if (plan.inStockOnly || plan.availabilityStatus === 'in_stock') constraints.push('currently in stock');
@@ -138,7 +157,9 @@ function composeEmptyReply(plan, intentLabel = 'items') {
 function pluralizeLabel(rawLabel, count) {
   const s = String(rawLabel || 'item').trim();
   if (count === 1) {
-    return s.replace(/\b(items|products|lamps|chairs|jackets|coats|tees|shirts|trousers|bags|shoes|dishes|options|slots|books|desks|laptops|tablets|courses)\b$/i, m => m.slice(0, -1));
+    return s
+      .replace(/\bdishes$/i, m => m.slice(0, -2))
+      .replace(/\b(items|products|lamps|chairs|jackets|coats|tees|shirts|trousers|bags|shoes|options|slots|books|desks|laptops|tablets|courses)$/i, m => m.slice(0, -1));
   }
   return s;
 }
@@ -147,7 +168,8 @@ function composeCountReply(totalCount, plan, options = {}) {
   const statusLbl = plan.availabilityStatus === 'out_of_stock'
     ? 'out-of-stock'
     : (plan.availabilityStatus === 'preorder' ? 'preorder' : (plan.inStockOnly || plan.availabilityStatus === 'in_stock' ? 'in-stock' : ''));
-  const baseLabel = [statusLbl, plan.dietary || '', plan.category || 'items'].filter(Boolean).join(' ');
+  const nounFallback = plan.category || (plan.query ? extractProductTypeTokens(plan.query).join(' ') : '') || 'items';
+  const baseLabel = [statusLbl, plan.dietary || '', nounFallback].filter(Boolean).join(' ');
   const label = pluralizeLabel(baseLabel, totalCount);
   const countIsExact = options.countIsExact !== false;
 
@@ -197,10 +219,11 @@ function composeComparisonReply(records = []) {
   if (records.length < 2) {
     return 'Please share at least two product names so I can compare them side by side.';
   }
-  const rows = records.slice(0, 3).map(r => {
-    const stock = typeof r.stock === 'number'
-      ? (r.stock > 0 ? `${r.stock} in stock` : 'Out of stock')
-      : (r.available === false ? 'Unavailable' : 'Available');
+  const rows = records.slice(0, 4).map(r => {
+    const stockNum = getStockNumber(r);
+    const stock = stockNum !== null
+      ? (stockNum > 0 ? `${stockNum} in stock` : 'Out of stock')
+      : (isRecordUnavailable(r) ? 'Unavailable' : 'Available');
     return `| **${r.name || r.dish}** | ${formatMoney(r.price, r.currency) || '—'} | ${r.category || '—'} | ${stock} |`;
   });
   return `Here is a quick side-by-side comparison:\n\n| Item | Price | Category | Availability |\n| :--- | :--- | :--- | :--- |\n${rows.join('\n')}`;
@@ -253,6 +276,12 @@ function composeRecordsReply(records = [], plan, options = {}) {
     const top = records[0];
     const name = top.name || top.dish || 'Item';
     const price = formatMoney(top.price, top.currency);
+    if ((plan.superlative === 'cheapest' || plan.superlative === 'most expensive') && !price) {
+      return {
+        text: `I don't have confirmed prices listed for these items yet, so I can't identify the ${plan.superlative} option reliably.`,
+        cards: []
+      };
+    }
     const qual = [plan.dietary, plan.category].filter(Boolean).join(' ');
     const subject = qual ? `${plan.superlative} ${qual} option` : `${plan.superlative} option`;
     const desc = top.description ? ` — ${String(top.description).replace(/\.+$/, '')}` : '';
@@ -276,9 +305,10 @@ function composeRecordsReply(records = [], plan, options = {}) {
   if (plan.dietary) intro.push(plan.dietary);
   if (plan.category) intro.push(plan.category);
   const label = intro.length ? intro.join(' ') : (plan.capability === 'menu' ? 'menu options' : 'options');
+  const displayCur = records[0]?.currency || plan.currency || 'INR';
   const budgetNote = plan.maxPrice != null
-    ? ` under ₹${plan.maxPrice.toLocaleString('en-IN')}`
-    : (plan.minPrice != null ? ` above ₹${plan.minPrice.toLocaleString('en-IN')}` : '');
+    ? ` under ${formatMoney(plan.maxPrice, displayCur)}`
+    : (plan.minPrice != null ? ` above ${formatMoney(plan.minPrice, displayCur)}` : '');
 
   const availNote = plan.availabilityStatus === 'out_of_stock'
     ? 'out-of-stock '

@@ -262,11 +262,15 @@ class AiOrchestrator {
           const vStart = Date.now();
           const check = validateModelResponse(candidateText, {
             configId,
+            defaultCurrency: config?.currency || 'INR',
             evidenceRecords: collectedEvidence,
             knowledgeText
           });
           timings.validationMs += Date.now() - vStart;
           if (check.ok) {
+            if (toolHit?.nextQueryState) {
+              applyStateUpdate(session, toolHit.nextQueryState, configId, verifiedCustomerId);
+            }
             this.registry.recordSuccess(provider.name);
             this.usageTracker.recordCloudCall({
               provider: provider.name,
@@ -294,7 +298,10 @@ class AiOrchestrator {
               matched: true,
               intent: plan.intent,
               sources: result.sources || [],
-              evidence: buildEvidenceRecords(collectedEvidence, { sourceId: provider.name }),
+              evidence: buildEvidenceRecords(collectedEvidence, { sourceId: provider.name, defaultCurrency: config?.currency || 'INR' }),
+              countIsExact: toolHit?.countIsExact,
+              freshnessStatus: toolHit?.freshnessStatus || 'current',
+              unavailableSources: toolHit?.unavailableSources || [],
               offerLead: false,
               avoidedCloudCall: false
             });
@@ -330,7 +337,10 @@ class AiOrchestrator {
         matched: Boolean(toolHit.matched),
         intent: toolHit.intent,
         sources: toolHit.sources || [],
-        evidence: toolHit.isSensitive ? [] : buildEvidenceRecords(toolHit.records || [], { sourceId: toolHit.toolUsed || 'connector' }),
+        evidence: toolHit.isSensitive ? [] : buildEvidenceRecords(toolHit.records || [], { sourceId: toolHit.toolUsed || 'connector', defaultCurrency: config?.currency || 'INR' }),
+        countIsExact: toolHit.countIsExact,
+        freshnessStatus: toolHit.freshnessStatus || 'current',
+        unavailableSources: toolHit.unavailableSources || [],
         offerLead: false,
         cached: false
       });

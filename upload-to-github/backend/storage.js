@@ -707,8 +707,8 @@ class StorageAdapter {
         `INSERT INTO ec_conversations (session_id, config_id, messages_json, resolved, message_count, created_at, updated_at)
          VALUES ($1,$2,$3::jsonb,$4,$5,$6,$7)
          ON CONFLICT (session_id) DO UPDATE SET
-           messages_json = EXCLUDED.messages_json,
-           message_count = EXCLUDED.message_count,
+           messages_json = CASE WHEN ec_conversations.config_id = EXCLUDED.config_id THEN EXCLUDED.messages_json ELSE ec_conversations.messages_json END,
+           message_count = CASE WHEN ec_conversations.config_id = EXCLUDED.config_id THEN EXCLUDED.message_count ELSE ec_conversations.message_count END,
            updated_at = NOW()`,
         [record.sessionId, record.configId, JSON.stringify(record.messages), record.resolved, record.messageCount, record.createdAt, record.updatedAt]
       );
@@ -716,7 +716,7 @@ class StorageAdapter {
     }
 
     const list = readJsonFile(this.file('conversations.json'), []);
-    const idx = list.findIndex(c => c.sessionId === record.sessionId);
+    const idx = list.findIndex(c => c.sessionId === record.sessionId && c.configId === record.configId);
     if (idx === -1) list.push(record);
     else list[idx] = { ...list[idx], ...record, resolved: list[idx].resolved };
     writeJsonAtomic(this.file('conversations.json'), list.slice(-500));
@@ -767,9 +767,16 @@ class StorageAdapter {
     return list.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
   }
 
-  async setConversationResolved(sessionId, resolved) {
+  async setConversationResolved(sessionId, resolved, allowedConfigIds = null) {
     await this.ensureReady();
     if (this.dbReady && this.pool) {
+      if (Array.isArray(allowedConfigIds)) {
+        const res = await this.pool.query(
+          'UPDATE ec_conversations SET resolved = $2, updated_at = NOW() WHERE session_id = $1 AND config_id = ANY($3) RETURNING session_id AS "sessionId", resolved',
+          [sessionId, Boolean(resolved), allowedConfigIds]
+        );
+        return res.rows[0] || null;
+      }
       const res = await this.pool.query(
         'UPDATE ec_conversations SET resolved = $2, updated_at = NOW() WHERE session_id = $1 RETURNING session_id AS "sessionId", resolved',
         [sessionId, Boolean(resolved)]
@@ -777,7 +784,8 @@ class StorageAdapter {
       return res.rows[0] || null;
     }
     const list = readJsonFile(this.file('conversations.json'), []);
-    const item = list.find(c => c.sessionId === sessionId);
+    const allowedSet = Array.isArray(allowedConfigIds) ? new Set(allowedConfigIds) : null;
+    const item = list.find(c => c.sessionId === sessionId && (!allowedSet || allowedSet.has(c.configId)));
     if (!item) return null;
     item.resolved = Boolean(resolved);
     item.updatedAt = new Date().toISOString();
@@ -785,14 +793,19 @@ class StorageAdapter {
     return { sessionId: item.sessionId, resolved: item.resolved };
   }
 
-  async deleteConversation(sessionId) {
+  async deleteConversation(sessionId, allowedConfigIds = null) {
     await this.ensureReady();
     if (this.dbReady && this.pool) {
+      if (Array.isArray(allowedConfigIds)) {
+        const res = await this.pool.query('DELETE FROM ec_conversations WHERE session_id = $1 AND config_id = ANY($2)', [sessionId, allowedConfigIds]);
+        return res.rowCount > 0;
+      }
       const res = await this.pool.query('DELETE FROM ec_conversations WHERE session_id = $1', [sessionId]);
       return res.rowCount > 0;
     }
     const list = readJsonFile(this.file('conversations.json'), []);
-    const next = list.filter(c => c.sessionId !== sessionId);
+    const allowedSet = Array.isArray(allowedConfigIds) ? new Set(allowedConfigIds) : null;
+    const next = list.filter(c => !(c.sessionId === sessionId && (!allowedSet || allowedSet.has(c.configId))));
     if (next.length === list.length) return false;
     writeJsonAtomic(this.file('conversations.json'), next);
     return true;

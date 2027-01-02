@@ -102,11 +102,17 @@ class CatalogIndex {
       }
 
       const rawPrice = r.price;
-      const priceStr = rawPrice === null || rawPrice === undefined ? '' : String(rawPrice).replace(/[^0-9.]/g, '');
-      const price = typeof rawPrice === 'number'
-        ? (Number.isFinite(rawPrice) ? rawPrice : NaN)
-        : (priceStr ? Number(priceStr) : NaN);
-      if (Number.isFinite(price)) {
+      let price = NaN;
+      if (typeof rawPrice === 'number') {
+        price = Number.isFinite(rawPrice) ? rawPrice : NaN;
+      } else if (rawPrice !== null && rawPrice !== undefined) {
+        const stripped = String(rawPrice)
+          .replace(/\b(?:rs\.?|inr|usd|eur|gbp|aud|cad|aed)\b/gi, '')
+          .replace(/[₹$€£,\s]/g, '');
+        const pm = stripped.match(/-?\d+(?:\.\d+)?/);
+        price = pm ? Number(pm[0]) : NaN;
+      }
+      if (Number.isFinite(price) && price >= 0) {
         this.sortedPrices.push({ price, idx: i });
       }
 

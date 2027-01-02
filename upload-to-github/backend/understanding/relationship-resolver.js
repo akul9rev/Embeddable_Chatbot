@@ -76,8 +76,11 @@ function queryRelationalCatalog(dataset = {}, filters = {}) {
     const prodVariants = variantsByProd.get(pid) || [];
     if (!prodVariants.length) {
       // Single-SKU product without variant rows
-      const price = Number(prod.price);
-      const stock = typeof prod.stock === 'number' ? prod.stock : null;
+      const rawPrice = prod.price;
+      const price = rawPrice === null || rawPrice === undefined || String(rawPrice).trim() === '' ? NaN : Number(rawPrice);
+      const stock = typeof prod.stock === 'number' && Number.isFinite(prod.stock)
+        ? prod.stock
+        : (typeof prod.stock === 'string' && /^-?\d+(?:\.\d+)?$/.test(prod.stock.trim()) ? Number(prod.stock.trim()) : null);
       if (reqColor && !norm(prod.color).includes(reqColor)) continue;
       if (excludeColor && norm(prod.color).includes(excludeColor)) continue;
       if (reqSize && norm(prod.size) !== reqSize) continue;
@@ -88,7 +91,7 @@ function queryRelationalCatalog(dataset = {}, filters = {}) {
         name: prod.title || prod.name,
         brand: brandName,
         category: catName,
-        price,
+        price: Number.isFinite(price) ? price : null,
         currency: prod.currency || 'INR',
         stock,
         matchingVariants: []
@@ -103,7 +106,8 @@ function queryRelationalCatalog(dataset = {}, filters = {}) {
       const availQty = inv != null
         ? Number(inv.available_quantity ?? inv.stock ?? 0)
         : (typeof v.available_quantity === 'number' ? v.available_quantity : (typeof v.stock === 'number' ? v.stock : null));
-      const vPrice = Number(v.price ?? prod.price);
+      const rawVp = v.price !== null && v.price !== undefined && String(v.price).trim() !== '' ? v.price : prod.price;
+      const vPrice = rawVp === null || rawVp === undefined || String(rawVp).trim() === '' ? NaN : Number(rawVp);
       const vColor = norm(v.color ?? v.colour);
       const vSize = norm(v.size);
 

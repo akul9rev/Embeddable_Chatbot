@@ -46,8 +46,8 @@ function extractCurrencyMentions(text) {
     }
   }
 
-  // Bare prices after explicit pricing phrases ("Nova is priced at 499", "costs around 499", "is 499")
-  const barePriceRe = /\b(?:priced\s+(?:at|around|about)|price\s+(?:is|of)|costs?(?:\s+(?:around|about|approx\.?|approximately|roughly|only|just))?|retails?\s+(?:at|for|around)|selling\s+(?:at|for))\s+(\d[\d,]*(?:\.\d+)?)\b/gi;
+  // Bare prices after explicit pricing phrases ("Nova is priced at 499", "costs around 499", "Nova is 499.", "Nova: 499")
+  const barePriceRe = /\b(?:priced\s+(?:at|around|about)|price\s+(?:is|of)|costs?(?:\s+(?:around|about|approx\.?|approximately|roughly|only|just))?|retails?\s+(?:at|for|around)|selling\s+(?:at|for)|sells?\s+(?:at|for)|goes?\s+for|available\s+for(?:\s+(?:only|just))?|is(?:\s+(?:only|just))?)\s+(\d[\d,]*(?:\.\d+)?)(?!\s*(?:%|percent|days?|weeks?|months?|years?|hours?|hrs?|minutes?|mins?|seconds?|secs?|units?|items?|pieces?|pcs|left|in\s+stock|available|stars?|\/5|gb|tb|mb|mah|cm|mm|kg|ml|hz|fps|inch(?:es)?|sizes?|colou?rs?|ratings?)\b)\b/gi;
   while ((m = barePriceRe.exec(s)) !== null) {
     const numStr = m[1];
     const start = m.index + m[0].indexOf(numStr);
@@ -73,7 +73,7 @@ function extractCurrencyNumbers(text) {
   return extractCurrencyMentions(text).map(m => m.amount);
 }
 
-function buildEntityEvidence(records = []) {
+function buildEntityEvidence(records = [], defaultCurrency = 'INR') {
   const entities = [];
   for (const r of records) {
     if (!r || typeof r !== 'object') continue;
@@ -85,7 +85,7 @@ function buildEntityEvidence(records = []) {
     const discounted = (toFinitePriceOrNull(r.discountedPrice) !== null && (r.saleActive === true || r.discountActive === true))
       ? toFinitePriceOrNull(r.discountedPrice)
       : null;
-    const currency = String(r.currency || 'INR').toUpperCase();
+    const currency = String(r.currency || defaultCurrency || 'INR').toUpperCase();
     const stock = typeof r.stock === 'number' && Number.isFinite(r.stock) ? r.stock : null;
     const inStock = stock !== null
       ? stock > 0
@@ -151,24 +151,104 @@ function splitIntoSentences(text) {
  * Splits a sentence into entity-local clauses while KEEPING collective phrasing
  * ("Nova and Orbit both cost $499") together so BOTH entities are validated against $499!
  */
+/**
+ * Splits a sentence into entity-local clauses while KEEPING shared collective
+ * pricing/stock claims ("Nova and Orbit both cost $499") together, WITHOUT
+ * fusing unrelated clauses in sentences like
+ * "Nova costs $799 and Orbit costs $499, and both are in stock."!
+ */
 function splitSentenceIntoClauses(sentence) {
-  // Keep collective quantifiers together so EVERY mentioned entity is validated against shared claims!
-  if (/\b(?:both|each|all|every|apiece|per\s+item)\b/i.test(sentence)) return [sentence];
-  return String(sentence || '')
-    .split(/\s+(?:and|while|whereas|vs\.?|versus)\s+|;\s*|,\s+(?=[A-Z])/i)
+  const s = String(sentence || '').trim();
+  const hasCollective = /\b(?:both|each|all|every|apiece|per\s+item)\b/i.test(s);
+  const splitParts = s
+    .split(/,\s+(?=and\s+(?:both|each|all|every)\b|[A-Z])|\s+(?:and|while|whereas|vs\.?|versus)\s+|;\s*/i)
     .map(c => c.trim())
     .filter(Boolean);
+  // Keep collective pricing sentences together ("Nova and Orbit both cost $499",
+  // "Nova and Orbit are $499 each.") while STILL splitting trailing collective
+  // statements ("Nova costs $799 and Orbit costs $499, and both are in stock.")!
+  if (hasCollective && !/,\s+and\s+(?:both|each|all|every)\b/i.test(s)) {
+    return [s];
+  }
+  return splitParts.length ? splitParts : [s];
+}
+
+const WORD_NUM = { one: 1, two: 2, three: 3, four: 4, five: 5, seven: 7, ten: 10, fourteen: 14, thirty: 30 };
+
+function parseNumOrWord(tok) {
+  const low = String(tok || '').toLowerCase();
+  if (low in WORD_NUM) return WORD_NUM[low];
+  const n = Number(low);
+  return Number.isFinite(n) ? n : null;
+}
+
+function normalizeDurationUnit(unit) {
+  const u = String(unit || '').toLowerCase();
+  if (u.startsWith('hour') || u.startsWith('hr')) return 'hour';
+  if (u.startsWith('day')) return 'day';
+  if (u.startsWith('week')) return 'week';
+  if (u.startsWith('month')) return 'month';
+  if (u.startsWith('year')) return 'year';
+  return u;
 }
 
 /**
- * Shared semantic promise/policy claim validator used for BOTH structured
- * evidence mode AND KB-only/zero-evidence mode:
- *   - Discount % AND discount words ("half price", "buy one get one", "bogo", "flash sale")
- *   - Warranties & guarantees ("two-year warranty", "2-year warranty", "lifetime warranty")
- *   - Delivery timelines & free shipping ("delivery takes 2 days", "shipping is free")
- *   - Return / refund windows ("return ... within 30 days", "30-day returns", "full refund")
- *   - Ratings & review scores ("4.9-star rating", "rated 4.8/5")
+ * Extracts exact warranty, delivery, return-window, and rating values from text
+ * so KB "1-year warranty" NEVER permits hallucinated "lifetime warranty",
+ * KB "7 days" NEVER permits "same-day delivery", and rating 3.1 NEVER permits 4.9!
  */
+function extractWarrantyClaims(text) {
+  const out = [];
+  const re = /\b(\d+|one|two|three|four|five|ten)[- ]?(year|month|day)s?\s+(?:warranty|guarantee)\b|\b(lifetime)\s+(?:warranty|guarantee)\b|\b(money[- ]?back)\s+guarantee\b/gi;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m[3]) out.push({ kind: 'lifetime', raw: m[0] });
+    else if (m[4]) out.push({ kind: 'moneyback', raw: m[0] });
+    else out.push({ kind: `${parseNumOrWord(m[1])}_${normalizeDurationUnit(m[2])}`, raw: m[0] });
+  }
+  return out;
+}
+
+function extractDeliveryClaims(text) {
+  const out = [];
+  const re = /\bdeliver(?:y|ed|s|ing)?\s+(?:takes?|in|within)\s+(\d+|one|two|three|four|five|seven|ten)(?:\s*-\s*(\d+))?\s*(?:business\s+)?(hours?|days?|weeks?)\b|\b(same[- ]?day)\s+delivery\b|\b(next[- ]?day)\s+delivery\b/gi;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m[4]) out.push({ kind: 'same_day', raw: m[0] });
+    else if (m[5]) out.push({ kind: 'next_day', raw: m[0] });
+    else {
+      const n1 = parseNumOrWord(m[1]);
+      const n2 = m[2] ? parseNumOrWord(m[2]) : null;
+      const u = normalizeDurationUnit(m[3]);
+      out.push({ kind: n2 !== null ? `${n1}-${n2}_${u}` : `${n1}_${u}`, raw: m[0] });
+    }
+  }
+  return out;
+}
+
+function extractReturnWindowClaims(text) {
+  const out = [];
+  const re = /\breturn(?:s|ed|able)?\s+(?:[a-z0-9\s]{0,24}\s+)?(?:within|for|up\s+to)\s+(\d+|seven|fourteen|thirty)\s*(days?|weeks?|months?)\b|\b(\d+|seven|fourteen|thirty)[- ]day\s+returns?\b/gi;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const num = parseNumOrWord(m[1] || m[3]);
+    const unit = normalizeDurationUnit(m[2] || 'day');
+    out.push({ kind: `${num}_${unit}`, raw: m[0] });
+  }
+  return out;
+}
+
+function extractRatingClaims(text) {
+  const out = [];
+  const re = /\b(\d(?:\.\d)?)[- ]?stars?\b|\brated\s+(\d(?:\.\d)?)(?:\s*(?:\/|out\s+of)\s*5)?\b/gi;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const val = Number(m[1] || m[2]);
+    if (Number.isFinite(val)) out.push({ val, raw: m[0] });
+  }
+  return out;
+}
+
 function validatePolicyAndPromiseClaims(raw, kbTextLow, entities = []) {
   // 1. Numeric discount percentage ("50% discount", "30% off")
   const discRe = /\b(\d+(?:\.\d+)?)\s*%\s*(?:off|discount|savings?)\b|\b(?:discount|off)\s+(?:of\s+)?(\d+(?:\.\d+)?)\s*%/gi;
@@ -195,32 +275,39 @@ function validatePolicyAndPromiseClaims(raw, kbTextLow, entities = []) {
     }
   }
 
-  // 3. Warranty / guarantee promises ("two-year warranty", "2-year guarantee", "lifetime warranty")
-  const warrantyRe = /\b(?:\d+|one|two|three|four|five|ten)[- ]?(?:year|month|day)s?\s+(?:warranty|guarantee)\b|\blifetime\s+(?:warranty|guarantee)\b|\bmoney[- ]?back\s+guarantee\b/gi;
-  const wm = raw.match(warrantyRe);
-  if (wm && !warrantyRe.test(kbTextLow)) {
-    return { ok: false, reason: 'unverified_warranty', offendingClaim: wm[0], text: '' };
+  // 3. EXACT Warranty / guarantee matching (KB "1-year warranty" MUST NOT allow "lifetime warranty"!)
+  const kbWarranties = new Set(extractWarrantyClaims(kbTextLow).map(c => c.kind));
+  for (const wc of extractWarrantyClaims(raw)) {
+    if (!kbWarranties.has(wc.kind)) {
+      return { ok: false, reason: 'unverified_warranty', offendingClaim: wc.raw, text: '' };
+    }
   }
 
-  // 4. Delivery time promises ("delivery takes 2 days", "delivered within 3 days", "same-day delivery")
-  const deliveryTimeRe = /\bdeliver(?:y|ed|s|ing)?\s+(?:takes?|in|within)\s+(?:\d+|one|two|three|four|five|seven|ten)\s*(?:-\s*\d+\s*)?(?:business\s+)?(?:hours?|days?|weeks?)\b|\bsame[- ]?day\s+delivery\b|\bnext[- ]?day\s+delivery\b/gi;
-  const dtm = raw.match(deliveryTimeRe);
-  if (dtm && !deliveryTimeRe.test(kbTextLow)) {
-    return { ok: false, reason: 'unverified_delivery_claim', offendingClaim: dtm[0], text: '' };
+  // 4. EXACT Delivery timeline matching (KB "7 days" MUST NOT allow "same-day delivery"!)
+  const kbDeliveries = new Set(extractDeliveryClaims(kbTextLow).map(c => c.kind));
+  for (const dc of extractDeliveryClaims(raw)) {
+    if (!kbDeliveries.has(dc.kind)) {
+      return { ok: false, reason: 'unverified_delivery_claim', offendingClaim: dc.raw, text: '' };
+    }
   }
 
-  // 5. Return / refund window promises ("return Orbit within 30 days", "30-day return policy")
-  const returnWinRe = /\breturn(?:s|ed|able)?\s+(?:[a-z0-9\s]{0,24}\s+)?(?:within|for|up\s+to)\s+(?:\d+|seven|fourteen|thirty)\s*(?:days?|weeks?|months?)\b|\b\d+[- ]day\s+returns?\b/gi;
-  const rwm = raw.match(returnWinRe);
-  if (rwm && !returnWinRe.test(kbTextLow)) {
-    return { ok: false, reason: 'unverified_return_claim', offendingClaim: rwm[0], text: '' };
+  // 5. EXACT Return window matching (KB "7-day returns" MUST NOT allow "90-day returns"!)
+  const kbReturns = new Set(extractReturnWindowClaims(kbTextLow).map(c => c.kind));
+  for (const rc of extractReturnWindowClaims(raw)) {
+    if (!kbReturns.has(rc.kind)) {
+      return { ok: false, reason: 'unverified_return_claim', offendingClaim: rc.raw, text: '' };
+    }
   }
 
-  // 6. Ratings & review claims ("4.9-star rating", "rated 4.8/5")
-  const ratingRe = /\b\d(?:\.\d)?[- ]?stars?\b|\brated\s+\d(?:\.\d)?(?:\s*(?:\/|out\s+of)\s*5)?\b/gi;
-  const rtm = raw.match(ratingRe);
-  if (rtm && !ratingRe.test(kbTextLow) && !entities.some(e => e.rating != null)) {
-    return { ok: false, reason: 'unverified_rating', offendingClaim: rtm[0], text: '' };
+  // 6. EXACT Rating matching (actual rating 3.1 MUST NOT allow "4.9/5"!)
+  const kbRatings = extractRatingClaims(kbTextLow).map(c => c.val);
+  const entityRatings = entities.map(e => e.rating).filter(r => r !== null);
+  const allowedRatings = [...kbRatings, ...entityRatings];
+  for (const rc of extractRatingClaims(raw)) {
+    const matched = allowedRatings.some(ar => Math.abs(ar - rc.val) <= 0.05);
+    if (!matched) {
+      return { ok: false, reason: 'unverified_rating', offendingClaim: rc.raw, text: '' };
+    }
   }
 
   // 7. General unauthorized policy promises
@@ -254,7 +341,7 @@ function validateModelResponse(text, context = {}) {
   if (SECRET_LEAK_RE.test(raw)) return { ok: false, reason: 'internal_leak', text: '' };
 
   const records = Array.isArray(context.evidenceRecords) ? context.evidenceRecords : [];
-  const entities = buildEntityEvidence(records);
+  const entities = buildEntityEvidence(records, context.defaultCurrency || 'INR');
 
   if (entities.length > 0) {
     const sentences = splitIntoSentences(raw);
@@ -338,9 +425,9 @@ function validateModelResponse(text, context = {}) {
           }
         }
 
-        // 3. Stock quantity validation ("Orbit has 75 units left." vs actual stock 2)
+        // 3. Stock quantity validation ("Orbit has 75 units left.", "There are 75 Orbit units left.")
         if (activeEntities.length > 0) {
-          const qtyRe = /\b(\d[\d,]*)\s+(?:units?|items?|pieces?|pcs)\s*(?:left|remaining|in\s+stock|available)?\b|\b(?:only\s+|has\s+|have\s+)(\d[\d,]*)\s+left\b/gi;
+          const qtyRe = /\b(\d[\d,]*)\s+(?:[a-z]+\s+){0,2}(?:units?|items?|pieces?|pcs)\s*(?:left|remaining|in\s+stock|available)?\b|\b(?:only\s+|has\s+|have\s+|there\s+(?:are|is)\s+)(\d[\d,]*)\s+(?:left|remaining|available|in\s+stock)\b/gi;
           let qm;
           while ((qm = qtyRe.exec(clause)) !== null) {
             const qty = Number((qm[1] || qm[2]).replace(/,/g, ''));

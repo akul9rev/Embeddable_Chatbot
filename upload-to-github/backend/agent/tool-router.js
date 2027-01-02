@@ -12,10 +12,11 @@ const { extractPriceBounds, extractDietary, extractCategory, extractExcludeCateg
 const { isFollowUpRefinement } = require('../intelligence/intent-classifier');
 const { buildQueryPlan, toConnectorParams } = require('../intelligence/query-planner');
 const { resolveReferencedProduct } = require('../intelligence/conversation-state');
-const { filterRecords, matchesPriceBounds } = require('../connectors/json-connector');
+const { filterRecords, matchesPriceBounds, matchesExcludedEntityName, getRecordAvailabilityStatus } = require('../connectors/json-connector');
 const { resolveAuthoritativeSources } = require('../understanding/source-priority');
 const { queryRelationalCatalog } = require('../understanding/relationship-resolver');
 const {
+  formatMoney,
   composeRecordsReply,
   composeCountReply,
   composeAttributeCheckReply,
@@ -234,13 +235,7 @@ function tagRecordSource(rec, conn) {
 
 function applyPostExcludeNames(rows = [], excludeNames = []) {
   if (!Array.isArray(excludeNames) || !excludeNames.length) return rows;
-  const exLow = excludeNames.map(x => String(x || '').trim().toLowerCase()).filter(Boolean);
-  if (!exLow.length) return rows;
-  return rows.filter(r => {
-    const nameLow = String(r.name || r.dish || '').trim().toLowerCase();
-    const skuLow = String(r.sku || '').trim().toLowerCase();
-    return !exLow.some(ex => nameLow === ex || skuLow === ex || (ex.length >= 4 && nameLow.includes(ex)));
-  });
+  return rows.filter(r => !excludeNames.some(ex => matchesExcludedEntityName(r, ex)));
 }
 
 /**
@@ -342,6 +337,11 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
       continue;
     }
     if (!res || !res.ok) {
+      // Distinguish unsupported filter (connector healthy, lacks e.g. priceColumn) from actual outage!
+      if (res?.error === 'unsupported_filter') {
+        uncertainOverlap = true;
+        continue;
+      }
       unavailableSources.push({ label: conn.name, type: conn.type, error: res?.error || 'unavailable' });
       uncertainOverlap = true;
       continue;
@@ -469,6 +469,14 @@ function isSafeCatalogSku(skuRaw) {
   return !/^(?:from|with|that|this|have|your|what|when|will|been|very|some|them|then|than|into|only|also|just|over|such|more|most|like|does|good|show|find|give|tell|cost|much|many|left|size|open|free|sale|sold|item|back|both|each|none|null|true)$/i.test(s);
 }
 
+function extractComparisonTargets(rawMessage) {
+  const m = String(rawMessage || '').match(/(?:compare\s+)?(.+?)\s+(?:and|vs\.?|versus)\s+([^?.!]+)/i);
+  if (!m || (!/compare/i.test(rawMessage) && !/\b(?:vs\.?|versus)\b/i.test(rawMessage))) return [];
+  return [m[1], m[2]]
+    .map(p => p.trim().replace(/^compare\s+/i, '').replace(/^(?:the|a|an)\s+/i, '').trim())
+    .filter(p => p.length >= 2 && !/^(?:those|these|them|both|all)$/i.test(p));
+}
+
 function extractLookupPhrase(plan) {
   if (plan.sku) return plan.sku;
   if (plan.query) return plan.query;
@@ -587,9 +595,26 @@ async function findMentionedProducts(plan, connectors, context) {
       }
     } else {
       try {
-        const res = await conn.query({ query: lookupPhrase, limit: 20 }, context);
-        if (res && res.ok) rawRows = res.records || [];
-        else unavailableSources.push({ label: conn.name, type: conn.type, error: res?.error || 'unavailable' });
+        const compTargets = plan.asksCompare ? extractComparisonTargets(plan.raw) : [];
+        if (compTargets.length >= 2) {
+          const batchRes = await Promise.all(compTargets.slice(0, 4).map(t => conn.query({ query: t, limit: 5 }, context)));
+          const combined = [];
+          let anyOk = false;
+          for (const br of batchRes) {
+            if (br && br.ok && Array.isArray(br.records)) {
+              anyOk = true;
+              combined.push(...br.records);
+            }
+          }
+          if (anyOk) rawRows = combined;
+          else unavailableSources.push({ label: conn.name, type: conn.type, error: batchRes[0]?.error || 'unavailable' });
+        } else {
+          const res = await conn.query({ query: lookupPhrase, limit: 20 }, context);
+          if (res && res.ok) rawRows = res.records || [];
+          else if (res?.error !== 'unsupported_filter') {
+            unavailableSources.push({ label: conn.name, type: conn.type, error: res?.error || 'unavailable' });
+          }
+        }
       } catch (err) {
         unavailableSources.push({ label: conn.name, type: conn.type, error: err?.message || 'query_failed' });
         continue;
@@ -877,11 +902,29 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
 
   // 4. Exact product/dish mention or SKU lookup (always returns exact price/stock honestly!)
   const hasExclusionOrPluralList = Boolean(plan.excludeNames?.length || plan.excludeKeywords?.length || plan.excludeCategory?.length);
+  const hasActiveRangeOrStatusFilter = Boolean(plan.minPrice !== null || plan.maxPrice !== null || (plan.availabilityStatus && plan.availabilityStatus !== 'any'));
   if (!plan.isFollowUp && !hasExclusionOrPluralList) {
-    const mentioned = await findMentionedProducts(plan, connectors, context);
+    let mentioned = await findMentionedProducts(plan, connectors, context);
     const unavail = mentioned.unavailableSources || [];
+    // Apply active price/availability constraints when multiple same-name SKUs match
+    // (e.g. "Show Metro Lamp under 700" returns ONLY AA-002 ₹599, not AA-001 ₹999!)
+    if (mentioned.length > 1 && hasActiveRangeOrStatusFilter) {
+      const constrained = mentioned.filter(m => {
+        if (!matchesPriceBounds(m.rec.price, {
+          minPrice: plan.minPrice,
+          maxPrice: plan.maxPrice,
+          minPriceInclusive: plan.minPriceInclusive,
+          maxPriceInclusive: plan.maxPriceInclusive
+        })) return false;
+        if (plan.availabilityStatus && plan.availabilityStatus !== 'any') {
+          if (getRecordAvailabilityStatus(m.rec) !== plan.availabilityStatus) return false;
+        }
+        return true;
+      });
+      if (constrained.length > 0) mentioned = constrained;
+    }
     if (mentioned.length === 0) {
-      const explicitNamedAsk = plan.raw.match(/(?:how\s+much\s+is|price\s+of|cost\s+of|is)\s+(?:the\s+)?([a-z][a-z0-9\s-]{2,40}?\s+(?:model\s+)?(?:\d+[a-z]?|pro|plus|max|ultra|mini|lite|air|se|deluxe|premium|classic|edition|standard|basic|elite|super|signature|series|v\d+))\s*(?:\?|$|in\s+stock)/i);
+      const explicitNamedAsk = plan.raw.match(/(?:how\s+much\s+is|price\s+of|cost\s+of|is)\s+(?:the\s+)?([a-z][a-z0-9\s-]{2,40}?\s+(?:model\s+)?(?:\d+[a-z]?|pro|plus|max|ultra|mini|lite|air|se|deluxe|premium|classic|edition|standard|basic|elite|super|signature|series|v\d+))\s*(?:\?|$|in\s+stock|available)/i);
       if (explicitNamedAsk && (plan.asksPrice || plan.asksStock)) {
         const missingName = explicitNamedAsk[1].trim();
         return {
@@ -904,8 +947,12 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         const lines = mentioned.slice(0, 6).map(m => {
           const r = m.rec;
           const skuTag = r.sku ? `SKU \`${r.sku}\`` : 'variant';
-          const priceStr = Number.isFinite(Number(r.price)) ? `₹${Number(r.price).toLocaleString('en-IN')}` : 'price unconfirmed';
-          const stockStr = typeof r.stock === 'number' ? (r.stock > 0 ? `${r.stock} left` : 'out of stock') : '';
+          const formatted = formatMoney(r.price, r.currency || plan.currency || 'INR');
+          const priceStr = formatted || 'price unconfirmed';
+          const status = getRecordAvailabilityStatus(r);
+          const stockStr = typeof r.stock === 'number'
+            ? (r.stock > 0 ? `${r.stock} left` : 'out of stock')
+            : (status === 'out_of_stock' ? 'out of stock' : (status === 'in_stock' ? 'in stock' : ''));
           return `- **${displayName}** (${skuTag}) — ${priceStr}${stockStr ? ` · ${stockStr}` : ''}`;
         });
         const answer = attachFreshnessNotice(
@@ -936,11 +983,15 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     }
     if (mentioned.length === 1) {
       const { rec, conn } = mentioned[0];
-      const baseText = (plan.color || plan.size)
-        ? composeAttributeCheckReply(rec, plan)
-        : composeRecordsReply([rec], { ...plan, capability: conn.capability }).text;
+      const hasAttr = Boolean(plan.color || plan.size);
+      const baseReply = composeRecordsReply([rec], { ...plan, capability: conn.capability });
+      const baseText = hasAttr
+        ? (plan.asksPrice
+            ? `${baseReply.text} ${composeAttributeCheckReply(rec, plan)}`
+            : composeAttributeCheckReply(rec, plan))
+        : baseReply.text;
       const text = attachFreshnessNotice(baseText, conn.capability, unavail, false);
-      const cards = composeRecordsReply([rec], { ...plan, capability: conn.capability }).cards;
+      const cards = baseReply.cards;
       return {
         handled: true,
         answer: text,
@@ -1068,15 +1119,18 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     const res = await queryMergedConnectors(byCap('courses'), params, context);
     if (res.ok) {
       const composed = plan.asksCount
-        ? { text: composeCountReply(res.totalMatched ?? res.records.length, plan), cards: [] }
+        ? { text: composeCountReply(res.totalMatched ?? res.records.length, plan, { countIsExact: res.countIsExact }), cards: [] }
         : composeRecordsReply(res.records, { ...plan, capability: 'courses' }, { intentLabel: 'courses' });
       return {
         handled: true,
-        answer: composed.text,
+        answer: attachFreshnessNotice(composed.text, 'courses', res.unavailableSources, res.freshnessStatus === 'unverified'),
         cards: composed.cards,
         toolUsed: res.primaryId,
         records: res.records,
         totalMatched: res.totalMatched,
+        countIsExact: res.countIsExact,
+        freshnessStatus: res.freshnessStatus,
+        unavailableSources: res.unavailableSources,
         sources: res.sources,
         matched: true,
         intent: 'courses',

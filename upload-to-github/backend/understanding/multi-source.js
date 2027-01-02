@@ -33,10 +33,11 @@ function composeMultiSourceSupplement({ message, config = {}, existingText = '',
   }
 
   // If user asked for a specific size in a combined question and wasn't checked yet
-  const sizeMatch = low.match(/\b(?:in|size)\s+(medium|small|large|xs|xl|xxl|s|m|l)\b/i);
+  const sizeMatch = low.match(/\b(?:in|size)\s+(extra\s+small|extra\s+large|medium|small|large|xxs|xs|xxl|xl|s|m|l)\b|\b(extra\s+small|extra\s+large|medium|small|large)\s+size\b/i);
   if (sizeMatch && record && Array.isArray(record.sizes)) {
-    const map = { small: 'S', medium: 'M', large: 'L' };
-    const code = map[sizeMatch[1].toLowerCase()] || sizeMatch[1].toUpperCase();
+    const map = { 'extra small': 'XS', 'extra large': 'XL', small: 'S', medium: 'M', large: 'L' };
+    const rawSz = (sizeMatch[1] || sizeMatch[2]).toLowerCase().replace(/\s+/g, ' ');
+    const code = map[rawSz] || rawSz.toUpperCase();
     const hasSize = record.sizes.map(s => String(s).toUpperCase()).includes(code);
     if (!new RegExp(`size\\s+\\*{0,2}${code}\\*{0,2}\\b|isn't listed|is listed`, 'i').test(existingText)) {
       extraParts.unshift(

@@ -65,40 +65,39 @@ function buildQueryPlan(message, prevState = null, options = {}) {
   const isFoodDishAsk = /\b(dish|dishes|food|meal|meals|khana)\b/i.test(entities.normalized)
     && !/\b(drink|drinks|beverage|beverages|coffee|chai|tea)\b/i.test(entities.normalized);
   const excludeCategory = entities.excludeCategory.length
-    ? [...new Set([...(isFollowUp ? (prevState.excludeCategory || []) : []), ...entities.excludeCategory])]
-    : (isFollowUp ? (prevState.excludeCategory || []) : []);
+    ? [...new Set([...(isFollowUp && !isCategorySwitch ? (prevState.excludeCategory || []) : []), ...entities.excludeCategory])]
+    : (isFollowUp && !isCategorySwitch ? (prevState.excludeCategory || []) : []);
   if (isFoodDishAsk && !category && !excludeCategory.includes('drinks')) {
     excludeCategory.push('drinks');
   }
 
   const excludeKeywords = entities.excludeKeywords.length
-    ? [...new Set([...(isFollowUp ? (prevState.excludeKeywords || []) : []), ...entities.excludeKeywords])]
-    : (isFollowUp ? (prevState.excludeKeywords || []) : []);
+    ? [...new Set([...(isFollowUp && !isCategorySwitch ? (prevState.excludeKeywords || []) : []), ...entities.excludeKeywords])]
+    : (isFollowUp && !isCategorySwitch ? (prevState.excludeKeywords || []) : []);
   // When user wrote full excluded product names (e.g. "excluding Orbit Lamp"),
   // do NOT also put the first word "orbit" in excludeKeywords (would over-exclude Orbit Lamp Pro!).
   const excludeNames = Array.isArray(entities.excludeNames) && entities.excludeNames.length
-    ? [...new Set([...(isFollowUp ? (prevState.excludeNames || []) : []), ...entities.excludeNames])]
-    : (isFollowUp ? (prevState.excludeNames || []) : []);
+    ? [...new Set([...(isFollowUp && !isCategorySwitch ? (prevState.excludeNames || []) : []), ...entities.excludeNames])]
+    : (isFollowUp && !isCategorySwitch ? (prevState.excludeNames || []) : []);
   const finalExcludeKeywords = excludeNames.length
     ? excludeKeywords.filter(kw => !excludeNames.some(en => en.toLowerCase().includes(kw) && en.trim().includes(' ')))
     : excludeKeywords;
 
   // Distinct availability status semantics: 'in_stock' | 'out_of_stock' | 'preorder' | 'unknown' | 'any'
-  // - "Show available lamps" / "How many lamps are in stock?" -> 'in_stock'
-  // - "Show sold out lamps" / "How many lamps are out of stock?" -> 'out_of_stock'
-  // - "Is Double-Breasted Wool Coat in stock?" -> 'any' (must return out-of-stock record honestly!)
-  const countAsksOutOfStock = Boolean(entities.asksCount && /\b(out\s+of\s+stock|sold\s+out|unavailable|zero\s+stock|not\s+in\s+stock|not\s+available)\b/i.test(entities.normalized));
-  const countAsksInStock = Boolean(entities.asksCount && !countAsksOutOfStock && /\b(in\s+stock|available|availability|ready\s+to\s+ship)\b/i.test(entities.normalized));
+  const asksIncludeOutOfStock = /\b(?:includ(?:e|ing)|even|also\s+show)\s+(?:the\s+)?(?:out\s+of\s+stock|sold\s+out|unavailable)\b/i.test(entities.normalized);
+  const countAsksOutOfStock = Boolean(!asksIncludeOutOfStock && entities.asksCount && /\b(out\s+of\s+stock|sold\s+out|unavailable|zero\s+stock|not\s+in\s+stock|not\s+available)\b/i.test(entities.normalized));
+  const countAsksInStock = Boolean(!asksIncludeOutOfStock && entities.asksCount && !countAsksOutOfStock && /\b(in\s+stock|available|availability|ready\s+to\s+ship)\b/i.test(entities.normalized));
   let availabilityStatus = 'any';
-  if (entities.asksOutOfStockOnly || countAsksOutOfStock) availabilityStatus = 'out_of_stock';
+  if (asksIncludeOutOfStock) availabilityStatus = 'any';
+  else if (entities.asksOutOfStockOnly || countAsksOutOfStock) availabilityStatus = 'out_of_stock';
   else if (entities.asksPreorderOnly) availabilityStatus = 'preorder';
   else if (entities.asksInStockOnly || countAsksInStock) availabilityStatus = 'in_stock';
   else if (classified.intent === 'inventory') availabilityStatus = 'any';
   else if (capability === 'appointments' || capability === 'menu') {
     availabilityStatus = /\bout\s+of\s+stock|sold\s+out|unavailable\b/i.test(entities.normalized) ? 'any' : 'in_stock';
-  } else if (isFollowUp && prevState?.availabilityStatus && prevState.availabilityStatus !== 'any') {
+  } else if (isFollowUp && !isCategorySwitch && prevState?.availabilityStatus && prevState.availabilityStatus !== 'any') {
     availabilityStatus = prevState.availabilityStatus;
-  } else if (isFollowUp && prevState?.inStockOnly) {
+  } else if (isFollowUp && !isCategorySwitch && prevState?.inStockOnly) {
     availabilityStatus = 'in_stock';
   } else if (/\b(available\s+(?:jackets?|coats?|tees?|trousers?|items?|products?|options?|lamps?|chairs?|dishes?)|only\s+available|in\s+stock\s+(?:jackets?|coats?|tees?|trousers?|items?|products?|lamps?|chairs?|dishes?))\b/i.test(entities.normalized)) {
     availabilityStatus = 'in_stock';

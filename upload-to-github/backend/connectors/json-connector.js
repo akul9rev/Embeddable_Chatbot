@@ -51,10 +51,16 @@ function resolveSafeLocalPath(filePath) {
 
 function parsePriceValue(value) {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
-  const cleaned = String(value ?? '').replace(/[^0-9.]/g, '');
-  if (!cleaned) return null;
-  const n = Number(cleaned);
-  return Number.isFinite(n) ? n : null;
+  const raw = String(value ?? '').trim();
+  if (!raw) return null;
+  // Strip currency codes/symbols (including "Rs." so the period doesn't corrupt decimals!)
+  const stripped = raw
+    .replace(/\b(?:rs\.?|inr|usd|eur|gbp|aud|cad|aed)\b/gi, '')
+    .replace(/[₹$€£,\s]/g, '');
+  const m = stripped.match(/-?\d+(?:\.\d+)?/);
+  if (!m) return null;
+  const n = Number(m[0]);
+  return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 /**
@@ -114,13 +120,60 @@ function extractProductTypeTokens(text) {
 
 function getRecordAvailabilityStatus(r) {
   if (!r || typeof r !== 'object') return 'unknown';
-  const statusStr = String(r.status || r.availability || '').toLowerCase();
+  const statusStr = String(r.status || r.availability || '').trim().toLowerCase();
   if (/\bpre[- ]?order\b/i.test(statusStr)) return 'preorder';
-  if (typeof r.inStock === 'boolean') return r.inStock ? 'in_stock' : 'out_of_stock';
-  if (typeof r.available === 'boolean') return r.available ? 'in_stock' : 'out_of_stock';
-  if (typeof r.stock === 'number' && Number.isFinite(r.stock)) return r.stock > 0 ? 'in_stock' : 'out_of_stock';
-  if (typeof r.quantity === 'number' && Number.isFinite(r.quantity)) return r.quantity > 0 ? 'in_stock' : 'out_of_stock';
+  // Check explicit numeric stock/quantity FIRST (handles numeric strings like "0" / "4")
+  // so stale booleans (`inStock: true`) never override explicit `stock: 0`!
+  const parseQty = val => {
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (typeof val === 'string' && /^-?\d+(?:\.\d+)?$/.test(val.trim())) {
+      const n = Number(val.trim());
+      if (Number.isFinite(n)) return n;
+    }
+    return null;
+  };
+  const stockNum = parseQty(r.stock);
+  if (stockNum !== null) return stockNum > 0 ? 'in_stock' : 'out_of_stock';
+  const qtyNum = parseQty(r.quantity);
+  if (qtyNum !== null) return qtyNum > 0 ? 'in_stock' : 'out_of_stock';
+
+  // Explicit status strings
+  if (/\b(out\s+of\s+stock|sold\s+out|unavailable|discontinued|inactive)\b/i.test(statusStr)) return 'out_of_stock';
+  if (/\b(in\s+stock|available)\b/i.test(statusStr)) return 'in_stock';
+
+  // Booleans and stringified booleans
+  const parseBool = val => {
+    if (typeof val === 'boolean') return val;
+    if (typeof val === 'string') {
+      const low = val.trim().toLowerCase();
+      if (low === 'true' || low === 'yes') return true;
+      if (low === 'false' || low === 'no') return false;
+    }
+    return null;
+  };
+  const inStockBool = parseBool(r.inStock);
+  if (inStockBool !== null) return inStockBool ? 'in_stock' : 'out_of_stock';
+  const availBool = parseBool(r.available);
+  if (availBool !== null) return availBool ? 'in_stock' : 'out_of_stock';
   return 'unknown';
+}
+
+function escapeRegExpLocal(s) {
+  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesExcludedEntityName(rec, exRaw) {
+  const ex = String(exRaw || '').trim().toLowerCase();
+  if (!ex) return false;
+  const nameLow = String(rec.name || rec.dish || '').trim().toLowerCase();
+  const skuLow = String(rec.sku || '').trim().toLowerCase();
+  if (nameLow === ex || skuLow === ex) return true;
+  if (ex.length >= 3 && nameLow) {
+    // Strict token boundary so "excluding Lamp 3" does NOT drop "Lamp 30" or "Lamp 34"!
+    const re = new RegExp(`(?:^|[^a-z0-9])${escapeRegExpLocal(ex)}(?:$|[^a-z0-9])`, 'i');
+    return re.test(nameLow);
+  }
+  return false;
 }
 
 function isInStockRecord(r) {
@@ -180,15 +233,11 @@ function filterRecords(records, params = {}, connector, context = {}) {
     }
   }
 
-  // Explicit excluded product/entity names or SKUs (e.g. "Show lamps excluding Orbit Lamp")
+  // Explicit excluded product/entity names or SKUs (strict boundary: "excluding Lamp 3" keeps "Lamp 30")
   if (Array.isArray(params.excludeNames) && params.excludeNames.length > 0) {
     const exNames = params.excludeNames.map(n => String(n || '').trim().toLowerCase()).filter(Boolean);
     if (exNames.length > 0) {
-      rows = rows.filter(r => {
-        const nameLow = String(r.name || r.dish || '').trim().toLowerCase();
-        const skuLow = String(r.sku || '').trim().toLowerCase();
-        return !exNames.some(ex => nameLow === ex || skuLow === ex || (ex.length >= 4 && nameLow.includes(ex)));
-      });
+      rows = rows.filter(r => !exNames.some(ex => matchesExcludedEntityName(r, ex)));
     }
   }
 
@@ -430,6 +479,7 @@ module.exports = {
   resolveSafeLocalPath,
   parsePriceValue,
   matchesPriceBounds,
+  matchesExcludedEntityName,
   singularize,
   extractProductTypeTokens,
   getRecordAvailabilityStatus,

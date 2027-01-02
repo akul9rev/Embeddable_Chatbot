@@ -13,7 +13,7 @@ function toFiniteOrNull(val) {
   return Number.isFinite(n) ? n : null;
 }
 
-function buildEvidenceRecords(records = [], { sourceId = 'unknown', sourceVersion = 1, maxItems = 10 } = {}) {
+function buildEvidenceRecords(records = [], { sourceId = 'unknown', sourceVersion = 1, maxItems = 10, defaultCurrency = 'INR' } = {}) {
   if (!Array.isArray(records) || !records.length) return [];
   const retrievedAt = new Date().toISOString();
 
@@ -36,7 +36,7 @@ function buildEvidenceRecords(records = [], { sourceId = 'unknown', sourceVersio
       sourceVersion: Number(r._sourceVersion || sourceVersion) || 1,
       name: String(r.name || r.dish || r.title || r.heading || '').trim() || undefined,
       price: selling,
-      currency: r.currency ? String(r.currency).toUpperCase() : 'INR',
+      currency: r.currency ? String(r.currency).toUpperCase() : String(defaultCurrency || 'INR').toUpperCase(),
       originalPrice: original,
       discountEligible,
       stock,

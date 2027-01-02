@@ -13,7 +13,8 @@ class WebsiteConnector extends BaseConnector {
 
   async loadChunks() {
     const ttlMs = (Number(this.settings.cacheTtlSeconds) || 600) * 1000;
-    if (this.cache && Date.now() - this.cacheAt < ttlMs) return this.cache;
+    const cacheKey = String(this.settings.url || '');
+    if (this.cache && this.cacheUrl === cacheKey && Date.now() - this.cacheAt < ttlMs) return this.cache;
 
     if (Array.isArray(this.settings.pages)) {
       const chunks = [];
@@ -22,6 +23,7 @@ class WebsiteConnector extends BaseConnector {
         for (const c of sub) chunks.push({ ...c, sourceUrl: p.url || '' });
       }
       this.cache = chunks;
+      this.cacheUrl = cacheKey;
       this.cacheAt = Date.now();
       return chunks;
     }
@@ -43,6 +45,7 @@ class WebsiteConnector extends BaseConnector {
       sourceUrl: this.settings.url
     }));
     this.cache = chunks;
+    this.cacheUrl = cacheKey;
     this.cacheAt = Date.now();
     return chunks;
   }

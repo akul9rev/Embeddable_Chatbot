@@ -316,6 +316,11 @@ class PostgresConnector extends BaseConnector {
     if (this.priceColumn && this.priceColumn !== 'price' && Object.prototype.hasOwnProperty.call(row, 'price') && out.originalPrice === undefined) {
       out.originalPrice = row.price;
     }
+    // If owner explicitly mapped stockColumn, don't let stale raw boolean flags contradict it!
+    if (this.stockColumn && this.stockColumn !== 'inStock' && this.stockColumn !== 'available') {
+      delete out.inStock;
+      delete out.available;
+    }
 
     for (const [srcCol, canonical] of Object.entries(this.fieldMap)) {
       mapAlias(srcCol, canonical, { force: true });

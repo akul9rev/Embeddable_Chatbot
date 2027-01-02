@@ -41,6 +41,18 @@ class BusinessProfileStore {
     return this.save(configId, profileData, note);
   }
 
+  async deleteAsync(configId) {
+    if (this.storage?.mode === 'postgres' && typeof this.storage.deleteBusinessProfile === 'function') {
+      return this.storage.deleteBusinessProfile(configId);
+    }
+    const p = this.profilePath(configId);
+    if (fs.existsSync(p)) {
+      fs.unlinkSync(p);
+      return true;
+    }
+    return false;
+  }
+
   profilePath(configId) {
     const safe = String(configId || 'default').toLowerCase().replace(/[^a-z0-9_-]/g, '');
     if (!safe) throw new Error('Invalid configId for business profile.');

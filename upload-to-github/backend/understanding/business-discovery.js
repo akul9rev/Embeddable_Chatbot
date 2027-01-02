@@ -16,6 +16,9 @@ const { validateFieldMappings } = require('./mapping-validator');
 const { compileKnowledgeProfile } = require('./knowledge-compiler');
 const { inferSchemaFromRecords } = require('./schema-discovery');
 
+const { splitCsvLines } = require('../connectors/csv-connector');
+const { parsePriceValue } = require('../connectors/json-connector');
+
 const MAX_SPREADSHEET_BYTES = 2 * 1024 * 1024;
 const MAX_SPREADSHEET_ROWS = 10000;
 
@@ -42,10 +45,12 @@ function parseCsvLine(line) {
 function cleanCellValue(raw) {
   const trimmed = String(raw ?? '').trim();
   if (!trimmed) return null;
+  // Preserve uppercase 2-letter "NO" (Norway country code / variant) as a string!
+  if (trimmed === 'NO') return 'NO';
   if (/^(true|yes|available|in\s*stock)$/i.test(trimmed)) return true;
   if (/^(false|no|unavailable|sold\s*out|out\s*of\s*stock)$/i.test(trimmed)) return false;
-  // Indian / US currency strings: "₹3,499", "Rs. 1,200.50", "$99"
-  const money = trimmed.match(/^[₹$€£]?\s*(?:rs\.?\s*)?(-?\d[\d,]*(?:\.\d+)?)$/i);
+  // Indian / US currency strings: "₹3,499", "Rs. 1,200.50", "$99", "USD 99", "99 INR"
+  const money = trimmed.match(/^(?:[₹$€£]|(?:rs\.?|inr|usd|eur|gbp)\s+)?(-?\d[\d,]*(?:\.\d+)?)(?:\s*(?:inr|usd|eur|gbp))?$/i);
   if (money && !/^0\d+$/.test(money[1])) {
     const num = Number(money[1].replace(/,/g, ''));
     if (Number.isFinite(num)) return num;
@@ -74,23 +79,23 @@ function analyzeSpreadsheetCsv(csvText, { sourceName = 'Uploaded Spreadsheet' } 
     { id: 'connecting', label: 'Connecting to your spreadsheet', done: true }
   ];
 
-  const allLines = text.split(/\r?\n/).filter(l => l.trim() && !/^[,\s"]+$/.test(l));
-  if (allLines.length < 2) {
+  const allRows = splitCsvLines(text).filter(cells => cells.some(c => String(c || '').trim()));
+  if (allRows.length < 2) {
     throw new Error('Spreadsheet needs a header row and at least one data row.');
   }
 
   // Auto-detect header row (first row with >= 2 non-empty text cells)
   let headerIdx = 0;
-  for (let i = 0; i < Math.min(5, allLines.length); i += 1) {
-    const cells = parseCsvLine(allLines[i]).filter(Boolean);
+  for (let i = 0; i < Math.min(5, allRows.length); i += 1) {
+    const cells = allRows[i].filter(Boolean);
     if (cells.length >= 2 && cells.some(c => /[a-zA-Z]/.test(c))) {
       headerIdx = i;
       break;
     }
   }
 
-  const headers = dedupeHeaders(parseCsvLine(allLines[headerIdx]));
-  const dataLines = allLines.slice(headerIdx + 1);
+  const headers = dedupeHeaders(allRows[headerIdx]);
+  const dataLines = allRows.slice(headerIdx + 1);
   if (dataLines.length > MAX_SPREADSHEET_ROWS) {
     throw new Error(`Spreadsheet has ${dataLines.length.toLocaleString()} rows, exceeding the maximum supported limit of ${MAX_SPREADSHEET_ROWS.toLocaleString()} rows per upload. Split the file or connect a read-only database.`);
   }
@@ -98,7 +103,7 @@ function analyzeSpreadsheetCsv(csvText, { sourceName = 'Uploaded Spreadsheet' } 
   const records = [];
   let skippedRowCount = 0;
   for (let i = 0; i < dataLines.length; i += 1) {
-    const vals = parseCsvLine(dataLines[i]);
+    const vals = dataLines[i];
     if (vals.every(v => !String(v).trim())) {
       skippedRowCount += 1;
       continue;
@@ -296,21 +301,61 @@ function applyBusinessRulesToRecords(rawRecords = [], normalizedRows = [], allow
   const sampleRaw = rawRecords[0] || {};
 
   for (const rule of ordered) {
-    if (rule.operator === 'use_field_as' && rule.field && rule.targetRole === 'selling_price') {
+    if (rule.operator === 'use_field_as' && rule.field) {
       const check = findRawFieldValue(sampleRaw, rule.field);
       if (!check.found) {
         warnings.push(`Rule skipped: column "${rule.field}" was not found in the spreadsheet.`);
         continue;
       }
+      const role = rule.targetRole || 'selling_price';
+      const canonical = ROLE_TO_CANONICAL[role] || (role === 'selling_price' ? 'sellingPrice' : null);
+      if (!canonical) {
+        warnings.push(`Rule skipped: unsupported target role "${role}".`);
+        continue;
+      }
       for (const entry of activePairs) {
         const hit = findRawFieldValue(entry.raw, rule.field);
-        if (hit.found && typeof hit.value === 'number' && Number.isFinite(hit.value)) {
-          entry.norm.sellingPrice = hit.value;
-          entry.norm.price = hit.value;
+        if (!hit.found) continue;
+        if (canonical === 'sellingPrice' || canonical === 'originalPrice' || canonical === 'discountedPrice' || canonical === 'taxInclusivePrice' || canonical === 'taxExclusivePrice') {
+          const parsed = parsePriceValue(hit.value);
+          if (parsed !== null) {
+            entry.norm[canonical] = parsed;
+            if (canonical === 'sellingPrice') entry.norm.price = parsed;
+          }
+        } else if (canonical === 'stock') {
+          const num = Number(hit.value);
+          if (Number.isFinite(num)) entry.norm.stock = num;
+        } else {
+          entry.norm[canonical] = hit.value;
         }
       }
-      nextAllowed.add('sellingPrice');
+      nextAllowed.add(canonical);
+      if (canonical === 'sellingPrice') nextAllowed.add('price');
+      appliedRules.push(rule);
+    } else if (rule.operator === 'use_field_when_true' && rule.field && rule.secondaryField) {
+      const checkPrimary = findRawFieldValue(sampleRaw, rule.field);
+      const checkFlag = findRawFieldValue(sampleRaw, rule.secondaryField);
+      if (!checkPrimary.found || !checkFlag.found) {
+        warnings.push(`Rule skipped: column "${rule.field}" or condition "${rule.secondaryField}" was not found in the spreadsheet.`);
+        continue;
+      }
+      for (const entry of activePairs) {
+        const flagHit = findRawFieldValue(entry.raw, rule.secondaryField);
+        const flagVal = flagHit.value;
+        const isActive = flagVal === true || /^(true|yes|1|active|on|enabled|on_sale)$/i.test(String(flagVal ?? '').trim());
+        const valHit = findRawFieldValue(entry.raw, rule.field);
+        const parsed = parsePriceValue(valHit.value);
+        if (isActive && parsed !== null) {
+          entry.norm.discountedPrice = parsed;
+          entry.norm.saleActive = true;
+          entry.norm.price = parsed;
+        } else {
+          entry.norm.saleActive = false;
+          entry.norm.price = resolveEffectivePrice(entry.norm);
+        }
+      }
       nextAllowed.add('price');
+      nextAllowed.add('discountedPrice');
       appliedRules.push(rule);
     } else if (rule.operator === 'price_unit_scale' && Number(rule.scale) > 1) {
       const scale = Number(rule.scale);
@@ -342,21 +387,26 @@ function applyBusinessRulesToRecords(rawRecords = [], normalizedRows = [], allow
         const rawHit = findRawFieldValue(entry.raw, rule.field);
         const normVal = entry.norm[rule.field];
         const candidate = normVal !== undefined ? normVal : (rawHit.found ? rawHit.value : undefined);
-        // Also check common aliases ("qty" / "available" / "stock") when rule references "stock"
         const resolved = candidate !== undefined
           ? candidate
-          : (rule.field === 'stock' ? (findRawFieldValue(entry.raw, 'qty').value ?? findRawFieldValue(entry.raw, 'available_quantity').value) : undefined);
+          : (rule.field === 'stock' ? (findRawFieldValue(entry.raw, 'qty').value ?? findRawFieldValue(entry.raw, 'available_quantity').value ?? findRawFieldValue(entry.raw, 'available').value) : undefined);
+        if (typeof resolved === 'boolean') return resolved ? 1 > minVal : 0 > minVal;
+        if (typeof resolved === 'string') {
+          const low = resolved.trim().toLowerCase();
+          if (/^(available|in\s*stock|yes|true)$/.test(low)) return 1 > minVal;
+          if (/^(unavailable|out\s*of\s*stock|sold\s*out|no|false)$/.test(low)) return 0 > minVal;
+        }
         return Number(resolved ?? 0) > minVal;
       });
       appliedRules.push(rule);
     } else if (rule.operator === 'hide_field' && rule.field) {
-      const fLow = String(rule.field).toLowerCase();
+      const fNorm = String(rule.field).toLowerCase().replace(/[^a-z0-9]/g, '');
       for (const f of [...nextAllowed]) {
-        if (f.toLowerCase() === fLow) nextAllowed.delete(f);
+        if (f.toLowerCase().replace(/[^a-z0-9]/g, '') === fNorm) nextAllowed.delete(f);
       }
       for (const entry of activePairs) {
         for (const k of Object.keys(entry.norm)) {
-          if (k.toLowerCase() === fLow) delete entry.norm[k];
+          if (k.toLowerCase().replace(/[^a-z0-9]/g, '') === fNorm) delete entry.norm[k];
         }
       }
       appliedRules.push(rule);

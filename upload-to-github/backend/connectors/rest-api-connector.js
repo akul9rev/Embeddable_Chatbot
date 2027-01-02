@@ -12,7 +12,8 @@ function extractAtPath(obj, dotPath) {
   const parts = String(dotPath).split('.').filter(Boolean);
   let cur = obj;
   for (const part of parts) {
-    if (cur == null || typeof cur !== 'object') return undefined;
+    if (part === '__proto__' || part === 'constructor' || part === 'prototype') return undefined;
+    if (cur == null || typeof cur !== 'object' || !Object.prototype.hasOwnProperty.call(cur, part)) return undefined;
     cur = cur[part];
   }
   return cur;

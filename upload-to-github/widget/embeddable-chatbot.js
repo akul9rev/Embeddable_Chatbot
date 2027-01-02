@@ -135,7 +135,8 @@
     out = out.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
     out = out.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
     out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+|tel:[^\s)]+)\)/g, (m, label, url) => {
-      return `<a class="ec-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      // `url` is already HTML-escaped from renderMarkdown() — avoid double-escaping `&` to `&amp;amp;`!
+      return `<a class="ec-link" href="${url.replace(/"/g, '&quot;')}" target="_blank" rel="noopener noreferrer">${label}</a>`;
     });
     return out;
   }
@@ -1320,6 +1321,10 @@
         return this.sendStandard(message, signal);
       }
 
+      if (res.status === 400 || res.status === 429) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Request failed.');
+      }
       if (!res.ok || !res.body) return this.sendStandard(message, signal);
 
       const reader = res.body.getReader();
@@ -1423,11 +1428,18 @@
 
     updateConfig(newConfig = {}) {
       const prevConfigId = this.config.configId;
+      const prevToken = this.config.customerToken || '';
       this.config = this.normalizeConfig({ ...this.config, ...newConfig });
       this.storagePrefix = `ec_v3_${this.config.configId}`;
       this.applyThemeVariables();
-      if (this.config.configId !== prevConfigId) {
+      if (this.chatWindow) this.chatWindow.setAttribute('aria-label', this.config.title);
+      const tokenChanged = (this.config.customerToken || '') !== prevToken;
+      if (this.config.configId !== prevConfigId || tokenChanged) {
         this.stopGenerating();
+        if (this.activePanel) this.togglePanel(null);
+        this.unreadCount = 0;
+        this.updateBadge();
+        this.lastFailedMessage = null;
         this.messages = [];
         this.messagesEl.innerHTML = '';
         this.sessionId = this.loadOrCreateSessionId();
