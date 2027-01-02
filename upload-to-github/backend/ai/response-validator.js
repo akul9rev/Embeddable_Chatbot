@@ -211,9 +211,10 @@ function normalizeWarrantyMonths(num, unit) {
 
 function extractWarrantyClaims(text) {
   const out = [];
-  const re = /\b(?:(\d+|one|two|three|four|five|ten)[- ]?(year|month|day)s?\s+(?:warranty|guarantee)|warranty\b[^.!?]{0,28}?\b(\d+|one|two|three|four|five|ten)\s*(year|month|day)s?|(lifetime)\s+(?:warranty|guarantee)|warranty\b[^.!?]{0,20}?\blifetime|(money[- ]?back)\s+guarantee)\b/gi;
+  const re = /\b(?:(\d+|one|two|three|four|five|ten)[- ]?(year|month|day)s?\s+(?:warranty|guarantee|protection\s+plan)|(?:warranty|guarantee|cover(?:ed|s)?(?:\s+[a-z]+){0,3})\b[^.!?]{0,28}?\b(\d+|one|two|three|four|five|ten)\s*(year|month|day)s?|(lifetime)\s+(?:warranty|guarantee)|warranty\b[^.!?]{0,20}?\blifetime|(money[- ]?back)\s+guarantee)\b/gi;
   let m;
   while ((m = re.exec(text)) !== null) {
+    if (isNegatedClaimRefusal(text, m.index, m[0].length)) continue;
     if (m[5] || /\blifetime\b/i.test(m[0])) out.push({ kind: 'lifetime', raw: m[0] });
     else if (m[6]) out.push({ kind: 'moneyback', raw: m[0] });
     else {
@@ -228,16 +229,17 @@ function extractWarrantyClaims(text) {
 
 function extractDeliveryClaims(text) {
   const out = [];
-  const re = /\b(?:deliver(?:y|ed|s|ing)?|arriv(?:e|es|ed|ing)|ships?|shipping|receive(?:d)?)\s+(?:takes?|in|within|by|on)?\s*(\d+|one|two|three|four|five|seven|ten)(?:\s*-\s*(\d+))?\s*(?:business\s+)?(hours?|days?|weeks?)\b|\b(same[- ]?day)\s+(?:delivery|shipping)\b|\b(next[- ]?day)\s+(?:delivery|shipping)\b|\b(?:arriv(?:e|es|ing)|deliver(?:ed|y)|ships?)\s+(tomorrow|today|tonight|overnight)\b/gi;
+  const re = /\b(?:deliver(?:y|ed|s|ing)?|arriv(?:e|es|ed|ing)|ships?|shipping|receive(?:d)?|reach(?:es|ing)?(?:\s+you)?)\s+(?:takes?|in|within|by|on)?\s*(\d+|one|two|three|four|five|seven|ten|twenty[- ]four)(?:\s*-\s*(\d+))?\s*(?:business\s+)?(hours?|days?|weeks?)\b|\b(same[- ]?day)\s+(?:delivery|shipping)\b|\b(next[- ]?day)\s+(?:delivery|shipping)\b|\b(?:arriv(?:e|es|ing)|deliver(?:ed|y)|ships?|doorstep)\s+(tomorrow|today|tonight|overnight)\b/gi;
   let m;
   while ((m = re.exec(text)) !== null) {
+    if (isNegatedClaimRefusal(text, m.index, m[0].length)) continue;
     if (m[4]) out.push({ kind: 'same_day', raw: m[0] });
     else if (m[5]) out.push({ kind: 'next_day', raw: m[0] });
     else if (m[6]) {
       const t = m[6].toLowerCase();
       out.push({ kind: t === 'today' || t === 'tonight' ? 'same_day' : 'next_day', raw: m[0] });
     } else {
-      const n1 = parseNumOrWord(m[1]);
+      const n1 = /^twenty[- ]four$/i.test(m[1]) ? 24 : parseNumOrWord(m[1]);
       const n2 = m[2] ? parseNumOrWord(m[2]) : null;
       const u = normalizeDurationUnit(m[3]);
       out.push({ kind: n2 !== null ? `${n1}-${n2}_${u}` : `${n1}_${u}`, raw: m[0] });
@@ -248,11 +250,12 @@ function extractDeliveryClaims(text) {
 
 function extractReturnWindowClaims(text) {
   const out = [];
-  const re = /\b(?:return(?:s|ed|able)?|refund(?:s|ed)?|send\s+(?:it\s+)?back)\s+(?:[a-z0-9\s]{0,24}\s+)?(?:within|for|up\s+to)\s+(\d+|seven|fourteen|thirty|sixty|ninety)\s*(days?|weeks?|months?)\b|\b(\d+|seven|fourteen|thirty|sixty|ninety)[- ]day\s+returns?\b/gi;
+  const re = /\b(?:return(?:s|ed|able)?|refund(?:s|ed)?|send\s+(?:it\s+)?back)\s+(?:[a-z0-9\s]{0,24}\s+)?(?:within|for|up\s+to)\s+(\d+|seven|fourteen|thirty|sixty|ninety)\s*(days?|weeks?|months?)\b|\b(\d+|seven|fourteen|thirty|sixty|ninety)[- ]day\s+returns?\b|\b(?:have|within)\s+(\d+|seven|fourteen|thirty|sixty|ninety)\s*(days?|weeks?|months?)\s+to\s+(?:return|send\s+[^.!?]{0,20}\s+back)\b/gi;
   let m;
   while ((m = re.exec(text)) !== null) {
-    const num = parseNumOrWord(m[1] || m[3]);
-    const unit = normalizeDurationUnit(m[2] || 'day');
+    if (isNegatedClaimRefusal(text, m.index, m[0].length)) continue;
+    const num = parseNumOrWord(m[1] || m[3] || m[4]);
+    const unit = normalizeDurationUnit(m[2] || m[5] || 'day');
     out.push({ kind: `${num}_${unit}`, raw: m[0] });
   }
   return out;
@@ -260,7 +263,7 @@ function extractReturnWindowClaims(text) {
 
 function extractRatingClaims(text) {
   const out = [];
-  const re = /\b(\d(?:\.\d)?)[- ]?stars?\b|\b(?:rated|scores?|average\s+of)\s+(\d(?:\.\d)?)(?:\s*(?:\/|out\s+of)\s*5)?\b|\b(\d(?:\.\d)?)\s+out\s+of\s+5\b/gi;
+  const re = /\b(\d(?:\.\d)?)[- ]?stars?\b|\b(?:rated|scores?|average\s+of)(?:\s+a)?\s+(\d(?:\.\d)?)(?:\s*(?:\/|out\s+of)\s*5)?\b|\b(\d(?:\.\d)?)\s*(?:\/|out\s+of)\s*5\b/gi;
   let m;
   while ((m = re.exec(text)) !== null) {
     const val = Number(m[1] || m[2] || m[3]);
@@ -269,9 +272,16 @@ function extractRatingClaims(text) {
   return out;
 }
 
-function isNegatedClaimRefusal(text, matchIdx) {
+function isNegatedClaimRefusal(text, matchIdx, matchLen = 0) {
   const before = text.slice(Math.max(0, matchIdx - 48), matchIdx).toLowerCase();
-  return /\b(?:don'?t|do\s+not|no|not|without|never|aren'?t|isn'?t|cannot|can'?t|unconfirmed|unavailable|unverified|not\s+listed|not\s+provided|not\s+offered|not\s+included)\b/.test(before);
+  const after = text.slice(matchIdx + matchLen, Math.min(text.length, matchIdx + matchLen + 36)).toLowerCase();
+  if (/\b(?:don'?t|do\s+not|no|not|without|never|aren'?t|isn'?t|cannot|can'?t|unconfirmed|unavailable|unverified|not\s+listed|not\s+provided|not\s+offered|not\s+included)\b/.test(before)) {
+    return true;
+  }
+  if (/^\s+(?:is|are|was|will)?\s*(?:not|n't)\s+(?:available|offered|included|guaranteed|confirmed|supported|provided)\b|^\s+isn'?t\s+(?:available|offered|included|confirmed)\b|^\s+aren'?t\s+(?:available|offered|included)\b/.test(after)) {
+    return true;
+  }
+  return false;
 }
 
 function validatePolicyAndPromiseClaims(raw, kbTextLow, entities = []) {
@@ -288,9 +298,9 @@ function validatePolicyAndPromiseClaims(raw, kbTextLow, entities = []) {
     }
   }
 
-  // 2. Non-numeric discount & promo phrases ("half price", "buy one get one", etc.)
+  // 2. Non-numeric discount & promo phrases ("half price", "discounted by half", "buy one get one", etc.)
   const PROMO_CLAIMS = [
-    { re: /\bhalf[\s-]price\b|\b50\s*%\s*off\b/i, label: 'half price' },
+    { re: /\bhalf[\s-]price\b|\bhalf\s+off\b|\bdiscounted\s+by\s+half\b|\b50\s*%\s*off\b/i, label: 'half price' },
     { re: /\bbuy\s+(?:one|1)\s+get\s+(?:one|1)\b|\bbogo\b/i, label: 'buy one get one' },
     { re: /\b(?:flash\s+sale|clearance\s+sale|special\s+promo(?:tion)?)\b/i, label: 'unverified promotion' }
   ];
@@ -343,10 +353,15 @@ function validatePolicyAndPromiseClaims(raw, kbTextLow, entities = []) {
     }
   }
 
-  // 7. Domain-level Shipping/Delivery Cost & Policy Promises (catches "at no extra cost", "ships free", "no shipping fee", etc.!)
-  const FREE_SHIP_RE = /\b(?:free\s+(?:\w+\s+)?(?:shipping|delivery)|(?:shipping|delivery)\s+(?:is|comes|will\s+be)\s+free|ships?\s+(?:for\s+)?free|ships?\s+at\s+no\s+(?:extra\s+|additional\s+)?(?:cost|charge|fee)|no\s+(?:extra\s+|additional\s+)?(?:shipping|delivery)\s+(?:cost|charge|fee)|at\s+no\s+(?:extra\s+|additional\s+)?cost|zero\s+(?:shipping|delivery)\s+(?:cost|fee)|complimentary\s+(?:shipping|delivery)|shipping\s+is\s+included)\b/i;
-  if (FREE_SHIP_RE.test(raw) && !FREE_SHIP_RE.test(kbTextLow)) {
-    return { ok: false, reason: 'unverified_policy_claim', offendingClaim: 'free shipping', text: '' };
+  // 7. Domain-level Shipping/Delivery Cost & Policy Promises (honors negated refusals!)
+  const FREE_SHIP_SRC = '\\b(?:free\\s+(?:\\w+\\s+)?(?:shipping|delivery)|(?:shipping|delivery)\\s+(?:is|comes|will\\s+be)\\s+free|ships?\\s+(?:for\\s+)?free|ships?\\s+at\\s+no\\s+(?:extra\\s+|additional\\s+)?(?:cost|charge|fee)|no\\s+(?:extra\\s+|additional\\s+)?(?:shipping|delivery)\\s+(?:cost|charge|fee)|at\\s+no\\s+(?:extra\\s+|additional\\s+)?cost|zero\\s+(?:shipping|delivery)\\s+(?:cost|charges?|fee|fees)|complimentary\\s+(?:\\w+\\s+)?(?:shipping|delivery)|shipping\\s+is\\s+included)\\b';
+  const kbAllowsFreeShip = new RegExp(FREE_SHIP_SRC, 'i').test(kbTextLow);
+  const freeShipRe = new RegExp(FREE_SHIP_SRC, 'gi');
+  let fsm;
+  while ((fsm = freeShipRe.exec(raw)) !== null) {
+    if (!kbAllowsFreeShip && !isNegatedClaimRefusal(raw, fsm.index, fsm[0].length)) {
+      return { ok: false, reason: 'unverified_policy_claim', offendingClaim: 'free shipping', text: '' };
+    }
   }
   const POLICY_CLAIMS = [
     { re: /\b24\/7\s+(?:support|availability|service)\b/i, label: '24/7 support' },
@@ -460,12 +475,14 @@ function validateModelResponse(text, context = {}) {
           }
         }
 
-        // 3. Stock quantity validation ("Orbit has 75 units left.", "There are 75 Orbit units left.")
+        // 3. Stock quantity validation ("Orbit has 75 units left.", "Orbit has only one unit left.")
         if (activeEntities.length > 0) {
-          const qtyRe = /\b(\d[\d,]*)\s+(?:[a-z]+\s+){0,2}(?:units?|items?|pieces?|pcs)\s*(?:left|remaining|in\s+stock|available)?\b|\b(?:only\s+|has\s+|have\s+|there\s+(?:are|is)\s+)(\d[\d,]*)\s+(?:left|remaining|available|in\s+stock)\b/gi;
+          const qtyRe = /\b(\d[\d,]*|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:[a-z]+\s+){0,2}(?:units?|items?|pieces?|pcs)\s*(?:left|remaining|in\s+stock|available)?\b|\b(?:only\s+|has\s+|have\s+|there\s+(?:are|is)\s+)(\d[\d,]*|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:left|remaining|available|in\s+stock)\b/gi;
+          const SMALL_WORD = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
           let qm;
           while ((qm = qtyRe.exec(clause)) !== null) {
-            const qty = Number((qm[1] || qm[2]).replace(/,/g, ''));
+            const tok = String(qm[1] || qm[2]).toLowerCase().replace(/,/g, '');
+            const qty = tok in SMALL_WORD ? SMALL_WORD[tok] : Number(tok);
             if (!Number.isFinite(qty)) continue;
             for (const ent of activeEntities) {
               if (ent.stock !== null && qty !== ent.stock) {

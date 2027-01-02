@@ -164,6 +164,11 @@ class PostgresConnector extends BaseConnector {
       return `${quoteIdent(col)} ${expr.operator} ${pushParam(numVal)}`;
     };
 
+    // Explicit currency filter when user specifies a currency (e.g. "under $600")
+    if (params.currencyExplicit && params.currency && this.allowedFields.includes('currency')) {
+      where.push(`UPPER(${quoteIdent('currency')}::text) = ${pushParam(String(params.currency).toUpperCase())}`);
+    }
+
     if (params.filterExpr && typeof params.filterExpr === 'object') {
       const exprSql = compileFilterExpr(params.filterExpr);
       if (exprSql) where.push(exprSql);

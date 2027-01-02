@@ -342,12 +342,18 @@ function composeRecordsReply(records = [], plan, options = {}) {
   const availNote = plan.availabilityStatus === 'out_of_stock'
     ? 'out-of-stock '
     : (plan.availabilityStatus === 'preorder' ? 'preorder ' : '');
+  const listCurrencies = (plan.sortBy === 'price_asc' || plan.sortBy === 'price_desc')
+    ? getDistinctCurrencies(records, 'INR')
+    : [];
+  const mixedSortNote = listCurrencies.length > 1
+    ? `\n\n*Note: These items use different currencies (${listCurrencies.join(', ')}), and automatic currency conversion isn't configured, so prices were not sorted across currencies.*`
+    : '';
   const header = isHinglishOrHindi(lang)
     ? `Yeh ${availNote}${label}${budgetNote} mile:`
     : `Here are the matching ${availNote}${label}${budgetNote}:`;
 
   return {
-    text: `${header}\n\n${lines.join('\n')}`,
+    text: `${header}\n\n${lines.join('\n')}${mixedSortNote}`,
     cards
   };
 }

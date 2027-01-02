@@ -408,8 +408,11 @@ function filterRecords(records, params = {}, connector, context = {}) {
     // Currency-aware budget / price range filters: NEVER compare raw numbers across currencies!
     const hasMax = params.maxPrice !== null && params.maxPrice !== undefined && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice));
     const hasMin = params.minPrice !== null && params.minPrice !== undefined && params.minPrice !== '' && Number.isFinite(Number(params.minPrice));
-    const enforceCurrency = Boolean((hasMax || hasMin) && params.currencyExplicit && params.currency);
-    const targetCurrency = enforceCurrency ? String(params.currency).toUpperCase() : null;
+    const rowCurrencies = (hasMax || hasMin) ? getDistinctCurrencies(rows, defaultCur) : [];
+    const enforceCurrency = Boolean((hasMax || hasMin) && ((params.currencyExplicit && params.currency) || rowCurrencies.length > 1));
+    const targetCurrency = enforceCurrency
+      ? String((params.currencyExplicit && params.currency) ? params.currency : defaultCur).toUpperCase()
+      : null;
     if (enforceCurrency) {
       rows = rows.filter(r => getRecordCurrency(r, defaultCur) === targetCurrency);
     }

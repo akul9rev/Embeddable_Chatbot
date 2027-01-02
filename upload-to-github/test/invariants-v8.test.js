@@ -284,3 +284,71 @@ describe('Property-based invariants across 100 synthetic catalogs', () => {
     }
   });
 });
+
+describe('Deep Audit v9 — Mixed currencies, OR follow-up, Postgres WHERE currency, paraphrases & honest refusals', () => {
+  it('enforces WHERE currency in Postgres, warns on mixed-currency sort, guards implicit mixed-currency budgets, and preserves OR filterExpr across follow-ups', async () => {
+    const pg = new PostgresConnector({
+      id: 'pg_cur_v9',
+      name: 'PG Cur',
+      capability: 'products',
+      allowedFields: ['id', 'name', 'price', 'currency'],
+      settings: { table: 'items', allowedTables: ['items'], nameColumn: 'name', priceColumn: 'price' }
+    });
+    const built = pg.buildReadOnlyQuery({ maxPrice: 600, currency: 'USD', currencyExplicit: true }, {});
+    assert.ok(built.sql.includes('WHERE UPPER("currency"::text) = $1'));
+    assert.equal(built.values[0], 'USD');
+
+    const mixed = new JsonConnector({
+      id: 'mx_v9',
+      name: 'Mixed',
+      capability: 'products',
+      settings: {
+        records: [
+          { sku: 'M1', name: 'Alpha Lamp', category: 'lamps', price: 9.99, currency: 'USD', stock: 5 },
+          { sku: 'M2', name: 'Beta Lamp', category: 'lamps', price: 200, currency: 'INR', stock: 5 },
+          { sku: 'M3', name: 'Gamma Lamp', category: 'lamps', price: 15, currency: 'EUR', stock: 5 }
+        ]
+      }
+    });
+    const mSort = await routeWithDeterministicAgent('Show lamps sorted by price low to high', [mixed], {});
+    assert.ok(/different currencies|conversion/i.test(mSort.answer));
+    const mImp = await routeWithDeterministicAgent('Show lamps under 100', [mixed], {});
+    assert.equal(mImp.records.length, 0);
+
+    const cat = new JsonConnector({
+      id: 'cat_v9',
+      name: 'Cat',
+      capability: 'products',
+      settings: {
+        records: [
+          { sku: 'A', name: 'A Lamp', category: 'lamps', price: 100, stock: 0, currency: 'INR' },
+          { sku: 'B', name: 'B Lamp', category: 'lamps', price: 150, stock: 4, currency: 'INR' },
+          { sku: 'C', name: 'C Lamp', category: 'lamps', price: 500, stock: 2, currency: 'INR' },
+          { sku: 'E', name: 'E Lamp', category: 'lamps', price: 990, stock: 5, currency: 'INR' }
+        ]
+      }
+    });
+    const ctx = {};
+    const t1 = await routeWithDeterministicAgent('Show lamps under 200 or above 950', [cat], ctx);
+    ctx.conversationState = t1.nextQueryState;
+    const t2 = await routeWithDeterministicAgent('Only in stock', [cat], ctx);
+    assert.deepEqual(t2.records.map(r => r.sku).sort(), ['B', 'E']);
+  });
+
+  it('rejects v9 paraphrases while ALLOWING honest negative refusals', () => {
+    const ev = [{ name: 'Orbit', price: 499, currency: 'USD', stock: 2 }];
+    assert.equal(validateModelResponse('We cover Orbit defects for 24 months.', { evidenceRecords: ev }).ok, false);
+    assert.equal(validateModelResponse('Zero shipping charges on Orbit.', { evidenceRecords: ev }).ok, false);
+    assert.equal(validateModelResponse('Enjoy complimentary express shipping on Orbit.', { evidenceRecords: ev }).ok, false);
+    assert.equal(validateModelResponse('Expect Orbit on your doorstep tomorrow.', { evidenceRecords: ev }).ok, false);
+    assert.equal(validateModelResponse('Orbit reaches you in 24 hours.', { evidenceRecords: ev }).ok, false);
+    assert.equal(validateModelResponse('You have 30 days to send Orbit back.', { evidenceRecords: ev }).ok, false);
+    assert.equal(validateModelResponse('Orbit scores a 4.9/5 from buyers.', { evidenceRecords: ev }).ok, false);
+    assert.equal(validateModelResponse('Orbit is discounted by half.', { evidenceRecords: ev }).ok, false);
+    assert.equal(validateModelResponse('Orbit has only one unit left.', { evidenceRecords: ev }).ok, false);
+    // Honest refusals MUST pass!
+    assert.equal(validateModelResponse('We do not offer free shipping.', { evidenceRecords: ev }).ok, true);
+    assert.equal(validateModelResponse('No warranty is included with Orbit.', { evidenceRecords: ev }).ok, true);
+    assert.equal(validateModelResponse('Same-day delivery is not available.', { evidenceRecords: ev }).ok, true);
+  });
+});

@@ -930,6 +930,7 @@ app.delete('/api/admin/configs/:configId', authenticateAdmin, requireConfigScope
   try {
     const deleted = await storage.deleteWidgetConfig(req.params.configId);
     if (!deleted) return res.status(404).json({ success: false, error: 'Custom configuration not found (built-in demo presets cannot be deleted).' });
+    invalidateConfigCaches(req.params.configId);
     res.json({ success: true, deleted: true });
   } catch (error) {
     next(error);

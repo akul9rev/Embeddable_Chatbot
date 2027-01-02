@@ -111,6 +111,9 @@ function buildQueryPlan(message, prevState = null, options = {}) {
   // Residual search query excludes already-structured category/price/filler tokens
   const residual = category ? '' : extractProductTypeTokens(entities.normalized).join(' ');
 
+  const filterExpr = entities.filterExpr
+    || (isFollowUp && !isCategorySwitch && entities.minPrice === null && entities.maxPrice === null ? (prevState.filterExpr || null) : null);
+
   return {
     intent: classified.intent,
     intentConfidence: classified.confidence,
@@ -149,7 +152,7 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     maxPrice,
     minPriceInclusive,
     maxPriceInclusive,
-    filterExpr: entities.filterExpr || null,
+    filterExpr,
     minStock: entities.minStock,
     minStockInclusive: entities.minStockInclusive !== false,
     maxStock: entities.maxStock,
