@@ -4,9 +4,14 @@ const SECRET_LEAK_RE = /\b(?:AIza[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z]{20,}|GEMINI_
 
 const CURRENCY_MAP = {
   '₹': 'INR', 'rs': 'INR', 'rs.': 'INR', 'inr': 'INR', 'rupee': 'INR', 'rupees': 'INR',
-  '$': 'USD', 'usd': 'USD', 'dollar': 'USD', 'dollars': 'USD',
+  '$': 'USD', 'us$': 'USD', 'usd': 'USD', 'dollar': 'USD', 'dollars': 'USD',
   '€': 'EUR', 'eur': 'EUR', 'euro': 'EUR', 'euros': 'EUR',
-  '£': 'GBP', 'gbp': 'GBP', 'pound': 'GBP', 'pounds': 'GBP'
+  '£': 'GBP', 'gbp': 'GBP', 'pound': 'GBP', 'pounds': 'GBP',
+  'au$': 'AUD', 'a$': 'AUD', 'aud': 'AUD',
+  'ca$': 'CAD', 'c$': 'CAD', 'cad': 'CAD',
+  'aed': 'AED', 'dhs': 'AED', 'dhs.': 'AED', 'dh': 'AED', 'dh.': 'AED',
+  '¥': 'JPY', 'jpy': 'JPY', 'yen': 'JPY',
+  'chf': 'CHF', 'sgd': 'SGD', 's$': 'SGD', 'hkd': 'HKD', 'hk$': 'HKD', 'nzd': 'NZD', 'nz$': 'NZD', 'cny': 'CNY'
 };
 
 /**
@@ -22,7 +27,7 @@ function extractCurrencyMentions(text) {
   const markUsed = (start, end) => usedRanges.push([start, end]);
   const isUsed = (start, end) => usedRanges.some(([a, b]) => start < b && end > a);
 
-  const prefixRe = /(₹|rs\.?|inr|\$|usd|€|eur|£|gbp)\s*(\d[\d,]*(?:\.\d+)?)/gi;
+  const prefixRe = /(au\$|a\$|ca\$|c\$|us\$|sg\$|s\$|hk\$|nz\$|₹|rs\.?|inr|\$|usd|€|eur|£|gbp|aud|cad|aed|dhs\.?|dh\.?|¥|jpy|chf|sgd|hkd|nzd|cny)\s*(\d[\d,]*(?:\.\d+)?)/gi;
   let m;
   while ((m = prefixRe.exec(s)) !== null) {
     const amount = Number(m[2].replace(/,/g, ''));
@@ -33,7 +38,7 @@ function extractCurrencyMentions(text) {
     }
   }
 
-  const suffixRe = /\b(\d[\d,]*(?:\.\d+)?)\s*(dollars?|rupees?|euros?|pounds?|usd|inr|eur|gbp)\b/gi;
+  const suffixRe = /\b(\d[\d,]*(?:\.\d+)?)\s*(dollars?|rupees?|euros?|pounds?|yen|usd|inr|eur|gbp|aud|cad|aed|dhs\.?|jpy|chf|sgd|hkd|nzd|cny)\b/gi;
   while ((m = suffixRe.exec(s)) !== null) {
     const start = m.index;
     const end = start + m[0].length;

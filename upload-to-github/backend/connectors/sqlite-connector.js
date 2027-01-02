@@ -345,8 +345,14 @@ class SqliteConnector extends BaseConnector {
             explicitCurrency: this.currencyColumn ? out[this.currencyColumn] : null,
             defaultCurrency: this.defaultCurrency
           });
-          if (m.ok && m.reliable && out.price === undefined) out.price = m.amount;
-          if (m.currency && out.currency === undefined) out.currency = m.currency;
+          if (m.ok && m.reliable && out.price === undefined) {
+            out.price = m.amount;
+          }
+          if (m.reason === 'currency_conflict') {
+            out.currency = '__CONFLICT__';
+          } else if (m.currency && (out.currency === undefined || out.currency === null || String(out.currency).trim() === '')) {
+            out.currency = m.currency;
+          }
         }
         return out;
       });

@@ -1013,13 +1013,13 @@ class StorageAdapter {
   async saveFeedback(entry) {
     await this.ensureReady();
     const record = {
-      id: 'fb_' + crypto.randomBytes(6).toString('hex'),
+      id: entry.id || ('fb_' + crypto.randomBytes(6).toString('hex')),
       configId: sanitizeConfigId(entry.configId || 'default'),
       sessionId: String(entry.sessionId || '').slice(0, 128),
       messageId: String(entry.messageId || '').slice(0, 64),
       rating: entry.rating === 'down' ? 'down' : 'up',
       comment: String(entry.comment || '').slice(0, 500),
-      createdAt: new Date().toISOString()
+      createdAt: entry.createdAt || new Date().toISOString()
     };
 
     if (this.dbReady && this.pool) {
@@ -1045,6 +1045,11 @@ class StorageAdapter {
         params.push(sanitizeConfigId(filters.configId));
         where.push(`config_id = $${params.length}`);
       }
+      if (Array.isArray(filters.allowedConfigIds)) {
+        if (!filters.allowedConfigIds.length) return [];
+        params.push(filters.allowedConfigIds.map(id => sanitizeConfigId(id)));
+        where.push(`config_id = ANY($${params.length})`);
+      }
       const res = await this.pool.query(
         `SELECT id, config_id AS "configId", rating, comment, created_at AS "createdAt"
          FROM ec_feedback ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC LIMIT 500`,
@@ -1056,6 +1061,10 @@ class StorageAdapter {
     if (filters.configId) {
       const cid = sanitizeConfigId(filters.configId);
       list = list.filter(f => f.configId === cid);
+    }
+    if (Array.isArray(filters.allowedConfigIds)) {
+      const allow = new Set(filters.allowedConfigIds.map(id => sanitizeConfigId(id)));
+      list = list.filter(f => allow.has(sanitizeConfigId(f.configId || 'default')));
     }
     return list;
   }
@@ -1109,7 +1118,7 @@ class StorageAdapter {
 
     const leads = (await this.listLeads({ configId: cid, allowedConfigIds })).filter(l => l.createdAt >= cutoff);
     const unanswered = (await this.listUnanswered({ configId: cid, allowedConfigIds, status: 'open' }));
-    const feedback = (await this.listFeedback({ configId: cid })).filter(f => f.createdAt >= cutoff);
+    const feedback = (await this.listFeedback({ configId: cid, allowedConfigIds })).filter(f => f.createdAt >= cutoff);
 
     const uniqueSessions = new Set(events.map(e => e.sessionId).filter(Boolean));
     const messagesReceived = events.filter(e => e.eventType === 'message').length;
@@ -1326,21 +1335,33 @@ class StorageAdapter {
       const analyticsEvents = (await this.pool.query('SELECT id, config_id AS "configId", event_type AS "eventType", session_id AS "sessionId", meta_json AS meta, created_at AS "createdAt" FROM ec_analytics_events ORDER BY id ASC')).rows.filter(byScope);
       const connectors = (await this.listConnectorDefs()).filter(byScope);
       const businessProfiles = (await this.pool.query('SELECT config_id AS "configId", version, profile_json AS profile, updated_at AS "updatedAt" FROM ec_business_profiles ORDER BY config_id ASC')).rows.filter(byScope);
+      const counts = {
+        configs: configs.length,
+        configVersions: configs.reduce((s, c) => s + c.versions.length, 0),
+        connectors: connectors.length,
+        businessProfiles: businessProfiles.length,
+        leads: leads.length,
+        conversations: conversations.length,
+        unanswered: unanswered.length,
+        feedback: feedback.length,
+        analyticsEvents: analyticsEvents.length
+      };
+      const payload = { configs, connectors, businessProfiles, leads, conversations, unanswered, feedback, analyticsEvents };
+      const sha256 = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+      const exportedAt = new Date().toISOString();
       return {
-        exportedAt: new Date().toISOString(),
-        storageMode: 'postgres',
-        counts: {
-          configs: configs.length,
-          configVersions: configs.reduce((s, c) => s + c.versions.length, 0),
-          connectors: connectors.length,
-          businessProfiles: businessProfiles.length,
-          leads: leads.length,
-          conversations: conversations.length,
-          unanswered: unanswered.length,
-          feedback: feedback.length,
-          analyticsEvents: analyticsEvents.length
+        manifest: {
+          format: 'embeddable-chatbot-export',
+          schemaVersion: 1,
+          exportedAt,
+          storageMode: 'postgres',
+          counts,
+          sha256
         },
-        configs, connectors, businessProfiles, leads, conversations, unanswered, feedback, analyticsEvents
+        exportedAt,
+        storageMode: 'postgres',
+        counts,
+        ...payload
       };
     }
 
@@ -1371,21 +1392,33 @@ class StorageAdapter {
           .map(f => ({ configId: f.replace(/\.json$/i, ''), profile: readJsonFile(path.join(profilesDir, f), null) }))
           .filter(bp => bp.profile && byScope(bp))
       : [];
+    const counts = {
+      configs: configs.length,
+      configVersions: configs.reduce((s, c) => s + c.versions.length, 0),
+      connectors: connectors.length,
+      businessProfiles: businessProfiles.length,
+      leads: leads.length,
+      conversations: conversations.length,
+      unanswered: unanswered.length,
+      feedback: feedback.length,
+      analyticsEvents: analyticsEvents.length
+    };
+    const payload = { configs, connectors, businessProfiles, leads, conversations, unanswered, feedback, analyticsEvents };
+    const sha256 = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+    const exportedAt = new Date().toISOString();
     return {
-      exportedAt: new Date().toISOString(),
-      storageMode: this.mode,
-      counts: {
-        configs: configs.length,
-        configVersions: configs.reduce((s, c) => s + c.versions.length, 0),
-        connectors: connectors.length,
-        businessProfiles: businessProfiles.length,
-        leads: leads.length,
-        conversations: conversations.length,
-        unanswered: unanswered.length,
-        feedback: feedback.length,
-        analyticsEvents: analyticsEvents.length
+      manifest: {
+        format: 'embeddable-chatbot-export',
+        schemaVersion: 1,
+        exportedAt,
+        storageMode: this.mode,
+        counts,
+        sha256
       },
-      configs, connectors, businessProfiles, leads, conversations, unanswered, feedback, analyticsEvents
+      exportedAt,
+      storageMode: this.mode,
+      counts,
+      ...payload
     };
   }
 

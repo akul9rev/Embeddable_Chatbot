@@ -188,6 +188,14 @@ function configContentEqual(srcRec, destRec) {
   return diffConfigRecords(srcRec, destRec).equal;
 }
 
+function redactPiiForCompare(text) {
+  return String(text || '')
+    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '[email]')
+    .replace(/\+?\d[\d\s\-()]{7,}\d/g, '[phone]')
+    .trim()
+    .slice(0, 300);
+}
+
 function leadEqual(src, dest) {
   return (
     sanitizeConfigId(src.configId || 'default') === sanitizeConfigId(dest.configId || 'default') &&
@@ -198,7 +206,9 @@ function leadEqual(src, dest) {
     normStr(src.preferredContact) === normStr(dest.preferredContact) &&
     normStr(src.status || 'new') === normStr(dest.status || 'new') &&
     normStr(src.notes) === normStr(dest.notes) &&
+    normStr(src.sessionId) === normStr(dest.sessionId) &&
     normStr(src.pageUrl) === normStr(dest.pageUrl) &&
+    normStr(src.notificationStatus || 'pending') === normStr(dest.notificationStatus || 'pending') &&
     Boolean(src.consentGiven) === Boolean(dest.consentGiven)
   );
 }
@@ -216,34 +226,46 @@ function feedbackEqual(src, dest) {
 function conversationEqual(src, dest) {
   if (sanitizeConfigId(src.configId || 'default') !== sanitizeConfigId(dest.configId || 'default')) return false;
   if (Boolean(src.resolved) !== Boolean(dest.resolved)) return false;
-  const sm = Array.isArray(src.messages) ? src.messages : [];
-  const dm = Array.isArray(dest.messages) ? dest.messages : [];
+  // Normalize with the exact same bounded (last 60) & PII-redaction storage policy
+  const normalizeMsgs = arr => (Array.isArray(arr) ? arr : [])
+    .slice(-60)
+    .filter(m => m && (m.role === 'user' || m.role === 'assistant'));
+  const sm = normalizeMsgs(src.messages);
+  const dm = normalizeMsgs(dest.messages);
   if (sm.length !== dm.length) return false;
   for (let i = 0; i < sm.length; i += 1) {
     if (normStr(sm[i]?.role) !== normStr(dm[i]?.role)) return false;
-    const dc = normStr(dm[i]?.content);
     const sc = normStr(sm[i]?.content);
-    if (sc !== dc && dc !== '[sensitive message omitted]') return false;
+    const dc = normStr(dm[i]?.content);
+    const scRedacted = redactPiiForCompare(sc);
+    if (sc !== dc && scRedacted !== dc && dc !== '[sensitive message omitted]') return false;
   }
   return true;
 }
 
 function unansweredEqual(src, dest) {
+  const sq = normStr(src.sampleQuestion);
+  const dq = normStr(dest.sampleQuestion);
+  const sqRed = redactPiiForCompare(sq);
+  const qMatch = sq === dq || sqRed === dq;
   return (
     sanitizeConfigId(src.configId || 'default') === sanitizeConfigId(dest.configId || 'default') &&
     Number(src.count || 1) === Number(dest.count || 1) &&
     normStr(src.status || 'open') === normStr(dest.status || 'open') &&
-    normStr(src.sampleQuestion) === normStr(dest.sampleQuestion)
+    qMatch
   );
 }
 
 function connectorEqual(src, dest) {
   return (
     sanitizeConfigId(src.configId || 'default') === sanitizeConfigId(dest.configId || 'default') &&
+    normStr(src.sourceKey) === normStr(dest.sourceKey) &&
     normStr(src.name) === normStr(dest.name) &&
     normStr(src.type) === normStr(dest.type) &&
     normStr(src.capability) === normStr(dest.capability) &&
     Boolean(src.enabled !== false) === Boolean(dest.enabled !== false) &&
+    Boolean(src.requiresCustomerAuth) === Boolean(dest.requiresCustomerAuth) &&
+    normStr(src.customerIdField) === normStr(dest.customerIdField) &&
     Number(src.priority || 0) === Number(dest.priority || 0) &&
     Number(src.version || 1) === Number(dest.version || 1) &&
     normStr(src.dataClassification || 'PUBLIC') === normStr(dest.dataClassification || 'PUBLIC') &&
@@ -255,22 +277,15 @@ function connectorEqual(src, dest) {
   );
 }
 
+function canonicalizeProfile(p) {
+  if (!p || typeof p !== 'object') return {};
+  const copy = { ...p };
+  delete copy.updatedAt;
+  return copy;
+}
+
 function profileEqual(srcProf, destProf) {
-  return stableJson({
-    businessType: srcProf?.businessType || 'general',
-    businessName: srcProf?.businessName || '',
-    defaultCurrency: srcProf?.defaultCurrency || 'INR',
-    version: Number(srcProf?.version) || 1,
-    rules: srcProf?.rules || [],
-    entities: srcProf?.entities || {}
-  }) === stableJson({
-    businessType: destProf?.businessType || 'general',
-    businessName: destProf?.businessName || '',
-    defaultCurrency: destProf?.defaultCurrency || 'INR',
-    version: Number(destProf?.version) || 1,
-    rules: destProf?.rules || [],
-    entities: destProf?.entities || {}
-  });
+  return stableJson(canonicalizeProfile(srcProf)) === stableJson(canonicalizeProfile(destProf));
 }
 
 function analyticsContentSignature(ev) {

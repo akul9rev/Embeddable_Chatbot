@@ -824,14 +824,19 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
 
   async listFeedback(filters = {}) {
     await this.ensureReady();
+    const where = [];
+    const vals = [];
     if (filters.configId) {
-      return this.db.prepare(
-        'SELECT id, config_id AS configId, session_id AS sessionId, message_id AS messageId, rating, comment, created_at AS createdAt FROM ec_feedback WHERE config_id = ? ORDER BY created_at DESC LIMIT 500'
-      ).all(sanitizeConfigId(filters.configId));
+      where.push('config_id = ?');
+      vals.push(sanitizeConfigId(filters.configId));
     }
-    return this.db.prepare(
-      'SELECT id, config_id AS configId, session_id AS sessionId, message_id AS messageId, rating, comment, created_at AS createdAt FROM ec_feedback ORDER BY created_at DESC LIMIT 500'
-    ).all();
+    if (Array.isArray(filters.allowedConfigIds)) {
+      if (!filters.allowedConfigIds.length) return [];
+      where.push(`config_id IN (${filters.allowedConfigIds.map(() => '?').join(',')})`);
+      vals.push(...filters.allowedConfigIds.map(id => sanitizeConfigId(id)));
+    }
+    const sql = `SELECT id, config_id AS configId, session_id AS sessionId, message_id AS messageId, rating, comment, created_at AS createdAt FROM ec_feedback ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC LIMIT 500`;
+    return this.db.prepare(sql).all(...vals);
   }
 
   async recordEvent(configId, eventType, sessionId = '', meta = {}) {
@@ -860,7 +865,7 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
 
     const leads = (await this.listLeads({ configId: cid, allowedConfigIds })).filter(l => l.createdAt >= cutoff);
     const unanswered = await this.listUnanswered({ configId: cid, allowedConfigIds, status: 'open' });
-    const feedback = (await this.listFeedback({ configId: cid })).filter(f => f.createdAt >= cutoff);
+    const feedback = (await this.listFeedback({ configId: cid, allowedConfigIds })).filter(f => f.createdAt >= cutoff);
 
     const uniqueSessions = new Set(events.map(e => e.sessionId).filter(Boolean));
     return {
@@ -1140,6 +1145,15 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
         rec.publishedAt || (published ? (rec.updatedAt || nowIso) : null)
       );
 
+      if (Array.isArray(rec.versions)) {
+        const keepVers = new Set(versions.map(v => Number(v.version)).filter(n => Number.isInteger(n) && n >= 1));
+        if (keepVers.size === 0) {
+          this.db.prepare('DELETE FROM ec_config_versions WHERE config_id = ?').run(id);
+        } else {
+          const placeholders = [...keepVers].map(() => '?').join(',');
+          this.db.prepare(`DELETE FROM ec_config_versions WHERE config_id = ? AND version NOT IN (${placeholders})`).run(id, ...keepVers);
+        }
+      }
       for (const v of versions) {
         const vNum = Number(v.version);
         if (!Number.isInteger(vNum) || vNum < 1) continue;
@@ -1260,6 +1274,24 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
       if (m.counts.configVersions !== actualVersions) {
         errors.push(`Manifest count mismatch for "configVersions": expected ${m.counts.configVersions}, got ${actualVersions}.`);
       }
+      // Validate identifier uniqueness across every section inside the snapshot
+      const checkUnique = (items, keyFn, label) => {
+        const seen = new Set();
+        for (const item of items) {
+          const k = keyFn(item);
+          if (!k) continue;
+          if (seen.has(k)) errors.push(`Duplicate ${label} identifier "${k}" in backup snapshot.`);
+          else seen.add(k);
+        }
+      };
+      checkUnique(snapshot.configs, c => c?.id ? sanitizeConfigId(c.id) : null, 'config');
+      checkUnique(snapshot.connectors, c => c?.id ? String(c.id).trim() : null, 'connector');
+      checkUnique(snapshot.businessProfiles, p => p?.configId ? sanitizeConfigId(p.configId) : null, 'businessProfile');
+      checkUnique(snapshot.leads, l => l?.id ? String(l.id).trim() : null, 'lead');
+      checkUnique(snapshot.conversations, c => (c?.sessionId || c?.id) ? String(c.sessionId || c.id).trim() : null, 'conversation');
+      checkUnique(snapshot.unanswered, u => u?.topicKey ? `${sanitizeConfigId(u.configId || 'default')}::${u.topicKey}` : null, 'unanswered');
+      checkUnique(snapshot.feedback, f => f?.id ? String(f.id).trim() : null, 'feedback');
+      checkUnique(snapshot.analyticsEvents, e => (typeof e?.eventUid === 'string' && e.eventUid.trim()) ? e.eventUid.trim() : null, 'analyticsEvent');
     }
     return { ok: errors.length === 0, errors };
   }
@@ -1349,14 +1381,26 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
     const confirmReplace = options.confirmReplace === true;
     const dryRun = options.dryRun === true;
 
+    const snapshotCfgIds = new Set();
+    for (const c of snapshot.configs) if (c?.id) snapshotCfgIds.add(sanitizeConfigId(c.id));
+    for (const sec of ['connectors', 'businessProfiles', 'leads', 'conversations', 'unanswered', 'feedback', 'analyticsEvents']) {
+      for (const item of snapshot[sec]) if (item?.configId) snapshotCfgIds.add(sanitizeConfigId(item.configId));
+    }
     const allCfgIds = new Set();
     if (Array.isArray(options.configIds)) {
-      for (const cid of options.configIds) allCfgIds.add(sanitizeConfigId(cid));
-    } else {
-      for (const c of snapshot.configs) if (c?.id) allCfgIds.add(sanitizeConfigId(c.id));
-      for (const sec of ['connectors', 'businessProfiles', 'leads', 'conversations', 'unanswered', 'feedback', 'analyticsEvents']) {
-        for (const item of snapshot[sec]) if (item?.configId) allCfgIds.add(sanitizeConfigId(item.configId));
+      const missingFromSnap = [];
+      for (const cid of options.configIds) {
+        const safe = sanitizeConfigId(cid);
+        if (!snapshotCfgIds.has(safe)) missingFromSnap.push(safe);
+        else allCfgIds.add(safe);
       }
+      if (missingFromSnap.length > 0) {
+        const err = new Error(`INVALID_RESTORE_SCOPE: Requested configIds [${missingFromSnap.join(', ')}] do not exist in the backup snapshot (refusing to wipe unrelated businesses).`);
+        err.code = 'INVALID_RESTORE_SCOPE';
+        throw err;
+      }
+    } else {
+      for (const id of snapshotCfgIds) allCfgIds.add(id);
     }
     const targetConfigIds = [...allCfgIds].sort();
     const targetSet = new Set(targetConfigIds);

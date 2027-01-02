@@ -45,6 +45,24 @@ const SUFFIX_CURRENCY_TOKENS = [
 ];
 
 // Unsupported currency symbols we must NEVER silently treat as defaultCurrency
+const UNSUPPORTED_PREFIX_TOKENS = [
+  { re: /^(?:SG\$|S\$)(?=\s|\d|$|-)/i, code: 'SGD' },
+  { re: /^(?:HK\$)(?=\s|\d|$|-)/i, code: 'HKD' },
+  { re: /^(?:NZ\$)(?=\s|\d|$|-)/i, code: 'NZD' },
+  { re: /^(?:NT\$)(?=\s|\d|$|-)/i, code: 'TWD' },
+  { re: /^(?:R\$)(?=\s|\d|$|-)/i, code: 'BRL' },
+  { re: /^(?:MX\$)(?=\s|\d|$|-)/i, code: 'MXN' },
+  { re: /^(?:CHF)(?=\s|\d|$|-)/i, code: 'CHF' }
+];
+const UNSUPPORTED_SUFFIX_TOKENS = [
+  { re: /(?:\s|\d)(SG\$|S\$)$/i, code: 'SGD' },
+  { re: /(?:\s|\d)(HK\$)$/i, code: 'HKD' },
+  { re: /(?:\s|\d)(NZ\$)$/i, code: 'NZD' },
+  { re: /(?:\s|\d)(NT\$)$/i, code: 'TWD' },
+  { re: /(?:\s|\d)(R\$)$/i, code: 'BRL' },
+  { re: /(?:\s|\d)(MX\$)$/i, code: 'MXN' },
+  { re: /(?:\s|\d)(CHF)$/i, code: 'CHF' }
+];
 const UNSUPPORTED_SYMBOL_MAP = new Map([
   ['¥', 'JPY'],
   ['₩', 'KRW'],
@@ -130,23 +148,46 @@ function extractEmbeddedCurrency(rawStr) {
     work = work.slice(0, -1).trim();
   }
 
-  // Prefix supported tokens (with or without space)
-  for (const tok of CURRENCY_TOKENS) {
+  // Prefix unsupported compound tokens (e.g. "S$20", "HK$20", "NZ$20") BEFORE generic "$"
+  for (const tok of UNSUPPORTED_PREFIX_TOKENS) {
     const m = work.match(tok.re);
     if (m) {
-      foundCodes.push({ code: tok.code, supported: true });
+      foundCodes.push({ code: tok.code, supported: false });
       work = work.slice(m[0].length).trim();
       break;
     }
   }
-
-  // Suffix supported tokens (with or without space)
-  for (const tok of SUFFIX_CURRENCY_TOKENS) {
+  // Suffix unsupported compound tokens
+  for (const tok of UNSUPPORTED_SUFFIX_TOKENS) {
     const m = work.match(tok.re);
     if (m) {
-      foundCodes.push({ code: tok.code, supported: true });
+      foundCodes.push({ code: tok.code, supported: false });
       work = work.slice(0, work.length - m[1].length).trim();
       break;
+    }
+  }
+
+  // Prefix supported tokens (with or without space) — skip if unsupported compound token already matched
+  if (foundCodes.length === 0) {
+    for (const tok of CURRENCY_TOKENS) {
+      const m = work.match(tok.re);
+      if (m) {
+        foundCodes.push({ code: tok.code, supported: true });
+        work = work.slice(m[0].length).trim();
+        break;
+      }
+    }
+  }
+
+  // Suffix supported tokens (with or without space)
+  if (!foundCodes.some(f => !f.supported)) {
+    for (const tok of SUFFIX_CURRENCY_TOKENS) {
+      const m = work.match(tok.re);
+      if (m) {
+        foundCodes.push({ code: tok.code, supported: true });
+        work = work.slice(0, work.length - m[1].length).trim();
+        break;
+      }
     }
   }
 
@@ -176,9 +217,10 @@ function extractEmbeddedCurrency(rawStr) {
   }
 
   // Also check if another supported currency token remains inside (e.g. "INR 100 / USD 2")
+  // Only check when there is a second currency NOT matching the trailing dot of "100 USD."
   const hasSecondaryCurrency =
     /[₹$€£¥₩₽฿]/.test(work) ||
-    /\b(?:inr|usd|eur|gbp|aud|cad|aed|rs\.?|jpy|chf|sgd)\b/i.test(work);
+    /\b(?:inr|usd|eur|gbp|aud|cad|aed|rs\.?|jpy|chf|sgd|hkd|nzd|cny|sek|nok|zar|myr)\b/i.test(work);
 
   return { numericPart: work, foundCodes, hasSecondaryCurrency };
 }
@@ -214,6 +256,13 @@ function parseMoney(rawValue, options = {}) {
       reliable: false,
       reason: 'empty'
     };
+  }
+
+  if (typeof rawValue === 'boolean' || (rawValue && typeof rawValue === 'object')) {
+    if (Array.isArray(rawValue) && rawValue.length === 0) {
+      return { ok: false, amount: null, currency: explicitCur || null, currencyExplicit: Boolean(explicitCur), reliable: false, reason: 'empty' };
+    }
+    return { ok: false, amount: null, currency: explicitCur || null, currencyExplicit: Boolean(explicitCur), reliable: false, reason: 'non_numeric' };
   }
 
   if (typeof rawValue === 'number') {
@@ -255,6 +304,18 @@ function parseMoney(rawValue, options = {}) {
   const { numericPart, foundCodes, hasSecondaryCurrency } = extractEmbeddedCurrency(rawStr);
 
   if (hasSecondaryCurrency) {
+    // Distinguish "USD+5" / "100 USD." cleanly from true multi-currency conflict
+    const onlyTrailingDot = /^\d[\d,.]*\s+(?:inr|usd|eur|gbp|aud|cad|aed|jpy|chf|sgd)\.?$/i.test(String(rawStr || '').trim());
+    if (onlyTrailingDot) {
+      return {
+        ok: false,
+        amount: null,
+        currency: (String(rawStr).match(/(inr|usd|eur|gbp|aud|cad|aed|jpy|chf|sgd)/i) || [])[1]?.toUpperCase() || null,
+        currencyExplicit: true,
+        reliable: false,
+        reason: 'non_numeric'
+      };
+    }
     return {
       ok: false,
       amount: null,
@@ -310,12 +371,16 @@ function parseMoney(rawValue, options = {}) {
 
   // Strip benign whitespace around number after currency extraction (e.g. "- 10" or "799")
   const cleanedNum = numericPart.replace(/^-\s+/, '-').replace(/\s+/g, '');
+  // Guard trailing/leading formula operators attached directly after currency (e.g. "USD+5")
+  if (/^\+/.test(cleanedNum)) {
+    return { ok: false, amount: null, currency: embeddedCode || explicitCur || null, currencyExplicit, reliable: false, reason: 'formula' };
+  }
   const parsed = parseStrictNumericString(cleanedNum);
   if (!parsed.ok) {
     return {
       ok: false,
       amount: null,
-      currency,
+      currency: currencyExplicit ? currency : null,
       currencyExplicit,
       reliable: false,
       reason: parsed.reason

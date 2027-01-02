@@ -219,7 +219,23 @@ async function migrateJsonDirToAdapter({
   }
   if (report.errors.length > 0) return report;
 
-  const configEntries = Object.entries(cfgRead.data);
+  const configEntries = Object.entries(cfgRead.data).map(([cfgId, rec]) => {
+    // Normalize legacy configs that carry `published` without an explicit `versions` array
+    // so planner, executor, and reconciliation share the exact same canonical version history!
+    if (rec && typeof rec === 'object' && rec.published && !Array.isArray(rec.versions)) {
+      const ver = Math.max(1, Number(rec.published.version) || Number(rec.version) || 1);
+      return [cfgId, {
+        ...rec,
+        versions: [{
+          version: ver,
+          config: rec.published,
+          note: 'Migrated published version',
+          publishedAt: rec.publishedAt || rec.updatedAt || null
+        }]
+      }];
+    }
+    return [cfgId, rec];
+  });
   const leads = leadsRead.data;
   const allConversations = convRead.data;
   const unanswered = uqRead.data;
@@ -242,6 +258,15 @@ async function migrateJsonDirToAdapter({
       } else {
         conversations.push(c);
       }
+    }
+  }
+  for (const c of conversations) {
+    if (Array.isArray(c.messages) && c.messages.length > 60) {
+      report.excludedByPolicy.push({
+        type: 'conversation_messages',
+        id: c.sessionId || c.id,
+        reason: `retained latest 60 of ${c.messages.length} messages per bounded history policy`
+      });
     }
   }
 
