@@ -381,19 +381,31 @@ async function prepareSpreadsheetImport({ configId, sheet = {}, mode = 'replace'
   const capability = analysis.detectedBusinessType.primary === 'restaurant' ? 'menu'
     : analysis.detectedBusinessType.primary === 'education' ? 'courses'
       : 'products';
-  const sourceName = String(sheet.sourceName || 'Spreadsheet Catalog').trim().slice(0, 80);
-  const identity = buildStableSourceIdentity(configId, sourceName);
+  const fullSourceName = String(sheet.sourceName || 'Spreadsheet Catalog').trim();
+  if (fullSourceName.length > 2000) {
+    const err = new Error('Spreadsheet sourceName is too long (maximum 2,000 characters).');
+    err.status = 400;
+    throw err;
+  }
+  const sourceName = fullSourceName.slice(0, 80);
+  // Hash FULL un-truncated NFC name BEFORE shortening for display so distinct
+  // long names sharing an 80-char prefix never collide or overwrite each other!
+  const identity = buildStableSourceIdentity(configId, fullSourceName);
   const sourceKey = identity.sourceKey;
   const existingDefs = connectorRegistry.loadAllDefs(configId);
   const explicitConnectorId = typeof sheet.connectorId === 'string' && sheet.connectorId.trim() ? sheet.connectorId.trim() : null;
-  const legacyAsciiSlug = sourceName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 36);
+  const legacyAsciiSlug = fullSourceName.length <= 80
+    ? fullSourceName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 36)
+    : '';
   const existingMatch = explicitConnectorId
     ? (existingDefs.find(d => !d.isDemoSeed && d.id === explicitConnectorId) || null)
     : (mode === 'replace'
         ? (existingDefs.find(d => !d.isDemoSeed && (
             d.sourceKey === sourceKey ||
-            String(d.name || '').trim().normalize('NFC').toLowerCase() === identity.nfcName ||
-            (legacyAsciiSlug && d.sourceKey === `${configId}:${legacyAsciiSlug}`)
+            (!d.sourceKey && (
+              String(d.name || '').trim().normalize('NFC').toLowerCase() === identity.nfcName ||
+              (legacyAsciiSlug && d.id === `sheet_${configId}_${legacyAsciiSlug}`)
+            ))
           )) || null)
         : null);
   const prevProfile = await profileStore.getAsync(configId);

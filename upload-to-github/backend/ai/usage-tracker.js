@@ -19,7 +19,8 @@ class UsageTracker {
     this.dailyInputTokenCap = Math.max(0, Number(options.dailyInputTokenCap ?? process.env.DAILY_INPUT_TOKEN_CAP) || 0);
     this.dailyOutputTokenCap = Math.max(0, Number(options.dailyOutputTokenCap ?? process.env.DAILY_OUTPUT_TOKEN_CAP) || 0);
     this.maxProviderRounds = Math.max(1, Number(options.maxProviderRounds ?? process.env.MAX_AI_PROVIDER_ROUNDS) || 3);
-    this.persistPath = options.persistPath === null ? null : (options.persistPath || DEFAULT_USAGE_FILE);
+    const envStoreDir = process.env.STORE_DIR ? path.resolve(process.env.STORE_DIR) : null;
+    this.persistPath = options.persistPath === null ? null : (options.persistPath || (envStoreDir ? path.join(envStoreDir, 'ai-usage.json') : DEFAULT_USAGE_FILE));
     this.inFlight = 0;
     this.bySession = new Map();
     this.reset();

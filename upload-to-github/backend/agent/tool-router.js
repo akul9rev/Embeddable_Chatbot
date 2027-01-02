@@ -840,6 +840,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         sortBy: null,
         selectedProduct: null,
         quotationState: null,
+        quotationCleared: isClearQuotePhrase,
         lastRecords: []
       }
     };
@@ -957,7 +958,27 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     (plan.purchaseItems.length >= 1 && Array.isArray(plan.purchaseOps) && plan.purchaseOps.length > 0)
   );
   const activeQuoteItems = Array.isArray(prevState?.quotationState?.items) ? prevState.quotationState.items : [];
-  const isQuotationRecapAsk = activeQuoteItems.length > 0 && /\b(?:what(?:'s|\s+is)\s+(?:my\s+|the\s+)?(?:current\s+)?(?:total|estimate|quote|quotation|cart|list)|how\s+much\s+(?:is\s+(?:the\s+|my\s+)?total(?:\s+now)?|altogether|in\s+total|will\s+(?:everything|it\s+all)\s+cost|now)|show\s+(?:my\s+)?(?:estimate|quote|quotation|cart|total)|current\s+(?:total|estimate|cart))\b/i.test(plan.raw);
+  const QUOTATION_RECAP_RE = /\b(?:what(?:'s|\s+is)\s+(?:my\s+|the\s+)?(?:current\s+)?(?:total|estimate|quote|quotation|cart|list)(?:\s+now)?|how\s+much\s+(?:is\s+(?:the\s+|my\s+)?total(?:\s+now)?|altogether|in\s+total|will\s+(?:everything|it\s+all)\s+cost|now)|show\s+(?:my\s+)?(?:estimate|quote|quotation|cart|total)|current\s+(?:total|estimate|cart))\b/i;
+  const isQuotationRecapPhrase = QUOTATION_RECAP_RE.test(plan.raw);
+  if (activeQuoteItems.length === 0 && prevState?.quotationCleared === true && isQuotationRecapPhrase) {
+    return {
+      handled: true,
+      answer: 'Your quotation is empty. Add a product to calculate a new total.',
+      cards: [],
+      toolUsed: 'context',
+      records: [],
+      sources: [],
+      matched: true,
+      intent: 'quotation_empty',
+      nextQueryState: {
+        ...prevState,
+        quotationState: null,
+        quotationCleared: true,
+        lastRecords: []
+      }
+    };
+  }
+  const isQuotationRecapAsk = activeQuoteItems.length > 0 && isQuotationRecapPhrase;
   const isBudgetRefinementOnly = !isQuotationRecapAsk && /\b(?:under|below|above|over|between|cheaper|more\s+expensive|budget)\b/i.test(plan.raw);
   const startsWithAddOp = !hasBaseMultiOrPartial && activeQuoteItems.length === 0 && /^(?:also\s+add|add|also\s+include|include)\s+/i.test(plan.raw);
   const standaloneQuote = (!hasBaseMultiOrPartial && !isQuotationRecapAsk && !isBudgetRefinementOnly && (activeQuoteItems.length > 0 || startsWithAddOp))
@@ -1230,7 +1251,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           freshnessStatus: isBackup ? 'stale_backup' : 'current',
           matched: true,
           intent: 'purchase_availability',
-          nextQueryState: { ...prevState, lastRecords: [], selectedProduct: null, quotationState: null, unavailableSources: allUnavailable, freshnessStatus: isBackup ? 'stale_backup' : 'current' }
+          nextQueryState: { ...prevState, lastRecords: [], selectedProduct: null, quotationState: null, quotationCleared: true, unavailableSources: allUnavailable, freshnessStatus: isBackup ? 'stale_backup' : 'current' }
         };
       }
       const nextQuoteState = (aggregated.size > 0 && unresolvedSegments.length === 0 && !hasInvalidQty && !hasUnverifiedUnit)

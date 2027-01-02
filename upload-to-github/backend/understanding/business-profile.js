@@ -16,7 +16,8 @@ const DEFAULT_PROFILE_DIR = path.join(__dirname, '..', '..', 'data', 'store', 'p
  */
 class BusinessProfileStore {
   constructor(options = {}) {
-    this.dir = options.dir || DEFAULT_PROFILE_DIR;
+    const envStoreDir = process.env.STORE_DIR ? path.resolve(process.env.STORE_DIR) : null;
+    this.dir = options.dir || (envStoreDir ? path.join(envStoreDir, 'profiles') : DEFAULT_PROFILE_DIR);
     this.storage = options.storage || null;
   }
 

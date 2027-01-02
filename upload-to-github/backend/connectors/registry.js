@@ -42,14 +42,15 @@ function readJsonSafe(filePath, fallback) {
 function writeJsonAtomic(filePath, data) {
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${filePath}.${process.pid}.tmp`;
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
   fs.renameSync(tmp, filePath);
 }
 
 class ConnectorRegistry {
   constructor(options = {}) {
-    this.connectorsFile = options.connectorsFile || CONNECTORS_FILE;
+    const envStoreDir = process.env.STORE_DIR ? path.resolve(process.env.STORE_DIR) : null;
+    this.connectorsFile = options.connectorsFile || (envStoreDir ? path.join(envStoreDir, 'connectors.json') : CONNECTORS_FILE);
     this.seedFile = options.seedFile || DEMO_CONNECTORS_FILE;
     this.storage = options.storage || null;
     this.memoryCache = null; // hydrated from durable DB when storage.mode === 'postgres'

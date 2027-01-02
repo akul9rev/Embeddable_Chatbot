@@ -78,7 +78,7 @@ class StorageAdapter {
     this.dbReady = false;
     this.initPromise = null;
     this.mode = this.databaseUrl ? 'postgres' : 'local-json';
-    this.dataDir = options.storeDir || STORE_DIR;
+    this.dataDir = options.storeDir || (process.env.STORE_DIR ? path.resolve(process.env.STORE_DIR) : STORE_DIR);
   }
 
   file(name) {
@@ -1187,7 +1187,7 @@ class StorageAdapter {
       );
       return rows[0]?.profile_json || null;
     }
-    const file = path.join(this.storeDir || STORE_DIR, 'profiles', `${safe}.json`);
+    const file = path.join(this.storeDir || this.dataDir || STORE_DIR, 'profiles', `${safe}.json`);
     if (!fs.existsSync(file)) return null;
     try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
   }
@@ -1206,10 +1206,10 @@ class StorageAdapter {
       );
       return profile;
     }
-    const dir = path.join(this.storeDir || STORE_DIR, 'profiles');
+    const dir = path.join(this.storeDir || this.dataDir || STORE_DIR, 'profiles');
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, `${safe}.json`);
-    const tmp = `${file}.${process.pid}.tmp`;
+    const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(profile, null, 2) + '\n', 'utf8');
     fs.renameSync(tmp, file);
     return profile;
@@ -1221,7 +1221,7 @@ class StorageAdapter {
       const res = await this.pool.query('DELETE FROM ec_business_profiles WHERE config_id = $1', [safe]);
       return res.rowCount > 0;
     }
-    const file = path.join(this.storeDir || STORE_DIR, 'profiles', `${safe}.json`);
+    const file = path.join(this.storeDir || this.dataDir || STORE_DIR, 'profiles', `${safe}.json`);
     if (!fs.existsSync(file)) return false;
     fs.unlinkSync(file);
     return true;

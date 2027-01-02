@@ -278,6 +278,11 @@
   summary{cursor:pointer;font-weight:600;font-size:14px}
   details[open]>summary{margin-bottom:16px}
   .mode:hover{background:var(--soft)}
+  .demo-status{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-radius:10px;border:1px solid var(--line);background:var(--soft);font-size:13px;color:var(--ink-soft)}
+  .demo-status[hidden]{display:none}
+  .demo-status.is-error{border-color:#dc262666;color:#b91c1c;background:#fef2f2}
+  .night .demo-status.is-error{border-color:#fca5a555;color:#fca5a5;background:#451a1a55}
+  .demo-stage[aria-busy="true"]{opacity:.92}
   @keyframes enter{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
   @media(prefers-reduced-motion:no-preference){
     .hero,.demo-stage,[data-pane]:not(.hidden),details[open]>:not(summary){animation:enter .24s ease-out}
@@ -332,6 +337,10 @@
         </div>
 
         <div class="demo-stage" data-ec-keep-open>
+          <div id="demo-status" class="demo-status" role="status" aria-live="polite" hidden>
+            <span id="demo-status-text"></span>
+            <button type="button" class="btn btn-sm" id="demo-retry-btn" hidden>Retry</button>
+          </div>
           <div>
             <div class="demo-badge" id="demo-category">Fashion store · Demo</div>
             <h3 id="demo-name">Noir Vogue</h3>
@@ -612,25 +621,92 @@
       }
     }
 
-    async function switchPreset(id) {
-      state.configId = id;
+    let activeConfigId = 'noir-vogue';
+    let failedConfigId = null;
+    let presetSeq = 0;
+    let presetAbortController = null;
+    const demoStage = document.querySelector('.demo-stage');
+    const demoStatusEl = document.getElementById('demo-status');
+    const demoStatusText = document.getElementById('demo-status-text');
+    const demoRetryBtn = document.getElementById('demo-retry-btn');
+
+    function syncPresetControls(id) {
       document.querySelectorAll('.demo-tab').forEach(b => b.classList.toggle('active', b.dataset.preset === id));
-      renderDemoCard(id);
+      const sampleSelect = document.getElementById('sample');
+      if (sampleSelect && sampleSelect.value !== id) sampleSelect.value = id;
+    }
+
+    function setDemoStatus(kind, message = '', retryId = null) {
+      failedConfigId = retryId;
+      if (demoStage) demoStage.setAttribute('aria-busy', kind === 'loading' ? 'true' : 'false');
+      if (kind === 'idle') {
+        demoStatusEl.hidden = true;
+        demoStatusEl.classList.remove('is-error');
+        demoRetryBtn.hidden = true;
+        demoStatusText.textContent = '';
+        return;
+      }
+      demoStatusEl.hidden = false;
+      demoStatusEl.classList.toggle('is-error', kind === 'error');
+      demoStatusText.textContent = message;
+      demoRetryBtn.hidden = !(kind === 'error' && retryId);
+    }
+
+    demoRetryBtn.addEventListener('click', () => {
+      if (failedConfigId) switchPreset(failedConfigId);
+    });
+
+    async function switchPreset(id) {
+      const seq = ++presetSeq;
+      if (presetAbortController) {
+        try { presetAbortController.abort(); } catch {}
+      }
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      presetAbortController = controller;
+
+      const targetName = (DEMO_META[id] && DEMO_META[id].name) || id;
+      const committedName = (DEMO_META[activeConfigId] && DEMO_META[activeConfigId].name) || activeConfigId;
+      setDemoStatus('loading', 'Loading ' + targetName + '…');
+
       try {
-        const res = await fetch(apiBase + '/widget/config/' + encodeURIComponent(id));
-        const data = await res.json();
-        if (data.success && data.config && window.chatbot) {
-          const c = data.config;
-          state.title = c.title;
-          state.primaryColor = c.primaryColor;
-          state.secondaryColor = c.secondaryColor;
-          document.getElementById('cfg-title').value = c.title;
-          document.querySelectorAll('.swatch').forEach(s => s.classList.toggle('active', s.dataset.color.toLowerCase() === c.primaryColor.toLowerCase()));
+        const fetchOpts = controller ? { signal: controller.signal } : undefined;
+        const res = await fetch(apiBase + '/widget/config/' + encodeURIComponent(id), fetchOpts);
+        if (seq !== presetSeq) return false;
+        let data = null;
+        try { data = await res.json(); } catch {}
+        if (seq !== presetSeq) return false;
+        if (!res.ok || !data || !data.success || !data.config) {
+          throw new Error((data && data.error) || ('Request failed (HTTP ' + res.status + ')'));
+        }
+
+        const c = data.config;
+        activeConfigId = id;
+        state.configId = id;
+        state.title = c.title;
+        state.primaryColor = c.primaryColor;
+        state.secondaryColor = c.secondaryColor;
+        syncPresetControls(id);
+        renderDemoCard(id);
+        document.getElementById('cfg-title').value = c.title;
+        document.querySelectorAll('.swatch').forEach(s => s.classList.toggle('active', s.dataset.color.toLowerCase() === c.primaryColor.toLowerCase()));
+        if (window.chatbot) {
           window.chatbot.updateConfig({ ...c, configId: id, theme: state.theme, position: state.position, apiUrl: apiBase });
           window.chatbot.resetConversation();
         }
-      } catch {}
-      renderSnippet();
+        renderSnippet();
+        setDemoStatus('idle');
+        return true;
+      } catch (err) {
+        if ((err && err.name === 'AbortError') || seq !== presetSeq) return false;
+        // Preserve previous working configuration, preview card, widget & snippet in sync!
+        syncPresetControls(activeConfigId);
+        renderDemoCard(activeConfigId);
+        renderSnippet();
+        setDemoStatus('error', 'Could not load ' + targetName + '. Keeping ' + committedName + '.', id);
+        return false;
+      } finally {
+        if (presetAbortController === controller) presetAbortController = null;
+      }
     }
 
     document.querySelectorAll('.demo-tab').forEach(btn => {
@@ -702,7 +778,7 @@
     const sampleMenu = document.getElementById('sample');
     const examples = Array.from(document.querySelectorAll('.demo-tab[data-preset]'));
     examples.forEach(b => sampleMenu.add(new Option(b.textContent, b.dataset.preset)));
-    sampleMenu.addEventListener('change', () => examples[sampleMenu.selectedIndex].click());
+    sampleMenu.addEventListener('change', () => switchPreset(sampleMenu.value));
     document.querySelector('.demo-tabs').hidden = true;
   </script></body>
 </html>

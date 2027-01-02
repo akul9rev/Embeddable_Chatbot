@@ -14,36 +14,45 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { JsonConnector } = require('../backend/connectors/json-connector');
 const { routeWithDeterministicAgent } = require('../backend/agent/tool-router');
 const { applyStateUpdate } = require('../backend/intelligence/conversation-state');
 
-async function startTempServer(port) {
+async function startTempServer(port, storeDir) {
   const serverPath = path.join(__dirname, '..', 'backend', 'server.js');
   const child = spawn(process.execPath, [serverPath], {
-    env: { ...process.env, PORT: String(port), ADMIN_API_KEY: 'test-v17-admin-key', CUSTOMER_TOKEN_SECRET: 'test-v17-cust-secret' },
+    env: { ...process.env, PORT: String(port), STORE_DIR: storeDir, ADMIN_API_KEY: 'test-v17-admin-key', CUSTOMER_TOKEN_SECRET: 'test-v17-cust-secret' },
     stdio: 'pipe'
   });
+  let stderrBuf = '';
+  child.stderr.on('data', chunk => { stderrBuf += chunk.toString(); });
   const base = `http://127.0.0.1:${port}`;
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Server start timeout')), 9000);
+    const timer = setTimeout(() => reject(new Error(`Server start timeout on port ${port}${stderrBuf ? `: ${stderrBuf}` : ''}`)), 12000);
     const poll = async () => {
       try { const r = await fetch(`${base}/api/health`); if (r.ok) { clearTimeout(timer); resolve(); return; } } catch {}
       setTimeout(poll, 120);
     };
+    child.once('exit', code => {
+      clearTimeout(timer);
+      reject(new Error(`Server exited early (code ${code})${stderrBuf ? `: ${stderrBuf}` : ''}`));
+    });
     poll();
   });
-  return { child, base };
+  return { child, base, getStderr: () => stderrBuf };
 }
 
 describe('v17 P0-1, P0-2, P0-3: Independent spreadsheet rule isolation, persistent clearRules & Unicode IDs', () => {
   it('isolates paise rules per connector, persists clearRules permanently, and keeps `फैन` and `लाइट` distinct', async () => {
     const cfgId = `v17-iso-${Date.now().toString(36)}`;
     const adminHeaders = { 'Content-Type': 'application/json', 'X-Admin-Key': 'test-v17-admin-key' };
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ec-v17-'));
     const port = 45000 + Math.floor(Math.random() * 2000);
-    const { child, base } = await startTempServer(port);
+    const { child, base } = await startTempServer(port, tmpDir);
     const createdIds = [];
 
     try {
@@ -153,7 +162,9 @@ describe('v17 P0-1, P0-2, P0-3: Independent spreadsheet rule isolation, persiste
       }
       await fetch(`${base}/api/admin/configs/${cfgId}`, { method: 'DELETE', headers: { 'X-Admin-Key': 'test-v17-admin-key' } });
     } finally {
-      child.kill('SIGTERM');
+      child.kill();
+      await new Promise(r => child.once('exit', r));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

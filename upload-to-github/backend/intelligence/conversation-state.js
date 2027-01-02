@@ -36,6 +36,7 @@ function createEmptyState(configId) {
     preferredLanguage: 'en',
     pendingClarification: null,
     quotationState: null,
+    quotationCleared: false,
     verifiedCustomerId: null,
     updatedAt: Date.now()
   };
@@ -83,6 +84,10 @@ function applyStateUpdate(session, patch = {}, configId, verifiedCustomerId = nu
         ? prev.quotationState
         : null);
 
+  const quotationCleared = patch.quotationCleared !== undefined
+    ? Boolean(patch.quotationCleared)
+    : (quotationState && Array.isArray(quotationState.items) && quotationState.items.length > 0 ? false : Boolean(prev.quotationCleared));
+
   const next = {
     ...prev,
     ...patch,
@@ -90,6 +95,7 @@ function applyStateUpdate(session, patch = {}, configId, verifiedCustomerId = nu
     lastRecords: nextRecords,
     selectedProduct,
     quotationState,
+    quotationCleared,
     verifiedCustomerId: verifiedCustomerId ? String(verifiedCustomerId) : null,
     updatedAt: Date.now()
   };
