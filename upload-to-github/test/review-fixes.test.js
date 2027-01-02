@@ -85,6 +85,7 @@ describe('P0: Spreadsheet price precedence & re-import replacement', () => {
 
     try {
       await requestJson(baseUrl, 'POST', '/api/admin/configs', { id: bizId, businessName: 'Lamp Store' }, adminHdr);
+      assert.equal((await requestJson(baseUrl, 'POST', '/api/admin/configs/' + bizId + '/publish', {}, adminHdr)).status, 200);
 
       const imp1 = await requestJson(baseUrl, 'POST', '/api/understanding/spreadsheet', {
         configId: bizId,

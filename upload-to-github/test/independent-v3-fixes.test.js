@@ -65,6 +65,7 @@ describe('P0-1: 3,000-row spreadsheet import without silent truncation', () => {
 
     try {
       await reqJson(baseUrl, 'POST', '/api/admin/configs', { id: biz, businessName: 'Mega Lamps' }, hdr);
+      assert.equal((await reqJson(baseUrl, 'POST', '/api/admin/configs/' + biz + '/publish', {}, hdr)).status, 200);
       const lines = ['Product name,Category,Selling price,Stock'];
       for (let i = 0; i < 3000; i += 1) {
         lines.push(`Lamp ${i},lamps,₹${500 + (i % 500)},${(i % 7) + 1}`);
@@ -114,6 +115,7 @@ describe('P0-2, P0-4, P0-5: Atomic business rule composition & idempotency', () 
 
     try {
       await reqJson(baseUrl, 'POST', '/api/admin/configs', { id: biz, businessName: 'Rule Store' }, hdr);
+      assert.equal((await reqJson(baseUrl, 'POST', '/api/admin/configs/' + biz + '/publish', {}, hdr)).status, 200);
 
       // P0-2: Only show available + selling price in final_amount
       const r1 = await reqJson(baseUrl, 'POST', '/api/understanding/parse-rule', { instruction: 'Only show available products.' }, hdr);
@@ -169,6 +171,7 @@ describe('P0-3, P1-1, P1-2: Authoritative conflict resolution, span comparisons 
 
     try {
       await reqJson(baseUrl, 'POST', '/api/admin/configs', { id: biz, businessName: 'Conflict Store' }, hdr);
+      assert.equal((await reqJson(baseUrl, 'POST', '/api/admin/configs/' + biz + '/publish', {}, hdr)).status, 200);
 
       // P0-3: Conflicting L-001 (older ₹499 in stock vs newer authoritative ₹899 out of stock)
       const cOld = await reqJson(baseUrl, 'POST', '/api/understanding/spreadsheet', {
@@ -205,6 +208,7 @@ describe('P0-3, P1-1, P1-2: Authoritative conflict resolution, span comparisons 
       // P1-2: Multi-source follow-up chain in its own isolated business (stays strictly on lamps!)
       const bizChain = `chain-${Date.now().toString(36)}`;
       await reqJson(baseUrl, 'POST', '/api/admin/configs', { id: bizChain, businessName: 'Lamps & Chairs' }, hdr);
+      assert.equal((await reqJson(baseUrl, 'POST', '/api/admin/configs/' + bizChain + '/publish', {}, hdr)).status, 200);
       const cLamps35 = await reqJson(baseUrl, 'POST', '/api/understanding/spreadsheet', {
         configId: bizChain, sourceName: 'Lamps 35', mode: 'add', priority: 20, saveAsConnector: true,
         csvText: ['Product name,Category,Selling price,Stock', ...Array.from({ length: 35 }, (_, i) => `Lamp Model ${i + 1},lamps,₹${1000 - i},4`)].join('\n')

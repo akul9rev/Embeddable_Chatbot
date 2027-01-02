@@ -7,7 +7,7 @@
  * Never fakes success when the driver is missing.
  */
 
-const { BaseConnector, projectRecord } = require('./base-connector');
+const { escapeLike, BaseConnector, projectRecord, stockPredicates } = require('./base-connector');
 const { isAllowedConnectorDbEnv } = require('../security/privacy-policy');
 const { mapTableColumns } = require('../understanding/field-mapper');
 
@@ -44,6 +44,8 @@ class MySqlConnector extends BaseConnector {
     this.stockColumn = String(this.settings.stockColumn || '').trim();
     this.categoryColumn = String(this.settings.categoryColumn || '').trim();
     this.nameColumn = String(this.settings.nameColumn || '').trim();
+    this.searchableColumns = (Array.isArray(this.settings.searchableColumns) ? this.settings.searchableColumns : []).map(String).map(c => c.trim()).filter(Boolean);
+    if (!this.searchableColumns.length && this.nameColumn) this.searchableColumns = [this.nameColumn];
   }
 
   getCapabilities() {
@@ -140,7 +142,7 @@ class MySqlConnector extends BaseConnector {
     if (!access.ok) return access;
 
     // Loudly reject unsupported filters — never silently drop constraints!
-    for (const badKey of ['dietary', 'minRating', 'color', 'size', 'filterExpr', 'excludeCategory', 'excludeKeywords', 'minRamGb', 'brand']) {
+    for (const badKey of ['dietary', 'minRating', 'color', 'size', 'filterExpr', 'excludeCategory', 'excludeKeywords', 'excludeNames', 'minRamGb', 'brand']) {
       if (params[badKey] !== undefined && params[badKey] !== null && params[badKey] !== '' && !(Array.isArray(params[badKey]) && params[badKey].length === 0)) {
         const err = new Error(`UNSUPPORTED_FILTER: "${badKey}" is not supported by ${this.type} connector.`);
         err.code = 'UNSUPPORTED_FILTER';
@@ -157,6 +159,12 @@ class MySqlConnector extends BaseConnector {
       where.push(`${qMy(assertIdent(this.customerIdField, this.allowedFields, 'customerIdField'))} = ?`);
       values.push(String(context.verifiedCustomerId));
     }
+    if (params.orderId) {
+      if (!this.orderIdColumn) throw new Error('UNSUPPORTED_FILTER: order ID column is not configured.');
+      const orderCol = assertIdent(this.orderIdColumn, this.allowedFields, 'orderIdColumn');
+      where.push(qMy(orderCol) + ' = ?');
+      values.push(String(params.orderId).trim());
+    }
     if (params.sku || params.id) {
       if (!this.idColumn) throw new Error('UNSUPPORTED_FILTER: id/sku column is not configured.');
       where.push(`LOWER(${qMy(assertIdent(this.idColumn, this.allowedFields, 'idColumn'))}) = LOWER(?)`);
@@ -164,8 +172,8 @@ class MySqlConnector extends BaseConnector {
     }
     if (params.category) {
       if (!this.categoryColumn) throw new Error('UNSUPPORTED_FILTER: category column is not configured.');
-      where.push(`LOWER(${qMy(assertIdent(this.categoryColumn, this.allowedFields, 'categoryColumn'))}) LIKE LOWER(?)`);
-      values.push(`%${String(params.category).trim().slice(0, 80)}%`);
+      where.push(`LOWER(${qMy(assertIdent(this.categoryColumn, this.allowedFields, 'categoryColumn'))}) LIKE LOWER(?) ESCAPE '!'`);
+      values.push(`%${escapeLike(String(params.category).trim().slice(0, 80))}%`);
     }
     if (params.maxPrice != null && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice))) {
       if (!this.priceColumn) throw new Error('UNSUPPORTED_FILTER: price column is not configured.');
@@ -177,13 +185,20 @@ class MySqlConnector extends BaseConnector {
       where.push(`${qMy(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'))} ${params.minPriceInclusive === false ? '>' : '>='} ?`);
       values.push(Number(params.minPrice));
     }
-    if (params.inStockOnly) {
+    for (const [op, value] of stockPredicates(params)) {
       if (!this.stockColumn) throw new Error('UNSUPPORTED_FILTER: stock column is not configured.');
-      where.push(`${qMy(assertIdent(this.stockColumn, this.allowedFields, 'stockColumn'))} > 0`);
+      where.push(qMy(assertIdent(this.stockColumn, this.allowedFields, 'stockColumn')) + ' ' + op + ' ?');
+      values.push(value);
     }
-    if (params.query && this.nameColumn && this.allowedFields.includes(this.nameColumn)) {
-      where.push(`LOWER(${qMy(assertIdent(this.nameColumn, this.allowedFields, 'nameColumn'))}) LIKE LOWER(?)`);
-      values.push(`%${String(params.query).trim().slice(0, 120)}%`);
+    if (params.query) {
+      if (!this.searchableColumns.length) throw new Error('UNSUPPORTED_FILTER: query requires a searchable column');
+      const pattern = '%' + escapeLike(String(params.query).trim().slice(0, 120)) + '%';
+      const terms = this.searchableColumns.map(column => {
+        const col = assertIdent(column, this.allowedFields, 'searchableColumn');
+        values.push(pattern);
+        return "LOWER(" + qMy(col) + ") LIKE LOWER(?) ESCAPE '!'";
+      });
+      where.push('(' + terms.join(' OR ') + ')');
     }
 
     const tieCol = this.idColumn && this.allowedFields.includes(this.idColumn)

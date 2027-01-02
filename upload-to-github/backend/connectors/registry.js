@@ -140,7 +140,15 @@ class ConnectorRegistry {
       throw new Error(`Connector type "${type}" is planned but not yet implemented.`);
     }
     const id = String(rawDef.id || `conn_${crypto.randomBytes(5).toString('hex')}`).trim();
-    const capability = String(rawDef.capability || 'general').toLowerCase();
+    const capability = String(rawDef.capability || 'general').trim().toLowerCase();
+    if (capability === 'orders') {
+      if (['docs', 'website'].includes(type)) {
+        throw new Error('Choose a structured data source for orders so each order can be matched to its customer.');
+      }
+      if (rawDef.requiresCustomerAuth !== true || !String(rawDef.customerIdField || '').trim()) {
+        throw new Error('Orders require signed customer login and a customer ID field.');
+      }
+    }
     const requiresCustomerAuth = Boolean(rawDef.requiresCustomerAuth);
     const rawSettings = rawDef.settings && typeof rawDef.settings === 'object' ? rawDef.settings : {};
     // Always strip underscore-prefixed internal test hooks (`_allowPrivateInTest`, `_fetchFn`, etc.)

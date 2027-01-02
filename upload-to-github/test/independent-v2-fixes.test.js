@@ -66,6 +66,7 @@ describe('P0-1, P0-2, P0-3: 35-item catalogue boundaries, full lookup & multi-ca
 
     try {
       await reqJson(baseUrl, 'POST', '/api/admin/configs', { id: biz, businessName: 'Lumen Home' }, hdr);
+      assert.equal((await reqJson(baseUrl, 'POST', '/api/admin/configs/' + biz + '/publish', {}, hdr)).status, 200);
 
       const lampRows = ['Product name,Category,Selling price,Stock'];
       for (let i = 1; i <= 34; i += 1) {
@@ -194,6 +195,7 @@ describe('P0-5, P0-6, P1-2, P1-3, P1-5, P1-6', () => {
     let connId;
     try {
       await reqJson(baseUrl, 'POST', '/api/admin/configs', { id: biz, businessName: 'Paise Shop' }, hdr);
+      assert.equal((await reqJson(baseUrl, 'POST', '/api/admin/configs/' + biz + '/publish', {}, hdr)).status, 200);
       const parsed = await reqJson(baseUrl, 'POST', '/api/understanding/parse-rule', { instruction: 'Our prices are stored in paise.' }, hdr);
       const imp = await reqJson(baseUrl, 'POST', '/api/understanding/spreadsheet', {
         configId: biz, sourceName: 'Sheet', saveAsConnector: true,

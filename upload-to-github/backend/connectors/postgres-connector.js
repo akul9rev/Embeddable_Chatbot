@@ -1,7 +1,7 @@
 'use strict';
 
 const { Pool } = require('pg');
-const { BaseConnector } = require('./base-connector');
+const { escapeLike, BaseConnector } = require('./base-connector');
 const { isAllowedConnectorDbEnv } = require('../security/privacy-policy');
 
 const SAFE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
@@ -44,9 +44,9 @@ class PostgresConnector extends BaseConnector {
     this.colorColumn = String(this.settings.colorColumn || '').trim();
     this.sizeColumn = String(this.settings.sizeColumn || '').trim();
     this.dateColumn = String(this.settings.dateColumn || '').trim();
-    this.orderIdColumn = String(this.settings.orderIdColumn || '').trim();
     this.skuColumn = String(this.settings.skuColumn || '').trim();
     this.nameColumn = String(this.settings.nameColumn || '').trim();
+    if (!this.searchableColumns.length && this.nameColumn) this.searchableColumns = [this.nameColumn];
     this.ratingColumn = String(this.settings.ratingColumn || '').trim();
     this.batteryColumn = String(this.settings.batteryColumn || '').trim();
     this.defaultCurrency = String(this.settings.currency || 'INR').toUpperCase();
@@ -107,7 +107,7 @@ class PostgresConnector extends BaseConnector {
     if (params.category) {
       if (!this.categoryColumn) throw new Error('UNSUPPORTED_FILTER: category');
       const col = assertSafeIdentifier(this.categoryColumn, this.allowedFields, 'categoryColumn');
-      where.push(`${quoteIdent(col)} ILIKE ${pushParam(`%${String(params.category).slice(0, 80)}%`)}`);
+      where.push(`${quoteIdent(col)} ILIKE ${pushParam(`%${escapeLike(String(params.category).slice(0, 80))}%`)} ESCAPE '!'`);
     }
 
     if (params.dietary) {
@@ -117,19 +117,19 @@ class PostgresConnector extends BaseConnector {
     if (params.brand) {
       if (!this.brandColumn) throw new Error('UNSUPPORTED_FILTER: brand');
       const col = assertSafeIdentifier(this.brandColumn, this.allowedFields, 'brandColumn');
-      where.push(`${quoteIdent(col)} ILIKE ${pushParam(`%${String(params.brand).slice(0, 80)}%`)}`);
+      where.push(`${quoteIdent(col)} ILIKE ${pushParam(`%${escapeLike(String(params.brand).slice(0, 80))}%`)} ESCAPE '!'`);
     }
 
     if (params.color) {
       if (!this.colorColumn) throw new Error('UNSUPPORTED_FILTER: color');
       const col = assertSafeIdentifier(this.colorColumn, this.allowedFields, 'colorColumn');
-      where.push(`${quoteIdent(col)} ILIKE ${pushParam(`%${String(params.color).slice(0, 60)}%`)}`);
+      where.push(`${quoteIdent(col)} ILIKE ${pushParam(`%${escapeLike(String(params.color).slice(0, 60))}%`)} ESCAPE '!'`);
     }
 
     if (params.size) {
       if (!this.sizeColumn) throw new Error('UNSUPPORTED_FILTER: size');
       const col = assertSafeIdentifier(this.sizeColumn, this.allowedFields, 'sizeColumn');
-      where.push(`${quoteIdent(col)}::text ILIKE ${pushParam(String(params.size).slice(0, 30))}`);
+      where.push(`${quoteIdent(col)}::text ILIKE ${pushParam(escapeLike(String(params.size).slice(0, 30)))} ESCAPE '!'`);
     }
 
     if (params.excludeCategory) {
@@ -138,14 +138,14 @@ class PostgresConnector extends BaseConnector {
       const exList = Array.isArray(params.excludeCategory) ? params.excludeCategory : [params.excludeCategory];
       for (const ex of exList) {
         if (!ex) continue;
-        where.push(`${quoteIdent(col)} NOT ILIKE ${pushParam(`%${String(ex).slice(0, 80)}%`)}`);
+        where.push(`${quoteIdent(col)} NOT ILIKE ${pushParam(`%${escapeLike(String(ex).slice(0, 80))}%`)} ESCAPE '!'`);
       }
     }
 
     if (params.date) {
       if (!this.dateColumn) throw new Error('UNSUPPORTED_FILTER: date');
       const col = assertSafeIdentifier(this.dateColumn, this.allowedFields, 'dateColumn');
-      where.push(`${quoteIdent(col)}::text ILIKE ${pushParam(`%${String(params.date).slice(0, 40)}%`)}`);
+      where.push(`${quoteIdent(col)}::text ILIKE ${pushParam(`%${escapeLike(String(params.date).slice(0, 40))}%`)} ESCAPE '!'`);
     }
 
     const compileFilterExpr = expr => {
@@ -264,13 +264,14 @@ class PostgresConnector extends BaseConnector {
       throw new Error('UNSUPPORTED_FILTER: preorder');
     }
 
-    if (params.query && this.searchableColumns.length > 0) {
+    if (params.query) {
+      if (!this.searchableColumns.length) throw new Error('UNSUPPORTED_FILTER: query requires a searchable column');
       const term = String(params.query).trim().slice(0, 120);
       if (term) {
-        const placeholder = pushParam(`%${term}%`);
+        const placeholder = pushParam(`%${escapeLike(term)}%`);
         const orClauses = this.searchableColumns.map(c => {
           const safe = assertSafeIdentifier(c, this.allowedFields, 'searchableColumn');
-          return `${quoteIdent(safe)}::text ILIKE ${placeholder}`;
+          return `${quoteIdent(safe)}::text ILIKE ${placeholder} ESCAPE '!'`;
         });
         where.push(`(${orClauses.join(' OR ')})`);
       }

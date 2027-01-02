@@ -8,7 +8,7 @@
  * rejects dangerous operator injection (`$where`, `$function`, `$eval`, `$accumulator`).
  */
 
-const { BaseConnector, projectRecord } = require('./base-connector');
+const { BaseConnector, projectRecord, stockPredicates } = require('./base-connector');
 const { isAllowedConnectorDbEnv } = require('../security/privacy-policy');
 
 const SAFE_COLL_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -140,7 +140,7 @@ class MongoDbConnector extends BaseConnector {
     if (!access.ok) return access;
 
     // Loudly reject unsupported filters — never silently drop constraints!
-    for (const badKey of ['dietary', 'minRating', 'color', 'size', 'filterExpr', 'excludeCategory', 'excludeKeywords', 'minRamGb', 'brand']) {
+    for (const badKey of ['dietary', 'minRating', 'color', 'size', 'filterExpr', 'excludeCategory', 'excludeKeywords', 'excludeNames', 'minRamGb', 'brand']) {
       if (params[badKey] !== undefined && params[badKey] !== null && params[badKey] !== '' && !(Array.isArray(params[badKey]) && params[badKey].length === 0)) {
         const err = new Error(`UNSUPPORTED_FILTER: "${badKey}" is not supported by MongoDB connector.`);
         err.code = 'UNSUPPORTED_FILTER';
@@ -152,6 +152,10 @@ class MongoDbConnector extends BaseConnector {
     const filter = {};
     if (this.requiresCustomerAuth) {
       filter[this.customerIdField] = String(context.verifiedCustomerId);
+    }
+    if (params.orderId) {
+      if (!this.allowedFields.includes(this.orderIdColumn)) throw new Error('UNSUPPORTED_FILTER: order ID field is not configured.');
+      filter.$and = [{ [this.orderIdColumn]: String(params.orderId).trim() }];
     }
     if (params.sku || params.id) {
       filter[this.idField] = String(params.sku || params.id).trim();
@@ -169,8 +173,11 @@ class MongoDbConnector extends BaseConnector {
     }
     if (Object.keys(priceCond).length > 0) filter[this.priceField] = priceCond;
 
-    if (params.inStockOnly) {
-      filter[this.stockField] = { $gt: 0 };
+    const stockOps = { '>': '$gt', '>=': '$gte', '<': '$lt', '<=': '$lte' };
+    for (const [op, value] of stockPredicates(params)) {
+      if (!this.allowedFields.includes(this.stockField)) throw new Error('UNSUPPORTED_FILTER: stock field is not configured.');
+      // Separate terms preserve every bound, including an existing availability constraint.
+      (filter.$and ??= []).push({ [this.stockField]: { [stockOps[op]]: value } });
     }
     if (params.query) {
       const escaped = String(params.query).trim().slice(0, 80).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

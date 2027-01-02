@@ -82,12 +82,12 @@ function parseSseText(raw) {
   return (donePayload?.fullResponse || donePayload?.response || full).trim();
 }
 
-function makeServer(rows, configId = 'v49-shop', cols = null) {
+async function makeServer(rows, configId = 'v49-shop', cols = null) {
   const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ec-v49-store-'));
   const dataDir = path.join(__dirname, '..', 'data');
   const relName = `tmp-v49-${Date.now()}-${Math.floor(Math.random() * 100000)}.sqlite`;
   const dbFile = path.join(dataDir, relName);
-  const port = 3550 + Math.floor(Math.random() * 400);
+
   const c = cols || { sku: 'sku', name: 'name', price: 'price', stock: 'stock' };
 
   const seed = new DatabaseSync(dbFile);
@@ -129,8 +129,13 @@ function makeServer(rows, configId = 'v49-shop', cols = null) {
 
   const child = spawn(process.execPath, ['backend/server.js'], {
     cwd: path.join(__dirname, '..'),
-    env: { ...process.env, PORT: String(port), STORE_DIR: storeDir, ADMIN_API_KEY: 'v49-key', CHAT_RATE_LIMIT_MAX: '500' },
-    stdio: 'ignore'
+    env: { ...process.env, PORT: '0', STORE_DIR: storeDir, ADMIN_API_KEY: 'v49-key', CHAT_RATE_LIMIT_MAX: '500' },
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+  });
+  const port = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { child.kill(); reject(new Error('Fixture startup timed out')); }, 10000);
+    child.once('message', msg => { clearTimeout(timer); resolve(msg.port); });
+    child.once('exit', code => { clearTimeout(timer); reject(new Error('Fixture exited: ' + code)); });
   });
 
   return {
@@ -171,7 +176,7 @@ async function askBoth(baseUrl, configId, message, id) {
 describe('v4.9 #1 & #2 — Exact Entity Resolution & Truncation-Proof Duplicate Detection', () => {
   it('resolves exact Bolt Pack (3 units) even behind 32 similarly named Bolt Pack Variant rows, and keeps duplicate B1+Z1 ambiguous', async () => {
     const variants32 = Array.from({ length: 32 }, (_, i) => [`A${i}`, `Bolt Pack Variant ${i}`, '100', 1]);
-    const srvUnique = makeServer([
+    const srvUnique = await makeServer([
       ...variants32,
       ['B1', 'Bolt Pack', '799', 3],
       ['B2', 'Nut Pack', '199', 5],
@@ -179,7 +184,7 @@ describe('v4.9 #1 & #2 — Exact Entity Resolution & Truncation-Proof Duplicate 
     ], 'u49');
 
     const variants24 = Array.from({ length: 24 }, (_, i) => [`A${i}`, `Bolt Pack Variant ${i}`, '100', 1]);
-    const srvDup = makeServer([
+    const srvDup = await makeServer([
       ...variants24,
       ['B1', 'Bolt Pack', '799', 3],
       ['Z1', 'Bolt Pack', '799', 50]
@@ -211,14 +216,14 @@ describe('v4.9 #1 & #2 — Exact Entity Resolution & Truncation-Proof Duplicate 
 
 describe('v4.9 #3, #4, #5, #6 & #7 — Typed Numerical Constraints, Zero/Negative Semantics, Contradictions & Formatting', () => {
   it('passes all 8 required numerical test cases, contradictory filters, zero vs missing/invalid stock, and singular/plural formatting over real HTTP & SSE', async () => {
-    const srv = makeServer([
+    const srv = await makeServer([
       ['B1', 'Bolt Pack', '799', 3],
       ['B2', 'Nut Pack', '199', 5],
       ['B3', 'Washer Pack', '99', 0]
     ], 'n49');
 
     // Separate server with zero, negative, NULL, and invalid stock rows to prove distinct semantics!
-    const srvSem = makeServer([
+    const srvSem = await makeServer([
       ['S1', 'Zero Item', '100', 0],
       ['S2', 'Neg Item', '200', -2],
       ['S3', 'Missing Stock Item', '300', null],

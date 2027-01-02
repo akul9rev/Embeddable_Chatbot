@@ -520,11 +520,12 @@
 
           <div id="cn-guided-file" class="grid-2 hidden">
             <div class="field"><label for="cn-file-path">File path inside data/ (optional)</label><input id="cn-file-path" placeholder="demo-datasets/noir-vogue-products.json" /></div>
-            <div class="field" style="grid-column:1/-1;"><label for="cn-inline-text">Or paste CSV / Markdown / text directly</label><textarea id="cn-inline-text" rows="3" placeholder="Optional inline content if not using a file path"></textarea></div>
+            <div id="cn-inline-wrap" class="field" style="grid-column:1/-1;"><label for="cn-inline-text">Or paste CSV / Markdown / text directly</label><textarea id="cn-inline-text" rows="3" placeholder="Optional inline content if not using a file path"></textarea></div>
           </div>
 
           <div class="grid-2" id="cn-auth-row">
             <div class="field" style="justify-content:center;"><label style="display:flex;gap:6px;align-items:center;font-size:12.5px;cursor:pointer;"><input type="checkbox" id="cn-auth" style="width:auto;" /> Require signed customer login token</label></div>
+            <div class="field hidden" id="cn-order-wrap"><label for="cn-order-field">Order ID field (include it in approved fields)</label><input id="cn-order-field" placeholder="orderId, order_id or id" /></div>
             <div class="field hidden" id="cn-cid-wrap"><label for="cn-cid-field">Customer ID field / column</label><input id="cn-cid-field" placeholder="customer_id" /></div>
           </div>
 
@@ -961,6 +962,14 @@
 
     function updateConnectorFormFields() {
       const t = document.getElementById('cn-type').value;
+      const orders = document.getElementById('cn-cap').value === 'orders';
+      const auth = document.getElementById('cn-auth');
+      document.getElementById('cn-order-wrap').classList.toggle('hidden', !orders);
+      if (orders) auth.checked = true;
+      auth.disabled = orders;
+      document.getElementById('cn-inline-wrap').classList.toggle('hidden', t === 'json');
+      document.querySelector('label[for="cn-file-path"]').textContent = t === 'json'
+        ? 'JSON file path inside data/ (required)' : 'File path inside data/ (optional)';
       const isSqlRemote = ['postgres', 'supabase', 'neon', 'mysql', 'mariadb'].includes(t);
       document.getElementById('cn-guided-pg').classList.toggle('hidden', !isSqlRemote);
       document.getElementById('cn-pg-opt-note')?.classList.toggle('hidden', !(t === 'mysql' || t === 'mariadb'));
@@ -973,16 +982,24 @@
       document.getElementById('cn-cid-wrap').classList.toggle('hidden', !document.getElementById('cn-auth').checked);
     }
     document.getElementById('cn-type').addEventListener('change', updateConnectorFormFields);
+    document.getElementById('cn-cap').addEventListener('change', updateConnectorFormFields);
     document.getElementById('cn-auth').addEventListener('change', updateConnectorFormFields);
     updateConnectorFormFields();
 
-    document.getElementById('cn-add-btn').addEventListener('click', async () => {
+    document.getElementById('cn-add-btn').addEventListener('click', async event => {
+      const button = event.currentTarget;
+      if (button.disabled) return;
+      button.disabled = true;
       try {
+        if (document.getElementById('cn-auth').checked && !document.getElementById('cn-cid-field').value.trim()) {
+          throw new Error('Enter the customer ID field used to match signed-in customers.');
+        }
         const type = document.getElementById('cn-type').value;
         const rawOverride = document.getElementById('cn-settings').value.trim();
         let settings = {};
         if (rawOverride) {
           settings = JSON.parse(rawOverride);
+          if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('Enter a JSON object for the advanced settings.');
         } else if (['postgres', 'supabase', 'neon', 'mysql', 'mariadb'].includes(type)) {
           const tbl = document.getElementById('cn-pg-table').value.trim();
           settings = {
@@ -1039,16 +1056,28 @@
         } else if (type === 'csv') {
           const fp = document.getElementById('cn-file-path').value.trim();
           const inline = document.getElementById('cn-inline-text').value;
+          if (!fp && !inline.trim()) throw new Error('Choose a file path or paste the content.');
+          if (fp && inline.trim()) throw new Error('Use either a file path or pasted content. Clear the other field.');
           settings = fp ? { filePath: fp } : { csvText: inline };
         } else if (type === 'docs') {
           const fp = document.getElementById('cn-file-path').value.trim();
           const inline = document.getElementById('cn-inline-text').value;
+          if (!fp && !inline.trim()) throw new Error('Choose a file path or paste the content.');
+          if (fp && inline.trim()) throw new Error('Use either a file path or pasted content. Clear the other field.');
           settings = fp ? { filePath: fp } : { text: inline };
         } else if (type === 'json') {
           const fp = document.getElementById('cn-file-path').value.trim();
+          if (!fp) throw new Error('Enter the JSON file path inside data/.');
           settings = { filePath: fp };
         }
 
+        if (document.getElementById('cn-cap').value === 'orders') {
+          const approved = document.getElementById('cn-fields').value.split(',').map(s => s.trim()).filter(Boolean);
+          const orderField = settings.orderIdColumn || settings.orderIdField || document.getElementById('cn-order-field').value.trim()
+            || ['orderId', 'order_id', 'id'].find(key => approved.includes(key));
+          if (!orderField || !approved.includes(orderField)) throw new Error('Include the order ID field in approved fields.');
+          settings.orderIdColumn = orderField;
+        }
         await api('/api/admin/connectors', {
           method: 'POST',
           body: JSON.stringify({
@@ -1065,6 +1094,7 @@
         showToast('Read-only connector saved.', 'ok');
         await loadConnections();
       } catch (err) { showToast(err.message, 'err'); }
+      finally { button.disabled = false; }
     });
 
     async function loadOverview() {

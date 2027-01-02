@@ -270,12 +270,18 @@ function composeRecordsReply(records = [], plan, options = {}) {
   const cards = options.includeCards === false ? [] : buildProductCards(records);
 
   if (!records.length) {
+    if (plan.capability === 'orders') {
+      const text = isHinglishOrHindi(lang)
+        ? 'Is account mein order nahi mila. Order number aur sign-in account check karein.'
+        : "I couldn't find a matching order on this account. Please check the order number and make sure you're signed in to the right account.";
+      return { text, cards: [] };
+    }
     return { text: composeEmptyReply(plan, options.intentLabel || 'items'), cards: [] };
   }
 
   // Orders formatting
   if (plan.capability === 'orders') {
-    const lines = records.slice(0, 5).map(describeRecordLine);
+    const lines = records.slice(0, 5).map(row => describeRecordLine(row.orderId ? { ...row, name: row.orderId } : row));
     return {
       text: isHinglishOrHindi(lang) ? `Aapke order ki details:\n\n${lines.join('\n')}` : `Here are your order details:\n\n${lines.join('\n')}`,
       cards: []

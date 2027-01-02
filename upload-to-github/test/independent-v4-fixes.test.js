@@ -245,6 +245,8 @@ describe('P1-4, P1-5, P1-6, P1-7, P1-9: Inventory count, variants, comparisons, 
       assert.equal(imp2.status, 201);
       connIds.push(imp2.json.savedConnector.id);
 
+      assert.equal((await reqJson(baseUrl, 'POST', '/api/admin/configs/' + biz + '/publish', {}, hdr)).status, 200);
+
       // P1-4: in-stock list & availability counts
       const qInStockList = await reqJson(baseUrl, 'POST', '/api/chat', { configId: biz, sessionId: 's4_1', message: 'Show in-stock lamps' });
       assert.match(qInStockList.json.response, /Orbit Lamp/);

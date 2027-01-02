@@ -89,7 +89,16 @@ function normalizeText(text) {
     .join(' ');
 }
 
+// Keep SKU tokenization untouched. Split compact amounts only for price parsing.
+function splitCurrencyAmounts(text) {
+  return String(text || '')
+    .replace(/\b(inr|usd|eur|gbp|cad|aud|aed)(?=\d)/gi, '$1 ')
+    .replace(/(\d)(inr|usd|eur|gbp|cad|aud|aed)\b/gi, '$1 $2');
+}
+
 function detectCurrencyInfo(s) {
+  const code = String(s || '').match(/\b(aud|cad|aed)\b/i);
+  if (code) return { currency: code[1].toUpperCase(), explicit: true };
   const low = String(s || '');
   if (/\b(eur|euro|euros)\b|€/i.test(low)) return { currency: 'EUR', explicit: true };
   if (/\b(gbp|pound|pounds)\b|£/i.test(low)) return { currency: 'GBP', explicit: true };
@@ -502,12 +511,12 @@ function extractTypedNumericAttributes(text) {
 function extractDisjointPriceExpr(text) {
   const s = normalizeText(text).replace(/,/g, '');
   const curInfo = detectCurrencyInfo(s);
-  const branchRe = '(?:between\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*\\d+(?:\\.\\d+)?\\s*k?\\s*(?:and|to|-|–)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*\\d+(?:\\.\\d+)?\\s*k?|(?:under|below|less\\s+than|at\\s+most|up\\s+to|<=|<|above|over|more\\s+than|at\\s+least|greater\\s+than|>=|>)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*\\d+(?:\\.\\d+)?\\s*k?)';
+  const branchRe = '(?:between\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\\s*\\d+(?:\\.\\d+)?\\s*k?\\s*(?:and|to|-|–)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\\s*\\d+(?:\\.\\d+)?\\s*k?|(?:under|below|less\\s+than|at\\s+most|up\\s+to|<=|<|above|over|more\\s+than|at\\s+least|greater\\s+than|>=|>)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\\s*\\d+(?:\\.\\d+)?\\s*k?)';
   const orMatch = s.match(new RegExp(`\\b(${branchRe})\\s+or\\s+(${branchRe})\\b`, 'i'));
   if (!orMatch) return null;
 
   const parseClause = clause => {
-    const bm = clause.match(/^between\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\s*(?:and|to|-|–)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?$/i);
+    const bm = clause.match(/^between\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\s*(\d+(?:\.\d+)?)\s*(k)?\s*(?:and|to|-|–)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\s*(\d+(?:\.\d+)?)\s*(k)?$/i);
     if (bm) {
       const a = normalizeNumberToken(bm[1], bm[2]);
       const b = normalizeNumberToken(bm[3], bm[4]);
@@ -521,7 +530,7 @@ function extractDisjointPriceExpr(text) {
         ]
       };
     }
-    const m = clause.match(/^(under|below|less\s+than|at\s+most|up\s+to|<=|<|above|over|more\s+than|at\s+least|greater\s+than|>=|>)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?$/i);
+    const m = clause.match(/^(under|below|less\s+than|at\s+most|up\s+to|<=|<|above|over|more\s+than|at\s+least|greater\s+than|>=|>)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\s*(\d+(?:\.\d+)?)\s*(k)?$/i);
     if (!m) return null;
     const kw = m[1].toLowerCase();
     const val = normalizeNumberToken(m[2], m[3]);
@@ -541,7 +550,7 @@ function extractDisjointPriceExpr(text) {
 }
 
 function extractPriceBounds(text) {
-  const s = normalizeText(text).replace(/,/g, '');
+  const s = splitCurrencyAmounts(normalizeText(text)).replace(/,/g, '');
   let minPrice = null;
   let maxPrice = null;
   let maxPriceInclusive = true;
@@ -557,7 +566,7 @@ function extractPriceBounds(text) {
   }
 
   // Between X and Y (supports 1.5k / 2k, guards reversed bounds)
-  const between = s.match(/\bbetween\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\s*(?:and|to|-|–)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b/i);
+  const between = s.match(/\bbetween\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\s*(\d+(?:\.\d+)?)\s*(k)?\s*(?:and|to|-|–)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\s*(\d+(?:\.\d+)?)\s*(k)?\b/i);
   if (between) {
     const a = normalizeNumberToken(between[1], between[2]);
     const b = normalizeNumberToken(between[3], between[4]);
@@ -569,7 +578,7 @@ function extractPriceBounds(text) {
   }
 
   // Range "1500-3000", "1.5k to 3k", or "$20 to $50" (small currency-prefixed USD/EUR/GBP ranges!)
-  const range = s.match(/((?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)\s*)?(\d+(?:\.\d+)?)\s*(k)?\s*(?:to|se|-|–)\s*((?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)\s*)?(\d+(?:\.\d+)?)\s*(k)?(?:\s*(?:ke\s+beech|tak|range))?\b/i);
+  const range = s.match(/((?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr|cad|aud|aed)\s*)?(\d+(?:\.\d+)?)\s*(k)?\s*(?:to|se|-|–)\s*((?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr|cad|aud|aed)\s*)?(\d+(?:\.\d+)?)\s*(k)?(?:\s*(?:ke\s+beech|tak|range))?\b/i);
   if (range && !/\b(?:202\d|10:|11:|12:)/.test(range[0])) {
     const hasCurrencyPrefix = Boolean(range[1] || range[4]);
     const a = normalizeNumberToken(range[2], range[3]);
@@ -582,12 +591,12 @@ function extractPriceBounds(text) {
   }
 
   // Symbolic comparators: <= 600, < 600, >= 600, > 600
-  const symMax = s.match(/(<=|<)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b(?!\s*(?:units?|items?|pcs|pieces?|left|stars?|people|guests?|persons?|seats?|gb|tb|mb|days?|hours?)\b)/i);
+  const symMax = s.match(/(<=|<)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\s*(\d+(?:\.\d+)?)\s*(k)?\b(?!\s*(?:units?|items?|pcs|pieces?|left|stars?|people|guests?|persons?|seats?|gb|tb|mb|days?|hours?)\b)/i);
   if (symMax) {
     maxPrice = normalizeNumberToken(symMax[2], symMax[3]);
     maxPriceInclusive = symMax[1] === '<=';
   }
-  const symMin = s.match(/(>=|>)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\b(?!\s*(?:units?|items?|pcs|pieces?|left|stars?|people|guests?|persons?|seats?|gb|tb|mb|days?|hours?)\b)/i);
+  const symMin = s.match(/(>=|>)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\s*(\d+(?:\.\d+)?)\s*(k)?\b(?!\s*(?:units?|items?|pcs|pieces?|left|stars?|people|guests?|persons?|seats?|gb|tb|mb|days?|hours?)\b)/i);
   if (symMin) {
     minPrice = normalizeNumberToken(symMin[2], symMin[3]);
     minPriceInclusive = symMin[1] === '>=';
@@ -602,38 +611,38 @@ function extractPriceBounds(text) {
   let pm;
 
   // Negated & inclusive upper bounds ("at or below 199", "no more than 600") — collect ALL!
-  const incMaxRe = new RegExp(`(?:at\\s+or\\s+below|at\\s+or\\s+under|less\\s+than\\s+or\\s+equal\\s+to|equal\\s+to\\s+or\\s+less\\s+than|no\\s+more\\s+than|not\\s+more\\s+than|not\\s+over|not\\s+above|no\\s+higher\\s+than|doesn'?t\\s+exceed|cannot\\s+exceed)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'gi');
+  const incMaxRe = new RegExp(`(?:at\\s+or\\s+below|at\\s+or\\s+under|less\\s+than\\s+or\\s+equal\\s+to|equal\\s+to\\s+or\\s+less\\s+than|no\\s+more\\s+than|not\\s+more\\s+than|not\\s+over|not\\s+above|no\\s+higher\\s+than|doesn'?t\\s+exceed|cannot\\s+exceed)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'gi');
   while ((pm = incMaxRe.exec(s)) !== null) pushPrice('<=', normalizeNumberToken(pm[1], pm[2]), true);
 
   // Suffix upper bound: "for ₹600 or less"
-  const suffixMaxRe = new RegExp(`(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\s+or\\s+(?:less|lower|below|cheaper|under)\\b`, 'gi');
+  const suffixMaxRe = new RegExp(`(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\s+or\\s+(?:less|lower|below|cheaper|under)\\b`, 'gi');
   while ((pm = suffixMaxRe.exec(s)) !== null) pushPrice('<=', normalizeNumberToken(pm[1], pm[2]), true);
 
   // Strictly below / under / less than / cheaper than -> exclusive (<) — collect ALL!
-  const strictUnderRe = new RegExp(`(?<!\\bnot\\s+)(?<!\\bno\\s+)(?<!\\bor\\s+)(?:under|below|less\\s+than|cheaper\\s+than|se\\s+kam)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'gi');
+  const strictUnderRe = new RegExp(`(?<!\\bnot\\s+)(?<!\\bno\\s+)(?<!\\bor\\s+)(?:under|below|less\\s+than|cheaper\\s+than|se\\s+kam)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'gi');
   while ((pm = strictUnderRe.exec(s)) !== null) pushPrice('<', normalizeNumberToken(pm[1], pm[2]), false);
 
   // Inclusive up to / at most / max / within / budget of -> inclusive (<=) — collect ALL!
-  const incUnderRe = new RegExp(`(?:max(?:imum)?|upto|up\\s+to|at\\s+most|within|budget\\s+(?:of|is))\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'gi');
+  const incUnderRe = new RegExp(`(?:max(?:imum)?|upto|up\\s+to|at\\s+most|within|budget\\s+(?:of|is))\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'gi');
   while ((pm = incUnderRe.exec(s)) !== null) pushPrice('<=', normalizeNumberToken(pm[1], pm[2]), true);
 
   // Hindi/Hinglish: "3000 ke andar", "2k ke niche", "3000 tak"
-  const hindiUnder = s.match(/(?:₹|rs\.?|\$|€|£|inr|usd|eur|gbp)?\s*(\d+(?:\.\d+)?)\s*(k)?\s*(?:ke\s+andar|ke\s+neeche|ke\s+niche|se\s+kam|tak|के\s*अंदर|से\s*कम)\b/i);
+  const hindiUnder = s.match(/(?:₹|rs\.?|\$|€|£|inr|usd|eur|gbp|cad|aud|aed)?\s*(\d+(?:\.\d+)?)\s*(k)?\s*(?:ke\s+andar|ke\s+neeche|ke\s+niche|se\s+kam|tak|के\s*अंदर|से\s*कम)\b/i);
   if (hindiUnder) {
     const inc = !/se\s+kam|से\s*कम/i.test(hindiUnder[0]);
     pushPrice(inc ? '<=' : '<', normalizeNumberToken(hindiUnder[1], hindiUnder[2]), inc);
   }
 
   // Inclusive & negated lower bounds ("at or above 500", "no less than 500") — collect ALL!
-  const incMinRe = new RegExp(`(?:at\\s+or\\s+above|at\\s+or\\s+over|more\\s+than\\s+or\\s+equal\\s+to|greater\\s+than\\s+or\\s+equal\\s+to|equal\\s+to\\s+or\\s+(?:more|greater)\\s+than|no\\s+less\\s+than|not\\s+less\\s+than|not\\s+under|not\\s+below)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'gi');
+  const incMinRe = new RegExp(`(?:at\\s+or\\s+above|at\\s+or\\s+over|more\\s+than\\s+or\\s+equal\\s+to|greater\\s+than\\s+or\\s+equal\\s+to|equal\\s+to\\s+or\\s+(?:more|greater)\\s+than|no\\s+less\\s+than|not\\s+less\\s+than|not\\s+under|not\\s+below)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'gi');
   while ((pm = incMinRe.exec(s)) !== null) pushPrice('>=', normalizeNumberToken(pm[1], pm[2]), true);
 
   // Suffix lower bound: "500 or more"
-  const suffixMinRe = new RegExp(`(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\s+or\\s+(?:more|higher|above|over)\\b`, 'gi');
+  const suffixMinRe = new RegExp(`(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\s+or\\s+(?:more|higher|above|over)\\b`, 'gi');
   while ((pm = suffixMinRe.exec(s)) !== null) pushPrice('>=', normalizeNumberToken(pm[1], pm[2]), true);
 
   // Strictly above / over / more than / greater than -> exclusive (>) — collect ALL!
-  const aboveRe = new RegExp(`(?<!\\bno\\s+)(?<!\\bnot\\s+)(?<!\\bor\\s+)(?:above|over|more\\s+than|at\\s+least|min(?:imum)?|starting\\s+from|greater\\s+than|se\\s+zyada|se\\s+upar)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'gi');
+  const aboveRe = new RegExp(`(?<!\\bno\\s+)(?<!\\bnot\\s+)(?<!\\bor\\s+)(?:above|over|more\\s+than|at\\s+least|min(?:imum)?|starting\\s+from|greater\\s+than|se\\s+zyada|se\\s+upar)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr|cad|aud|aed)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'gi');
   while ((pm = aboveRe.exec(s)) !== null) {
     const inc = /(?:at\s+least|min(?:imum)?|starting\s+from)/i.test(pm[0]);
     pushPrice(inc ? '>=' : '>', normalizeNumberToken(pm[1], pm[2]), inc);
@@ -787,8 +796,10 @@ function extractSku(text) {
 }
 
 function extractOrderId(text) {
-  const m = String(text || '').match(/\b(ORD[-_#]?\d{3,10})\b/i);
-  return m ? m[1].replace('#', '').toUpperCase() : null;
+  const m = String(text || '').match(/\b(ORD[-_#]?\d{1,20})\b/i);
+  if (m) return m[1].replace('#', '').toUpperCase();
+  const numbered = String(text || '').match(/\b(?:order\s*(?:number|id|no\.?|#)\s*#?\s*|my\s+order\s+|track\s+order\s+)(\d{1,20})\b/i);
+  return numbered ? numbered[1] : null;
 }
 
 function extractDateHint(text) {
@@ -1116,15 +1127,15 @@ function extractTypedFieldConstraints(text) {
  * instead of silently running an impossible SQL predicate or mislabeling the range.
  */
 function detectContradictoryConstraints(plan = {}) {
-  const text = plan.normalized || '';
+  const text = splitCurrencyAmounts(plan.normalized);
   // A single interval cannot represent a union. Never silently drop a branch.
   const stockBound = plan.minStock != null || plan.maxStock != null;
-  if (stockBound && /\d(?:\s+(?:units?|items?|in|stock))*\s+or\s+(?:(?:stock|inventory|quantity|price)\s+)?(?:above|below|over|under|greater|less|fewer|at\s+(?:least|most)|exactly|[<>]=?|\d)/i.test(text)) {
+  if (stockBound && /\d(?:\s+(?:units?|items?|in|stock))*\s+or\s+(?:(?:stock|inventory|quantity|price)\s+)?(?:(?:above|below|over|under|(?:greater|less|fewer)\s+than|at\s+(?:least|most)|exactly|[<>]=?)\s*)?\d/i.test(text)) {
     return { contradictory: true, field: 'stock', message: 'I can check one stock range at a time. Which range should I check first?' };
   }
   // Keep display currency requests separate from amounts used as bounds.
   const currencies = new Set();
-  for (const m of text.matchAll(/(?:\b(?:inr|rs|rupees?|usd|dollars?|eur|euros?|gbp|pounds?)\b|[$\u20ac\u00a3\u20b9])/gi)) {
+  for (const m of text.matchAll(/(?:\b(?:inr|rs|rupees?|usd|dollars?|eur|euros?|gbp|pounds?|cad|aud|aed)\b|[$\u20ac\u00a3\u20b9])/gi)) {
     if (/\d\s*$/.test(text.slice(0, m.index)) || /^\s*\.?\s*\d/.test(text.slice(m.index + m[0].length))) {
       currencies.add(detectCurrencyInfo(m[0]).currency);
     }

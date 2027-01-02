@@ -56,7 +56,7 @@ const {
 const PACKAGE_JSON = require(path.join(__dirname, '..', 'package.json'));
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = process.env.PORT === '0' ? 0 : Number(process.env.PORT) || 3000;
 const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000;
 const RATE_LIMIT_MAX_REQUESTS = Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 120;
 const CHAT_RATE_LIMIT_MAX = Number(process.env.CHAT_RATE_LIMIT_MAX) || 30;
@@ -288,8 +288,14 @@ function csvCell(value) {
   return `"${neutralized.replace(/"/g, '""')}"`;
 }
 
+function unavailableWidget(res) {
+  return res.status(404).json({ success: false, error: 'This chatbot is unavailable or has not been published yet.' });
+}
+
 async function resolveEffectiveConfig(configId, body, allowDraft = false) {
-  const base = await storage.getWidgetConfig(configId, { includeDraft: Boolean(allowDraft && body?.previewDraft) });
+  const includeDraft = Boolean(allowDraft && body?.previewDraft);
+  const base = await storage.getWidgetConfig(configId, { includeDraft, publishedOnly: !includeDraft });
+  if (!base || base.id !== configId) return null;
   if (body?.context && typeof body.context === 'object' && typeof body.context.businessName === 'string') {
     const safeName = body.context.businessName.trim().slice(0, 80);
     if (safeName) return { ...base, businessName: safeName };
@@ -582,7 +588,8 @@ app.get('/api/widget/config/:configId?', async (req, res, next) => {
       return res.status(400).json({ success: false, error: 'Invalid configId.' });
     }
     const configId = sanitizeConfigId(rawConfigId);
-    const config = await storage.getWidgetConfig(configId, { includeDraft: false });
+    const config = await storage.getWidgetConfig(configId, { includeDraft: false, publishedOnly: true });
+    if (!config || config.id !== configId) return unavailableWidget(res);
     res.json({
       success: true,
       configId: config.id,
@@ -613,6 +620,7 @@ app.post('/api/chat', chatRateLimit, async (req, res) => {
   const { message, configId, sessionId, pageContext } = validated;
   const allowDraft = canPreviewDraft(req, configId);
   const config = await resolveEffectiveConfig(configId, req.body, allowDraft);
+  if (!config) return unavailableWidget(res);
   const session = getOrCreateSession(sessionId, config.id);
   const priorHistory = [...session.messages];
   const connectors = connectorRegistry.getConnectorsForConfig(config.id, { enabledOnly: true });
@@ -691,6 +699,7 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
   const { message, configId, sessionId, pageContext } = validated;
   const allowDraft = canPreviewDraft(req, configId);
   const config = await resolveEffectiveConfig(configId, req.body, allowDraft);
+  if (!config) return unavailableWidget(res);
   const session = getOrCreateSession(sessionId, config.id);
   const priorHistory = [...session.messages];
   const connectors = connectorRegistry.getConnectorsForConfig(config.id, { enabledOnly: true });
@@ -2228,12 +2237,14 @@ if (require.main === module) {
     .init()
     .then(async () => {
       await connectorRegistry.hydrateFromStorage();
-      app.listen(PORT, () => {
+      const server = app.listen(PORT, () => {
+        const boundPort = server.address().port;
+        if (PORT === 0 && process.send) process.send({ port: boundPort });
         const aiStatus = providerRegistry.getPublicStatus();
-        console.log(`Embeddable Chatbot Server v${PACKAGE_JSON.version} listening on http://localhost:${PORT}`);
-        console.log(`Demo & Landing: http://localhost:${PORT}/`);
-        console.log(`Owner Dashboard: http://localhost:${PORT}/dashboard`);
-        console.log(`Health check:    http://localhost:${PORT}/api/health`);
+        console.log(`Embeddable Chatbot Server v${PACKAGE_JSON.version} listening on http://localhost:${boundPort}`);
+        console.log(`Demo & Landing: http://localhost:${boundPort}/`);
+        console.log(`Owner Dashboard: http://localhost:${boundPort}/dashboard`);
+        console.log(`Health check:    http://localhost:${boundPort}/api/health`);
         console.log(`Storage mode:    ${storage.mode}`);
         console.log(`AI provider:     ${aiStatus.activeCloudProvider ? `${aiStatus.activeCloudProvider} (${aiStatus.activeModel})` : `Built-in intelligence (${embeddingService.getActiveProfile()} profile)`}`);
       });

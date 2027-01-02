@@ -90,6 +90,7 @@ describe('v14 P0-1: Connector privacy persistence end-to-end round trips', () =>
         type: 'json',
         capability: 'orders',
         requiresCustomerAuth: true,
+        customerIdField: 'customerId',
         dataClassification: 'PUBLIC',
         cloudAiEnabled: true,
         settings: { records: [] }

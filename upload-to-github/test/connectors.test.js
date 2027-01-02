@@ -299,7 +299,8 @@ describe('Real-world P0 agent scenarios via HTTP API', () => {
         message: 'Where is my order ORD-1002?'
       })
     })).json();
-    assert.doesNotMatch(other.response, /Cropped Utility Jacket/);
+    assert.doesNotMatch(other.response, /Cropped Utility Jacket|budget/i);
+    assert.match(other.response, /matching order on this account/i);
   });
 
   it('tests seeded connectors cleanly via /api/admin/connectors/:id/test', async () => {

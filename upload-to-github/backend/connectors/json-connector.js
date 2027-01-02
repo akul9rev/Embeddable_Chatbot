@@ -293,7 +293,7 @@ function filterRecords(records, params = {}, connector, context = {}) {
   }
   if (params.orderId) {
     const oid = String(params.orderId).trim().toLowerCase();
-    rows = rows.filter(r => String(r.orderId || r.id || '').toLowerCase() === oid);
+    rows = rows.filter(r => String((connector.orderIdColumn ? r[connector.orderIdColumn] : r.orderId ?? r.order_id ?? r.id) ?? '').toLowerCase() === oid);
   }
 
   // Explicit category include filter (strict!)

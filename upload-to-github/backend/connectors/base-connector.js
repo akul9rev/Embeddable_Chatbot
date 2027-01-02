@@ -90,7 +90,7 @@ class BaseConnector {
     this.description = String(def.description || '').slice(0, 240);
     this.enabled = def.enabled !== false;
     this.readOnly = true; // Strictly enforced read-only by default
-    this.requiresCustomerAuth = Boolean(def.requiresCustomerAuth);
+    this.requiresCustomerAuth = this.capability.trim() === 'orders' || Boolean(def.requiresCustomerAuth);
     this.customerIdField = String(def.customerIdField || '').trim();
     this.allowedFields = Array.isArray(def.allowedFields) ? def.allowedFields.map(String) : [];
     this.cloudAllowedFields = Array.isArray(def.cloudAllowedFields) ? def.cloudAllowedFields.map(String) : [];
@@ -99,6 +99,8 @@ class BaseConnector {
     this.sourceKey = String(def.sourceKey || '').trim();
     this.updatedAt = def.updatedAt || null;
     this.settings = def.settings && typeof def.settings === 'object' ? def.settings : {};
+    this.orderIdColumn = String(this.settings.orderIdColumn || this.settings.orderIdField || '').trim()
+      || ['orderId', 'order_id', 'id'].find(key => this.allowedFields.includes(key)) || '';
     this.dataClassification = classifyConnector({
       capability: this.capability,
       requiresCustomerAuth: this.requiresCustomerAuth,
@@ -144,6 +146,9 @@ class BaseConnector {
 
   assertCustomerAccess(context = {}) {
     if (this.requiresCustomerAuth) {
+      if (this.capability.trim() === 'orders' && (!this.customerIdField || ['docs', 'website'].includes(this.type))) {
+        return { ok: false, error: 'configuration_required', message: 'Order lookup is unavailable until customer matching is configured.' };
+      }
       if (!context || !context.verifiedCustomerId) {
         return {
           ok: false,
@@ -238,7 +243,34 @@ class BaseConnector {
   }
 }
 
+// Shared numeric stock predicates for drivers with native numeric columns.
+function stockPredicates(params) {
+  const predicates = [];
+  const status = params.availabilityStatus;
+  if (status && !['any', 'in_stock', 'out_of_stock'].includes(status)) {
+    throw Object.assign(new Error('UNSUPPORTED_FILTER: availabilityStatus'), { code: 'UNSUPPORTED_FILTER' });
+  }
+  if (status === 'out_of_stock') predicates.push(['<=', 0]);
+  else if (status === 'in_stock' || params.inStockOnly) predicates.push(['>', 0]);
+  for (const [key, op] of [['minStock', '>'], ['maxStock', '<']]) {
+    const value = params[key];
+    if (value == null || value === '') continue;
+    if (!Number.isFinite(Number(value))) {
+      throw Object.assign(new Error('UNSUPPORTED_FILTER: ' + key), { code: 'UNSUPPORTED_FILTER' });
+    }
+    predicates.push([params[key + 'Inclusive'] === false ? op : op + '=', Number(value)]);
+  }
+  return predicates;
+}
+
+// Pair with SQL ESCAPE '!' so catalogue text never becomes a LIKE pattern.
+function escapeLike(value) {
+  return String(value).replace(/[!%_]/g, ch => '!' + ch);
+}
+
 module.exports = {
+  escapeLike,
+  stockPredicates,
   CONNECTOR_TYPES,
   SUPPORTED_IMPLEMENTED_TYPES,
   UnsupportedOperationError,

@@ -923,7 +923,18 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
   if (plan.intent === 'orders') {
     const orderConns = byCap('orders');
     if (orderConns.length) {
-      const res = await orderConns[0].query({ orderId: plan.orderId, query: '', limit: 5 }, context);
+      const source = orderConns[0];
+      let res;
+      try {
+        res = await source.query({ orderId: plan.orderId, query: '', limit: 5 }, context);
+      } catch (err) {
+        if (!String(err.message).startsWith('UNSUPPORTED_FILTER:')) throw err;
+        res = { ok: false, error: 'configuration_required' };
+      }
+      if (!res.ok && res.error === 'configuration_required') {
+        return { handled: true, answer: 'Order lookup is unavailable right now. Please contact the store for help.',
+          cards: [], records: [], sources: [], matched: true, intent: 'orders', isSensitive: true };
+      }
       if (!res.ok && res.error === 'auth_required') {
         return {
           handled: true,
@@ -938,7 +949,9 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         };
       }
       if (res.ok) {
-        const composed = composeRecordsReply(res.records, { ...plan, capability: 'orders' });
+        const rows = res.records.map(row => source.orderIdColumn && row[source.orderIdColumn] != null
+          ? { ...row, orderId: row[source.orderIdColumn] } : row);
+        const composed = composeRecordsReply(rows, { ...plan, capability: 'orders' });
         return {
           handled: true,
           answer: composed.text,

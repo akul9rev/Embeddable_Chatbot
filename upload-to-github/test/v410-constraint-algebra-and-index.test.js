@@ -160,6 +160,10 @@ describe('v4.10 #1, #2, #3, #4 & #6 — Canonical Intersection, Field Inheritanc
     try {
       await waitForHealth(srv.baseUrl);
       const cases = [
+        { q: 'Average price of products with 3 or fewer units in stock', re: /449\b/ },
+        { q: 'Total stock of products under CAD 300', re: /no matching|couldn.t find/i },
+        { q: 'Total stock of products priced below 300 AUD', re: /no matching|couldn.t find/i },
+        { q: 'Total stock of products below USD100 and above INR10', re: /same currency/i },
         { q: 'Total stock with stock above 2 and under 300 rupees', re: /\b5 units\b/i },
         { q: 'Total stock with stock below 4 or above 6', re: /one stock range/i },
         { q: 'Total stock with stock below 4 or stock above 6', re: /one stock range/i },
@@ -322,6 +326,15 @@ describe('v4.10 #5 & #8 — SQLite Index Utilization & 1,000 / 10,000 / 100,000 
       const mixed = await cNocase.query({ sku: 'sku_mixed', limit: 5 });
       assert.equal(mixed.records.length, 1);
       assert.equal(mixed.records[0].sku, 'Sku_Mixed');
+      for (const filter of [{ maxPrice: 99 }, { minStock: 8 }, { query: 'unrelated' }]) {
+        const filtered = await cNocase.query({ sku: 'sku_mixed', ...filter });
+        assert.equal(filtered.totalMatched, 0);
+        assert.deepEqual(filtered.records, []);
+      }
+      assert.equal((await cNocase.query({ sku: 'B1', maxPrice: 10 })).totalMatched, 0);
+      const skuTotal = await cNocase.aggregate({ sku: 'sku_mixed', op: 'sum', field: 'stock' });
+      assert.equal(skuTotal.value, 7);
+      assert.equal((await cNocase.aggregate({ sku: 'sku_mixed', op: 'count', maxPrice: 99 })).value, 0);
       await cNocase.close();
 
       const fLower = path.join(tmpDir, 'lower.sqlite');

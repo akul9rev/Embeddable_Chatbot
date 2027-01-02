@@ -287,7 +287,7 @@ class StorageAdapter {
       );
       if (res.rows.length > 0) {
         const row = res.rows[0];
-        const chosen = wantDraft ? (row.draft_json || row.published_json) : (row.published_json || row.draft_json);
+        const chosen = wantDraft ? (row.draft_json || row.published_json) : (row.published_json || (options.publishedOnly ? null : row.draft_json));
         if (chosen) {
           return normalizeConfig(
             { ...chosen, id, version: row.version, status: row.status, isDemo: row.is_demo },
@@ -299,7 +299,7 @@ class StorageAdapter {
       const localMap = this.loadLocalConfigsMap();
       const entry = localMap[id];
       if (entry) {
-        const chosen = wantDraft ? (entry.draft || entry.published) : (entry.published || entry.draft);
+        const chosen = wantDraft ? (entry.draft || entry.published) : (entry.published || (options.publishedOnly ? null : entry.draft));
         if (chosen) {
           return normalizeConfig(
             {

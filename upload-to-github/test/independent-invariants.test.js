@@ -102,7 +102,9 @@ describe('Pricing invariants (column order, discounts, zero, paise, decimals, cu
 
     try {
       await reqJson(baseUrl, 'POST', '/api/admin/configs', { id: bizA, businessName: 'VoltCart A' }, hdr);
+      assert.equal((await reqJson(baseUrl, 'POST', '/api/admin/configs/' + bizA + '/publish', {}, hdr)).status, 200);
       await reqJson(baseUrl, 'POST', '/api/admin/configs', { id: bizB, businessName: 'VoltCart B' }, hdr);
+      assert.equal((await reqJson(baseUrl, 'POST', '/api/admin/configs/' + bizB + '/publish', {}, hdr)).status, 200);
 
       // Order A: Original BEFORE Selling
       const rA = await reqJson(baseUrl, 'POST', '/api/understanding/spreadsheet', {
@@ -163,6 +165,7 @@ describe('Unfamiliar multi-domain HTTP scenarios (Furniture, Books, Local Servic
       const tc = `timber-${Date.now().toString(36)}`;
       createdBiz.push(tc);
       await reqJson(baseUrl, 'POST', '/api/admin/configs', { id: tc, businessName: 'TimberCraft Furniture' }, hdr);
+      assert.equal((await reqJson(baseUrl, 'POST', '/api/admin/configs/' + tc + '/publish', {}, hdr)).status, 200);
       const tcImp = await reqJson(baseUrl, 'POST', '/api/understanding/spreadsheet', {
         configId: tc, sourceName: 'Furniture Sheet', saveAsConnector: true,
         csvText: `Product name,Selling price,Stock\nOak Swatch,0,50\nCedar Bench,,3\nWalnut Table,"₹18,999",0\n`
@@ -180,6 +183,7 @@ describe('Unfamiliar multi-domain HTTP scenarios (Furniture, Books, Local Servic
       const pt = `books-${Date.now().toString(36)}`;
       createdBiz.push(pt);
       await reqJson(baseUrl, 'POST', '/api/admin/configs', { id: pt, businessName: 'PageTurner Books' }, hdr);
+      assert.equal((await reqJson(baseUrl, 'POST', '/api/admin/configs/' + pt + '/publish', {}, hdr)).status, 200);
       const b1 = await reqJson(baseUrl, 'POST', '/api/understanding/spreadsheet', {
         configId: pt, sourceName: 'Old List', priority: 1, mode: 'add', saveAsConnector: true,
         csvText: `Product name,Selling price,Stock\nDune Paperback,₹399,5\n`
@@ -202,6 +206,7 @@ describe('Unfamiliar multi-domain HTTP scenarios (Furniture, Books, Local Servic
       const fx = `fixit-${Date.now().toString(36)}`;
       createdBiz.push(fx);
       await reqJson(baseUrl, 'POST', '/api/admin/configs', { id: fx, businessName: 'FixIt Plumbing' }, hdr);
+      assert.equal((await reqJson(baseUrl, 'POST', '/api/admin/configs/' + fx + '/publish', {}, hdr)).status, 200);
       const qFee = await reqJson(baseUrl, 'POST', '/api/chat', { configId: fx, sessionId: 'fx_1', message: 'What is the emergency callout fee?' });
       assert.match(qFee.json.response, /don't have confirmed information/i);
 
@@ -209,6 +214,7 @@ describe('Unfamiliar multi-domain HTTP scenarios (Furniture, Books, Local Servic
       const sf = `saffron-${Date.now().toString(36)}`;
       createdBiz.push(sf);
       await reqJson(baseUrl, 'POST', '/api/admin/configs', { id: sf, businessName: 'Saffron Kitchen' }, hdr);
+      assert.equal((await reqJson(baseUrl, 'POST', '/api/admin/configs/' + sf + '/publish', {}, hdr)).status, 200);
       const sfImp = await reqJson(baseUrl, 'POST', '/api/understanding/spreadsheet', {
         configId: sf, sourceName: 'Menu', saveAsConnector: true,
         csvText: `Dish,Category,Rate,Dietary,Available\nTadka Dal,mains,₹290,vegan,true\nRose Lassi,drinks,₹120,vegetarian,true\nVegan Lassi,drinks,₹130,vegan,true\nSold Out Biryani,mains,₹210,vegan,false\n`

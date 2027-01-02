@@ -17,7 +17,7 @@
  */
 
 const fs = require('node:fs');
-const { BaseConnector, projectRecord } = require('./base-connector');
+const { escapeLike, BaseConnector, projectRecord } = require('./base-connector');
 const { resolveSafeLocalPath } = require('./json-connector');
 const { mapTableColumns } = require('../understanding/field-mapper');
 const { classifyField } = require('../understanding/field-types');
@@ -233,7 +233,7 @@ class SqliteConnector extends BaseConnector {
       const tSql = String(tableSqlRow?.sql || '');
       const tInfo = db.prepare(`PRAGMA table_info(${qIdent(table)})`).all();
       for (const ti of tInfo) {
-        if (ti.pk > 0) {
+        if (ti.pk === 1) {
           const entry = ensure(ti.name);
           entry.hasPlainIndex = true;
           if (new RegExp(`["\`\\[]?${String(ti.name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["\`\\]]?\\s+[^,)]*COLLATE\\s+NOCASE`, 'i').test(tSql)) {
@@ -243,6 +243,7 @@ class SqliteConnector extends BaseConnector {
       }
       const idxList = db.prepare(`PRAGMA index_list(${qIdent(table)})`).all();
       for (const idx of idxList) {
+        if (idx.partial) continue;
         const idxName = String(idx.name || '');
         const idxMaster = db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?`).get(idxName);
         const idxSql = String(idxMaster?.sql || '');
@@ -290,7 +291,7 @@ class SqliteConnector extends BaseConnector {
       const checkCol = (role, col, normCol) => {
         if (!col) return;
         const strat = this._exactStrategyForColumn(db, table, col, normCol);
-        const indexed = strat.mode === 'normalized_col' || strat.mode === 'nocase_index' || strat.mode === 'lower_expr_index' || (role === 'id' && strat.mode === 'plain_index');
+        const indexed = (strat.mode === 'normalized_col' && Boolean(this._inspectIndexMeta(db, table).cols.get(strat.col.toLowerCase())?.hasPlainIndex)) || strat.mode === 'nocase_index' || strat.mode === 'lower_expr_index' || (role === 'id' && strat.mode === 'plain_index');
         out.columns[col] = {
           role,
           strategy: strat.mode,
@@ -400,6 +401,12 @@ class SqliteConnector extends BaseConnector {
     }
 
     // 2. Apply ALL non-monetary filters BEFORE checking currency compatibility!
+    if (params.orderId) {
+      if (!this.orderIdColumn) throw new Error('UNSUPPORTED_FILTER: order ID column is not configured.');
+      const orderCol = assertIdent(this.orderIdColumn, this.allowedFields, 'orderIdColumn');
+      where.push(qIdent(orderCol) + ' = ?');
+      values.push(String(params.orderId).trim());
+    }
     if (Array.isArray(params.ids) && params.ids.length > 0) {
       if (!this.idColumn) throw new Error('UNSUPPORTED_FILTER: id/sku column is not configured.');
       this._appendExactListClause(where, values, db, table, this.idColumn, params.ids, { label: 'idColumn', normCol: this.normalizedIdColumn, isIdentifier: true });
@@ -408,7 +415,22 @@ class SqliteConnector extends BaseConnector {
       this._appendExactListClause(where, values, db, table, this.idColumn, params.skus, { label: 'idColumn', normCol: this.normalizedIdColumn, isIdentifier: true });
     } else if (params.sku || params.id) {
       if (!this.idColumn) throw new Error('UNSUPPORTED_FILTER: sku/id column is not configured.');
-      this._appendExactListClause(where, values, db, table, this.idColumn, [params.sku || params.id], { label: 'idColumn', normCol: this.normalizedIdColumn, isIdentifier: true });
+      const sku = String(params.sku || params.id).trim();
+      const idWhere = [], idValues = [];
+      this._appendExactListClause(idWhere, idValues, db, table, this.idColumn, [sku], {
+        label: 'idColumn', normCol: this.normalizedIdColumn, isIdentifier: true
+      });
+      // Resolve casing before any optional filters, so a filtered-out SKU never
+      // triggers a broader retry. Keep the customer predicate in both lookups.
+      if (db && table && this._exactStrategyForColumn(db, table, this.idColumn, this.normalizedIdColumn).mode === 'plain_index') {
+        const probe = 'SELECT 1 FROM ' + qIdent(table) + ' WHERE ' + [...where, ...idWhere].join(' AND ') + ' LIMIT 1';
+        if (!db.prepare(probe).get(...values, ...idValues)) {
+          idWhere[0] = 'LOWER(' + qIdent(this.idColumn) + ') = LOWER(?)';
+          idValues.splice(0, idValues.length, sku);
+        }
+      }
+      where.push(...idWhere);
+      values.push(...idValues);
     }
 
     if (Array.isArray(params.exactNames) && params.exactNames.length > 0) {
@@ -424,8 +446,8 @@ class SqliteConnector extends BaseConnector {
     if (params.category) {
       if (!this.categoryColumn) throw new Error('UNSUPPORTED_FILTER: category column is not configured.');
       const catCol = assertIdent(this.categoryColumn, this.allowedFields, 'categoryColumn');
-      where.push(`LOWER(${qIdent(catCol)}) LIKE LOWER(?)`);
-      values.push(`%${String(params.category).trim()}%`);
+      where.push(`LOWER(${qIdent(catCol)}) LIKE LOWER(?) ESCAPE '!'`);
+      values.push(`%${escapeLike(String(params.category).trim())}%`);
     }
 
     const availStatus = params.availabilityStatus && params.availabilityStatus !== 'any'
@@ -458,11 +480,10 @@ class SqliteConnector extends BaseConnector {
       const searchCols = (this.searchableColumns.length ? this.searchableColumns : (this.nameColumn ? [this.nameColumn] : cols.slice(0, 3)))
         .filter(c => this.allowedFields.includes(c))
         .map(c => assertIdent(c, this.allowedFields, 'searchColumn'));
-      if (searchCols.length) {
-        const q = `%${String(params.query).trim().slice(0, 120)}%`;
-        where.push(`(${searchCols.map(c => `LOWER(CAST(${qIdent(c)} AS TEXT)) LIKE LOWER(?)`).join(' OR ')})`);
-        for (let i = 0; i < searchCols.length; i += 1) values.push(q);
-      }
+      if (!searchCols.length) throw new Error('UNSUPPORTED_FILTER: query requires a searchable column');
+      const q = `%${escapeLike(String(params.query).trim().slice(0, 120))}%`;
+      where.push(`(${searchCols.map(c => `LOWER(CAST(${qIdent(c)} AS TEXT)) LIKE LOWER(?) ESCAPE '!'`).join(' OR ')})`);
+      for (let i = 0; i < searchCols.length; i += 1) values.push(q);
     }
 
     // Explicit currency filter (uses the actual target field's currency metadata!)
@@ -598,26 +619,9 @@ class SqliteConnector extends BaseConnector {
       const offset = Math.max(0, Number(params.offset) || 0);
 
       const totalMatched = Number(db.prepare(`SELECT COUNT(*) AS n FROM ${qIdent(table)} ${whereSql}`).get(...values)?.n || 0);
-      let rawRows = db.prepare(
+      const rawRows = db.prepare(
         `SELECT ${cols.map(qIdent).join(', ')} FROM ${qIdent(table)} ${whereSql} ${orderSql} LIMIT ? OFFSET ?`
       ).all(...values, limit, offset);
-      // Mixed-case identifier safety fallback when a plain case-sensitive PK probe found 0 rows
-      let finalTotalMatched = totalMatched;
-      if (rawRows.length === 0 && (params.sku || params.id) && this.idColumn && this._exactStrategyForColumn(db, table, this.idColumn, this.normalizedIdColumn).mode === 'plain_index') {
-        const fbWhere = [];
-        const fbValues = [];
-        if (this.requiresCustomerAuth) {
-          fbWhere.push(`${qIdent(assertIdent(this.customerIdField, this.allowedFields, 'customerIdField'))} = ?`);
-          fbValues.push(String(context.verifiedCustomerId));
-        }
-        fbWhere.push(`LOWER(${qIdent(assertIdent(this.idColumn, this.allowedFields, 'idColumn'))}) = LOWER(?)`);
-        fbValues.push(String(params.sku || params.id).trim());
-        const fbSql = `WHERE ${fbWhere.join(' AND ')}`;
-        finalTotalMatched = Number(db.prepare(`SELECT COUNT(*) AS n FROM ${qIdent(table)} ${fbSql}`).get(...fbValues)?.n || 0);
-        if (finalTotalMatched > 0) {
-          rawRows = db.prepare(`SELECT ${cols.map(qIdent).join(', ')} FROM ${qIdent(table)} ${fbSql} ${orderSql} LIMIT ? OFFSET ?`).all(...fbValues, limit, offset);
-        }
-      }
       const records = rawRows.map(r => {
         const out = projectRecord(r, this.allowedFields);
         if (this.priceColumn && out[this.priceColumn] !== undefined) {
@@ -643,8 +647,8 @@ class SqliteConnector extends BaseConnector {
         connectorType: this.type,
         capability: this.capability,
         records,
-        totalMatched: finalTotalMatched,
-        pagination: { limit, offset, hasMore: offset + records.length < finalTotalMatched },
+        totalMatched,
+        pagination: { limit, offset, hasMore: offset + records.length < totalMatched },
         sources: [{ label: this.name, type: 'sqlite' }]
       };
     } finally {

@@ -277,6 +277,23 @@ describe('HTTP API & End-to-End Admin Workflows', () => {
     });
     assert.equal(createRes.status, 201);
 
+    for (const configId of ['test-bakery', 'missing-business']) {
+      assert.equal((await req('/api/widget/config/' + configId)).status, 404);
+      for (const endpoint of ['/api/chat', '/api/chat/stream']) {
+        const response = await req(endpoint, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ configId, message: 'Hello' })
+        });
+        assert.equal(response.status, 404);
+        assert.match((await response.json()).error, /published/);
+      }
+    }
+    const preview = await req('/api/chat', {
+      method: 'POST', headers: adminHeaders,
+      body: JSON.stringify({ configId: 'test-bakery', previewDraft: true, message: 'Hello' })
+    });
+    assert.equal(preview.status, 200);
+
     // 2. Reject publishing placeholder email
     const badPub = await req('/api/admin/configs/test-bakery/publish', {
       method: 'POST',

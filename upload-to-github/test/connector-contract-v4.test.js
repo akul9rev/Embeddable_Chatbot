@@ -25,6 +25,7 @@ const { CONNECTOR_TYPES, UnsupportedOperationError } = require('../backend/conne
 const { JsonConnector } = require('../backend/connectors/json-connector');
 const { SqliteConnector } = require('../backend/connectors/sqlite-connector');
 const { GraphqlConnector, assertReadOnlyGraphqlDocument } = require('../backend/connectors/graphql-connector');
+const { PostgresConnector } = require('../backend/connectors/postgres-connector');
 const { MySqlConnector } = require('../backend/connectors/mysql-connector');
 const { MongoDbConnector, assertSafeFilter } = require('../backend/connectors/mongodb-connector');
 const { discoverIntegrationPath } = require('../backend/understanding/platform-assistant');
@@ -112,6 +113,9 @@ describe('v4.0 Universal Connector Contract & Roadmap Honesty', () => {
       assert.equal(searchRes.records[0].price, 799);
       assert.equal('supplier_cost' in searchRes.records[0], false, 'Excluded internal column must never be returned');
 
+      for (const query of ['%', '_', 'Desk_Lamp', 'Desk%']) {
+        assert.equal((await conn.search({ query })).totalMatched, 0);
+      }
       const byId = await conn.getById('SKU-3');
       assert.equal(byId.record.prod_title, 'Oak Chair');
 
@@ -214,6 +218,125 @@ describe('v4.0 Universal Connector Contract & Roadmap Honesty', () => {
     assert.equal(moRes.ok, true);
     assert.equal(moRes.records.length, 1);
     assert.equal('internal' in moRes.records[0], false);
+  });
+
+  it('requires a signed identity and a matching customer field for order sources', async () => {
+    const { ConnectorRegistry } = require('../backend/connectors/registry');
+    const registry = new ConnectorRegistry();
+    const def = { type: 'json', capability: 'orders', allowedFields: ['orderId'],
+      settings: { records: [{ orderId: 'A', owner: 'a' }, { orderId: 'B', owner: 'b' }] } };
+    assert.throws(() => registry.buildCleanConnectorDef(def), /signed customer login/);
+    assert.throws(() => registry.buildCleanConnectorDef({ ...def, requiresCustomerAuth: true }), /customer ID field/);
+    const valid = registry.buildCleanConnectorDef({ ...def, requiresCustomerAuth: true, customerIdField: 'owner' });
+    assert.throws(() => registry.buildCleanConnectorDef({ ...valid, type: 'docs' }), /structured data/);
+    assert.equal((await new JsonConnector(def).query({}, { verifiedCustomerId: 'a' })).ok, false);
+    const source = new JsonConnector(valid);
+    assert.equal((await source.query({})).ok, false);
+    const result = await source.query({}, { verifiedCustomerId: 'b' });
+    assert.deepEqual(result.records.map(r => r.orderId), ['B']);
+  });
+
+  it('matches only the requested order within the signed-in customer records', async () => {
+    const { extractOrderId } = require('../backend/intelligence/entity-extractor');
+    assert.equal(extractOrderId('Where is my order ORD-77?'), 'ORD-77');
+    assert.equal(extractOrderId('Track order #1042'), '1042');
+    assert.equal(extractOrderId('I want to order 2 lamps'), null);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orders-match-'));
+    const file = path.join(dir, 'orders.sqlite');
+    const context = { verifiedCustomerId: 'alice' };
+    const def = { capability: 'orders', customerIdField: 'owner',
+      allowedFields: ['owner', 'reference', 'status'],
+      settings: { orderIdColumn: 'reference', allowedTables: ['orders'], allowedCollections: ['orders'],
+        _absolutePathInTest: file, table: 'orders', collection: 'orders', idColumn: 'reference',
+        records: [
+          { owner: 'alice', reference: 'ORD-76', status: 'Packed' },
+          { owner: 'alice', reference: 'ORD-77', status: 'Sent' },
+          { owner: 'bob', reference: 'ORD-78', status: 'Delivered' }
+        ] } };
+    try {
+      const db = new DatabaseSync(file);
+      try {
+        db.exec('CREATE TABLE orders (owner TEXT, reference TEXT, status TEXT)');
+        for (const row of def.settings.records) db.prepare('INSERT INTO orders VALUES (?, ?, ?)').run(row.owner, row.reference, row.status);
+      } finally { db.close(); }
+      for (const connector of [new SqliteConnector(def), new JsonConnector(def)]) {
+        const result = await connector.query({ orderId: 'ORD-77' }, context);
+        assert.deepEqual(result.records.map(row => row.reference), ['ORD-77']);
+        assert.equal((await connector.query({ orderId: 'ORD-78' }, context)).records.length, 0);
+        assert.equal((await connector.query({}, context)).records.length, 2);
+      }
+      const pg = new PostgresConnector(def).buildReadOnlyQuery({ orderId: 'ORD-77' }, context);
+      assert.deepEqual(pg.values.slice(0, 2), ['alice', 'ORD-77']);
+      const mysql = new MySqlConnector(def);
+      mysql._withReadOnlyConn = fn => fn({ execute: async (sql, values) => {
+        assert.match(sql, /owner.*AND.*reference/);
+        assert.deepEqual(values.slice(0, 2), ['alice', 'ORD-77']);
+        return [[]];
+      } });
+      await mysql.query({ orderId: 'ORD-77' }, context);
+      const mongo = new MongoDbConnector(def);
+      mongo._withClient = fn => fn({ collection: () => ({
+        countDocuments: async filter => {
+          assert.deepEqual(filter, { owner: 'alice', $and: [{ reference: 'ORD-77' }] });
+          return 0;
+        },
+        find: () => ({ skip: () => ({ limit: () => ({ toArray: async () => [] }) }) })
+      }) });
+      await mongo.query({ orderId: 'ORD-77' }, context);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('honours dashboard search mappings and treats SQL wildcard characters literally', async () => {
+    const def = {
+      allowedFields: ['sku', 'title', 'details'],
+      settings: { allowedTables: ['items'], nameColumn: 'title', searchableColumns: [] }
+    };
+    const pg = new PostgresConnector(def);
+    const built = pg.buildReadOnlyQuery({ query: '10%_off!' });
+    assert.match(built.sql, /"title"::text ILIKE .* ESCAPE '!'/);
+    assert.equal(built.values[0], '%10!%!_off!!%');
+    const mysql = new MySqlConnector({ ...def, settings: { ...def.settings, searchableColumns: ['title', 'details'] } });
+    let calls = 0;
+    mysql._withReadOnlyConn = fn => fn({ execute: async (sql, values) => {
+      calls++;
+      assert.match(sql, /title.*LIKE.*ESCAPE '!' OR .*details.*LIKE.*ESCAPE '!'/);
+      assert.deepEqual(values.slice(0, 2), ['%10!%!_off!!%', '%10!%!_off!!%']);
+      return [[]];
+    } });
+    await mysql.query({ query: '10%_off!' });
+    assert.equal(calls, 2);
+  });
+
+  it('keeps zero and exclusive stock bounds in MySQL and MongoDB requests', async () => {
+    const settings = { allowedTables: ['items'], allowedCollections: ['items'], stockColumn: 'qty', stockField: 'qty' };
+    const def = { allowedFields: ['sku', 'qty'], settings };
+    const mysql = new MySqlConnector(def);
+    const mongo = new MongoDbConnector(def);
+    const calls = [];
+    mysql._withReadOnlyConn = fn => fn({ execute: async (sql, values) => {
+      calls.push({ sql, values });
+      return [[]];
+    } });
+    let predicate;
+    mongo._withClient = fn => fn({ collection: () => ({
+      countDocuments: async f => { predicate = f; return 0; },
+      find: () => ({ skip: () => ({ limit: () => ({ toArray: async () => [] }) }) })
+    }) });
+    const filters = { minStock: 0, maxStock: 5, maxStockInclusive: false };
+    await mysql.query(filters);
+    await mongo.query(filters);
+    assert.equal(calls.length, 2);
+    for (const call of calls) {
+      assert.match(call.sql, /qty. >= . AND .qty. < ./);
+      assert.deepEqual(call.values.slice(0, 2), [0, 5]);
+    }
+    assert.deepEqual(predicate.$and, [{ qty: { $gte: 0 } }, { qty: { $lt: 5 } }]);
+    await mongo.query({ availabilityStatus: 'out_of_stock' });
+    assert.deepEqual(predicate.$and, [{ qty: { $lte: 0 } }]);
+    for (const connector of [mysql, mongo]) {
+      await assert.rejects(connector.query({ excludeNames: ['desk'] }), /UNSUPPORTED_FILTER/);
+      await assert.rejects(connector.query({ minStock: 'unknown' }), /UNSUPPORTED_FILTER/);
+    }
   });
 
   it('platform-assistant recommends honest integrations and generates platform-specific developer instructions', () => {
