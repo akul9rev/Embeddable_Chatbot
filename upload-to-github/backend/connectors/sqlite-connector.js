@@ -372,6 +372,13 @@ class SqliteConnector extends BaseConnector {
     }
   }
 
+  isMonetaryField(colName) {
+    const clean = String(colName || '').trim();
+    if (this.priceColumn && clean === this.priceColumn) return true;
+    if (this.stockColumn && clean === this.stockColumn) return false;
+    return /(?:^|_)(?:price|mrp|cost|amount|total|fee|rate|fare|tariff|salary|budget|revenue|subtotal|discount_amount)(?:$|_)/i.test(clean);
+  }
+
   async aggregate(params = {}, context = {}) {
     const access = this.assertCustomerAccess(context);
     if (!access.ok) return access;
@@ -390,14 +397,15 @@ class SqliteConnector extends BaseConnector {
 
       if (opUpper === 'COUNT') {
         const row = db.prepare(`SELECT COUNT(*) AS value FROM ${qIdent(table)} ${whereSql}`).get(...values);
-        return { ok: true, op: 'count', field: '*', value: Number(row?.value || 0), incomplete: false };
+        return { ok: true, op: 'count', field: '*', value: Number(row?.value || 0), incomplete: false, missingCount: 0, invalidCount: 0, excludedCount: 0, excludedUnparseableCount: 0 };
       }
 
       const colName = assertIdent(params.field || this.priceColumn, this.allowedFields, 'aggregateField');
       const colSql = qIdent(colName);
+      const isMonetaryAgg = this.isMonetaryField(colName);
 
-      // Refuse mixing distinct currencies in a single sum/avg/min/max (whether via currencyColumn OR embedded currency strings!)
-      if ((this.currencyColumn || this.priceColumn) && !params.currency) {
+      // Apply currency checks ONLY to monetary fields — NEVER reject SUM(stock) on mixed-currency catalogues!
+      if (isMonetaryAgg && (this.currencyColumn || this.priceColumn) && !params.currency) {
         const distinct = this._distinctCurrencies(db, table, whereSql, values);
         if (distinct.length > 1) {
           const err = new Error(`MIXED_CURRENCY_AGGREGATION: Cannot aggregate across multiple currencies (${distinct.join(', ')}) without a currency filter or approved conversion rate.`);
@@ -407,29 +415,46 @@ class SqliteConnector extends BaseConnector {
         }
       }
 
-      const isPriceAgg = this.priceColumn && colName === this.priceColumn;
-      const numSql = isPriceAgg ? this._numExpr(colSql) : `ec_num(${colSql}, NULL)`;
+      const numSql = (this.priceColumn && colName === this.priceColumn) ? this._numExpr(colSql) : `ec_num(${colSql}, NULL)`;
       const row = db.prepare(
         `SELECT ${opUpper}(${numSql}) AS value,
-                SUM(CASE WHEN ${colSql} IS NOT NULL AND TRIM(CAST(${colSql} AS TEXT)) != '' AND ${numSql} IS NULL THEN 1 ELSE 0 END) AS badCount
+                SUM(CASE WHEN ${colSql} IS NULL OR TRIM(CAST(${colSql} AS TEXT)) = '' THEN 1 ELSE 0 END) AS missingCount,
+                SUM(CASE WHEN ${colSql} IS NOT NULL AND TRIM(CAST(${colSql} AS TEXT)) != '' AND ${numSql} IS NULL THEN 1 ELSE 0 END) AS invalidCount
          FROM ${qIdent(table)} ${whereSql}`
       ).get(...values);
 
-      const badCount = Number(row?.badCount || 0);
-      const currency = params.currency
-        ? String(params.currency).toUpperCase()
-        : ((this.currencyColumn || this.priceColumn) ? (this._distinctCurrencies(db, table, whereSql, values)[0] || this.defaultCurrency) : this.defaultCurrency);
+      const missingCount = Number(row?.missingCount || 0);
+      const invalidCount = Number(row?.invalidCount || 0);
+      const excludedCount = missingCount + invalidCount;
+      const incomplete = excludedCount > 0;
 
-      return {
+      const out = {
         ok: true,
         op: opUpper.toLowerCase(),
         field: colName,
-        currency,
         value: row?.value ?? null,
-        incomplete: badCount > 0,
-        excludedUnparseableCount: badCount,
-        ...(badCount > 0 ? { warning: `${badCount} record(s) had ambiguous or unparseable numeric values and were excluded from this ${opUpper.toLowerCase()} calculation.` } : {})
+        incomplete,
+        missingCount,
+        invalidCount,
+        excludedCount,
+        excludedUnparseableCount: invalidCount
       };
+
+      // Attach currency metadata ONLY for monetary aggregations
+      if (isMonetaryAgg) {
+        out.currency = params.currency
+          ? String(params.currency).toUpperCase()
+          : ((this.currencyColumn || this.priceColumn) ? (this._distinctCurrencies(db, table, whereSql, values)[0] || this.defaultCurrency) : this.defaultCurrency);
+      }
+
+      if (incomplete) {
+        const reasons = [];
+        if (missingCount > 0) reasons.push(`${missingCount} missing`);
+        if (invalidCount > 0) reasons.push(`${invalidCount} invalid/ambiguous or unparseable`);
+        out.warning = `Incomplete ${opUpper.toLowerCase()} calculation: excluded ${excludedCount} record(s) (${reasons.join(' and ')}).`;
+      }
+
+      return out;
     } finally {
       if (db) db.close();
     }

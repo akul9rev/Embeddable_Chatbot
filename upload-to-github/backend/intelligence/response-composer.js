@@ -370,6 +370,35 @@ function composeRecordsReply(records = [], plan, options = {}) {
   };
 }
 
+function composeAggregationReply(agg, options = {}) {
+  if (!agg || typeof agg !== 'object' || !agg.ok) {
+    return 'I could not complete that calculation reliably.';
+  }
+  const op = String(agg.op || 'sum').toLowerCase();
+  const field = String(agg.field || options.label || 'value');
+  const isMonetary = Boolean(agg.currency);
+  if (agg.value === null || agg.value === undefined) {
+    if (agg.incomplete) {
+      const reasons = [];
+      if (agg.missingCount > 0) reasons.push(`${agg.missingCount} missing`);
+      if (agg.invalidCount > 0) reasons.push(`${agg.invalidCount} invalid/unparseable`);
+      return `I cannot calculate a reliable ${op} for **${field}** because all matching records were excluded (${reasons.join(' and ') || `${agg.excludedCount || 0} excluded`}).`;
+    }
+    return `No matching numeric values were found for **${field}**.`;
+  }
+  const formattedVal = isMonetary ? formatMoney(agg.value, agg.currency) : String(agg.value);
+  const unitSuffix = !isMonetary && options.unit ? ` ${options.unit}` : '';
+  const opLabel = op === 'sum' ? 'total' : (op === 'avg' ? 'average' : (op === 'min' ? 'minimum' : (op === 'max' ? 'maximum' : 'count')));
+  if (agg.incomplete) {
+    const reasons = [];
+    if (agg.missingCount > 0) reasons.push(`${agg.missingCount} missing`);
+    if (agg.invalidCount > 0) reasons.push(`${agg.invalidCount} invalid/unparseable`);
+    const detail = reasons.length ? reasons.join(' and ') : `${agg.excludedCount || agg.excludedUnparseableCount || 0} excluded`;
+    return `Partial ${opLabel} for **${field}**: **${formattedVal}${unitSuffix}** — **incomplete calculation** (${detail} record(s) excluded, so this is not a complete ${opLabel}).`;
+  }
+  return `The ${opLabel} for **${field}** is **${formattedVal}${unitSuffix}**.`;
+}
+
 module.exports = {
   formatMoney,
   buildProductCards,
@@ -378,6 +407,7 @@ module.exports = {
   composeCountReply,
   composeAttributeCheckReply,
   composeComparisonReply,
+  composeAggregationReply,
   composeClarificationReply,
   composeRecordsReply
 };

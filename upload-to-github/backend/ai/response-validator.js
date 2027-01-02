@@ -1,5 +1,7 @@
 'use strict';
 
+const { parseMoney } = require('../intelligence/money');
+
 const SECRET_LEAK_RE = /\b(?:AIza[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z]{20,}|GEMINI_API_KEY|CLOUDFLARE_API_TOKEN|GROQ_API_KEY|ADMIN_API_KEY|CUSTOMER_TOKEN_SECRET|DATABASE_URL|process\.env|default\.json|noir-vogue\.json)\b/i;
 
 const CURRENCY_MAP = {
@@ -67,11 +69,12 @@ function extractCurrencyMentions(text) {
   return out;
 }
 
-function toFinitePriceOrNull(val) {
+function toFinitePriceOrNull(val, defaultCurrency = 'INR') {
   if (val === null || val === undefined) return null;
   if (typeof val === 'string' && val.trim() === '') return null;
-  const n = Number(val);
-  return Number.isFinite(n) ? n : null;
+  if (typeof val === 'number') return Number.isFinite(val) && val >= 0 ? val : null;
+  const m = parseMoney(val, { defaultCurrency });
+  return m.ok && m.reliable ? m.amount : null;
 }
 
 function extractCurrencyNumbers(text) {
@@ -83,14 +86,16 @@ function buildEntityEvidence(records = [], defaultCurrency = 'INR') {
   for (const r of records) {
     if (!r || typeof r !== 'object') continue;
     const name = String(r.name || r.dish || r.title || '').trim();
-    const selling = r.sellingPrice != null && String(r.sellingPrice).trim() !== ''
-      ? toFinitePriceOrNull(r.sellingPrice)
-      : toFinitePriceOrNull(r.price);
-    const original = toFinitePriceOrNull(r.originalPrice);
-    const discounted = (toFinitePriceOrNull(r.discountedPrice) !== null && (r.saleActive === true || r.discountActive === true))
-      ? toFinitePriceOrNull(r.discountedPrice)
+    const rawSelling = r.sellingPrice != null && String(r.sellingPrice).trim() !== '' ? r.sellingPrice : r.price;
+    const parsedSelling = (rawSelling !== null && rawSelling !== undefined && String(rawSelling).trim() !== '')
+      ? parseMoney(rawSelling, { explicitCurrency: r.currency, defaultCurrency })
       : null;
-    const currency = String(r.currency || defaultCurrency || 'INR').toUpperCase();
+    const selling = parsedSelling && parsedSelling.ok && parsedSelling.reliable ? parsedSelling.amount : null;
+    const original = toFinitePriceOrNull(r.originalPrice, defaultCurrency);
+    const discounted = (toFinitePriceOrNull(r.discountedPrice, defaultCurrency) !== null && (r.saleActive === true || r.discountActive === true))
+      ? toFinitePriceOrNull(r.discountedPrice, defaultCurrency)
+      : null;
+    const currency = String((parsedSelling && parsedSelling.currency) || r.currency || defaultCurrency || 'INR').toUpperCase();
     const stock = typeof r.stock === 'number' && Number.isFinite(r.stock) ? r.stock : null;
     const inStock = stock !== null
       ? stock > 0
@@ -105,6 +110,7 @@ function buildEntityEvidence(records = [], defaultCurrency = 'INR') {
       name,
       nameLow: name.toLowerCase(),
       sellingPrice: selling,
+      effectivePrice: discounted !== null ? discounted : selling,
       originalPrice: original,
       discountedPrice: discounted,
       verifiedDiscountPct,
@@ -121,7 +127,7 @@ function escapeRe(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function findMatchingEntitiesInClause(clauseLow, entities) {
+function findMatchingEntitiesWithPos(clauseLow, entities) {
   const matched = [];
   const occupied = [];
   const isOcc = (s, e) => occupied.some(([a, b]) => s < b && e > a);
@@ -134,11 +140,130 @@ function findMatchingEntitiesInClause(clauseLow, entities) {
       const e = s + m[1].length;
       if (isOcc(s, e)) continue;
       occupied.push([s, e]);
-      matched.push(ent);
+      matched.push({ ent, index: s });
       break;
     }
   }
-  return matched;
+  return matched.sort((a, b) => a.index - b.index);
+}
+
+function findMatchingEntitiesInClause(clauseLow, entities) {
+  return findMatchingEntitiesWithPos(clauseLow, entities).map(x => x.ent);
+}
+
+/**
+ * Extracts structured availability / ordering claim facts deterministically:
+ * returns { polarity: 'in_stock' | 'out_of_stock' | 'none', isNegativeQuantifier: boolean }
+ */
+function extractAvailabilityFact(cLow) {
+  // Ignore honest uncertainty / contact prompts ("I can't confirm whether...", "contact us to order")
+  if (/\b(?:can['’]?t\s+(?:confirm|verify)|cannot\s+(?:confirm|verify)|unable\s+to\s+(?:confirm|verify)|please\s+contact|contact\s+(?:us|the\s+store)\s+to\s+(?:order|check)|check\s+back)\b/i.test(cLow)) {
+    return { polarity: 'none', isNegativeQuantifier: false };
+  }
+
+  // Negative-quantifier set claims: "Neither lamp is in stock", "None of the items are available", "Neither can be ordered"
+  const negQuantMatch = /\b(neither|none)\b/i.test(cLow);
+  const availPredicateRe = /\b(?:in\s+stock|on\s+hand|in\s+store|stocked|available(?:\s+(?:now|right\s+now|today|to\s+(?:order|buy|purchase)|for\s+(?:order|purchase|pickup|delivery)))?|ready\s+(?:to\s+ship|for\s+pickup)|orderable|can\s+be\s+ordered|open\s+for\s+orders?|accepting\s+orders?|ships?\s+(?:today|now)|you\s+can\s+(?:order|buy|purchase))\b/i;
+  const unavailPredicateRe = /\b(?:out\s+of\s+stock|sold\s+out|unavailable|currently\s+unavailable|backorder(?:ed)?|on\s+backorder)\b/i;
+
+  if (negQuantMatch) {
+    // "Neither lamp is out of stock." -> asserts BOTH are IN stock!
+    if (unavailPredicateRe.test(cLow)) return { polarity: 'in_stock', isNegativeQuantifier: true };
+    // "Neither lamp is in stock / available / can be ordered." -> asserts NONE are in stock!
+    if (availPredicateRe.test(cLow)) return { polarity: 'out_of_stock', isNegativeQuantifier: true };
+  }
+
+  // Negated unavailability ("isn't out of stock", "not sold out")
+  const negatedOutOfStock = /\b(?:not|n['’]t|never|no\s+longer)\b[^.!?]{0,20}\b(?:out\s+of\s+stock|sold\s+out|unavailable|backorder(?:ed)?)\b/i.test(cLow);
+  if (negatedOutOfStock) return { polarity: 'in_stock', isNegativeQuantifier: false };
+
+  // Direct unavailability ("out of stock", "sold out", "unavailable", "cannot be ordered", "not on hand", "not available")
+  const negatedAvail = /\b(?:not|n['’]t|never|no\s+longer|cannot|can['’]?t|unable\s+to)\b[^.!?]{0,22}\b(?:in\s+stock|on\s+hand|in\s+store|stocked|available|orderable|be\s+ordered|order|buy|purchase|ready\s+to\s+ship|ship\s+today)\b/i.test(cLow);
+  if (unavailPredicateRe.test(cLow) || negatedAvail) {
+    return { polarity: 'out_of_stock', isNegativeQuantifier: false };
+  }
+
+  // Direct availability / ordering promise ("in stock", "on hand", "can be ordered today", "available to buy", "you can order")
+  if (availPredicateRe.test(cLow)) {
+    return { polarity: 'in_stock', isNegativeQuantifier: false };
+  }
+
+  return { polarity: 'none', isNegativeQuantifier: false };
+}
+
+/**
+ * Validates binary and superlative price comparisons deterministically against structured facts.
+ */
+function validatePriceComparisons(clause, matchedWithPos, entities) {
+  const cLow = String(clause || '').toLowerCase();
+
+  // 1) Binary comparisons between two named entities ("A is cheaper than B", "A costs more than B", "A is the same price as B")
+  if (matchedWithPos.length >= 2) {
+    const left = matchedWithPos[0].ent;
+    const right = matchedWithPos[1].ent;
+    const between = cLow.slice(matchedWithPos[0].index + left.nameLow.length, matchedWithPos[1].index);
+
+    let op = null;
+    const negated = /\b(?:not|n['’]t|no\s+longer|never)\b/i.test(between);
+    if (/\b(?:cheaper\s+than|less\s+expensive\s+than|costs?\s+less\s+than|priced?\s+lower\s+than|lower[- ]priced\s+than|lower\s+price\s+than|more\s+affordable\s+than|is\s+less\s+than|less\s+than)\b/i.test(between)) {
+      op = negated ? '>=' : '<';
+    } else if (/\b(?:more\s+expensive\s+than|pricier\s+than|costlier\s+than|costs?\s+more\s+than|priced?\s+higher\s+than|higher[- ]priced\s+than|higher\s+price\s+than|is\s+more\s+than|more\s+than)\b/i.test(between)) {
+      op = negated ? '<=' : '>';
+    } else if (/\b(?:same\s+price\s+as|costs?\s+(?:the\s+)?same\s+as|priced?\s+(?:the\s+)?same\s+as|identically\s+priced\s+(?:to|as))\b/i.test(between)) {
+      op = negated ? '!=' : '=';
+    }
+
+    if (op) {
+      if (left.effectivePrice === null || right.effectivePrice === null) {
+        return { ok: false, reason: 'unverified_comparison', entity: left.name, text: '' };
+      }
+      if (left.currency !== right.currency) {
+        return { ok: false, reason: 'currency_mismatch', entity: left.name, text: '' };
+      }
+      const lp = left.effectivePrice;
+      const rp = right.effectivePrice;
+      const ok =
+        (op === '<' && lp < rp) ||
+        (op === '<=' && lp <= rp) ||
+        (op === '>' && lp > rp) ||
+        (op === '>=' && lp >= rp) ||
+        (op === '=' && lp === rp) ||
+        (op === '!=' && lp !== rp);
+      if (!ok) {
+        return { ok: false, reason: 'price_comparison_mismatch', entity: left.name, text: '' };
+      }
+    }
+  }
+
+  // 2) Superlative claims ("Nova Lamp is the cheapest", "Orbit Lamp is the most expensive")
+  if (matchedWithPos.length === 1 && entities.length >= 2) {
+    const ent = matchedWithPos[0].ent;
+    const isCheapestClaim = /\b(?:the\s+cheapest|lowest[- ]priced|least\s+expensive|most\s+affordable)\b/i.test(cLow);
+    const isPriciestClaim = /\b(?:the\s+most\s+expensive|the\s+priciest|highest[- ]priced|the\s+costliest)\b/i.test(cLow);
+    if (isCheapestClaim || isPriciestClaim) {
+      const negated = /\b(?:not|n['’]t|isn['’]t|never)\b[^.!?]{0,20}\b(?:the\s+cheapest|lowest[- ]priced|least\s+expensive|most\s+affordable|the\s+most\s+expensive|the\s+priciest|highest[- ]priced|the\s+costliest)\b/i.test(cLow);
+      const currencies = new Set(entities.filter(e => e.effectivePrice !== null).map(e => e.currency));
+      if (currencies.size > 1) {
+        return { ok: false, reason: 'currency_mismatch', entity: ent.name, text: '' };
+      }
+      const priced = entities.filter(e => e.effectivePrice !== null);
+      if (ent.effectivePrice === null || priced.length < 2) {
+        return { ok: false, reason: 'unverified_comparison', entity: ent.name, text: '' };
+      }
+      const minP = Math.min(...priced.map(e => e.effectivePrice));
+      const maxP = Math.max(...priced.map(e => e.effectivePrice));
+      if (isCheapestClaim) {
+        const holds = negated ? ent.effectivePrice > minP : ent.effectivePrice === minP;
+        if (!holds) return { ok: false, reason: 'price_comparison_mismatch', entity: ent.name, text: '' };
+      }
+      if (isPriciestClaim) {
+        const holds = negated ? ent.effectivePrice < maxP : ent.effectivePrice === maxP;
+        if (!holds) return { ok: false, reason: 'price_comparison_mismatch', entity: ent.name, text: '' };
+      }
+    }
+  }
+
+  return null;
 }
 
 function isOriginalPriceContext(clauseLow) {
@@ -164,15 +289,15 @@ function splitIntoSentences(text) {
  */
 function splitSentenceIntoClauses(sentence) {
   const s = String(sentence || '').trim();
-  const hasCollective = /\b(?:both|each|all|every|apiece|per\s+item)\b/i.test(s);
+  const hasCollective = /\b(?:both|neither|none|each|all|every|apiece|per\s+item)\b/i.test(s);
   const splitParts = s
-    .split(/,\s+(?=and\s+(?:both|each|all|every)\b|[A-Z])|\s+(?:and|while|whereas|vs\.?|versus)\s+|;\s*/i)
+    .split(/,\s+(?=and\s+(?:both|neither|none|each|all|every)\b|[A-Z])|\s+(?:and|while|whereas|vs\.?|versus)\s+|;\s*/i)
     .map(c => c.trim())
     .filter(Boolean);
-  // Keep collective pricing sentences together ("Nova and Orbit both cost $499",
-  // "Nova and Orbit are $499 each.") while STILL splitting trailing collective
+  // Keep collective pricing/stock sentences together ("Nova and Orbit both cost $499",
+  // "Neither Nova Lamp nor Orbit Lamp is in stock.") while STILL splitting trailing collective
   // statements ("Nova costs $799 and Orbit costs $499, and both are in stock.")!
-  if (hasCollective && !/,\s+and\s+(?:both|each|all|every)\b/i.test(s)) {
+  if (hasCollective && !/,\s+and\s+(?:both|neither|none|each|all|every)\b/i.test(s)) {
     return [s];
   }
   return splitParts.length ? splitParts : [s];
@@ -412,12 +537,17 @@ function validateModelResponse(text, context = {}) {
       for (let cIdx = 0; cIdx < clauses.length; cIdx += 1) {
         const clause = clauses[cIdx];
         const cLow = clause.toLowerCase();
-        const explicitEntities = findMatchingEntitiesInClause(cLow, entities);
+        const explicitMatches = findMatchingEntitiesWithPos(cLow, entities);
+        const explicitEntities = explicitMatches.map(x => x.ent);
+        // 0. Deterministic evidence-backed price comparisons (binary & superlative)
+        const cmpFail = validatePriceComparisons(clause, explicitMatches, entities);
+        if (cmpFail) return cmpFail;
+
         // Inherit previous entity for pronouns ("It is in stock.") OR subjectless continuation
         // clauses in the same sentence ("Nova costs $799 and is currently out of stock.").
-        const isContinuation = cIdx > 0 && /^(?:is|are|costs?|priced|currently|now|still|sold\s+out|out\s+of\s+stock|in\s+stock|available|unavailable|not\s+available|not\s+in\s+stock)\b/i.test(cLow);
+        const isContinuation = cIdx > 0 && /^(?:is|are|costs?|priced|currently|now|still|sold\s+out|out\s+of\s+stock|in\s+stock|on\s+hand|available|unavailable|not\s+available|not\s+in\s+stock|can\s+be\s+ordered|cannot\s+be\s+ordered)\b/i.test(cLow);
         const pronounRef = explicitEntities.length === 0 && lastEntity && /\b(it|this|that|the\s+item|the\s+product)\b/i.test(cLow);
-        const collectivePronounRef = explicitEntities.length === 0 && entities.length >= 2 && /\b(both|all|every|each)\b/i.test(cLow) && !/\b(?:all\s+(?:day|week|year|orders?|items?\s+ship|major|credit|payments?)|both\s+(?:ways|options?|sides?))\b/i.test(cLow);
+        const collectivePronounRef = explicitEntities.length === 0 && entities.length >= 2 && /\b(both|neither|none|all|every|each)\b/i.test(cLow) && !/\b(?:all\s+(?:day|week|year|orders?|items?\s+ship|major|credit|payments?)|both\s+(?:ways|options?|sides?))\b/i.test(cLow);
         const activeEntities = explicitEntities.length > 0
           ? explicitEntities
           : (collectivePronounRef ? entities : ((pronounRef || (isContinuation && lastEntity)) ? [lastEntity] : []));
@@ -470,18 +600,17 @@ function validateModelResponse(text, context = {}) {
           }
         }
 
-        // 2. Availability / stock contradiction validation (incl. "It is in stock." & negated phrasing!)
+        // 2. Structured availability / ordering contradiction validation
         if (activeEntities.length > 0) {
-          const negatedOutOfStock = /\b(?:neither|none|not|never)\b.{0,24}\b(?:out\s+of\s+stock|sold\s+out|unavailable)\b/i.test(cLow);
-          const claimsOutOfStock = !negatedOutOfStock && /\b(out\s+of\s+stock|sold\s+out|unavailable|currently\s+unavailable|not\s+in\s+stock|not\s+available|isn['’]t\s+available|aren['’]t\s+available)\b/i.test(cLow);
-          const claimsInStock = (!claimsOutOfStock && /\b(in\s+stock|currently\s+available|(?:is|are)\s+(?:still\s+|all\s+)?available|available\s+(?:now|right\s+now|today)|ready\s+to\s+ship)\b/i.test(cLow)) || negatedOutOfStock;
-
-          for (const ent of activeEntities) {
-            if (ent.inStock === false && claimsInStock) {
-              return { ok: false, reason: 'availability_mismatch', entity: ent.name, text: '' };
-            }
-            if (ent.inStock === true && claimsOutOfStock) {
-              return { ok: false, reason: 'availability_mismatch', entity: ent.name, text: '' };
+          const availFact = extractAvailabilityFact(cLow);
+          if (availFact.polarity !== 'none') {
+            for (const ent of activeEntities) {
+              if (ent.inStock === false && availFact.polarity === 'in_stock') {
+                return { ok: false, reason: 'availability_mismatch', entity: ent.name, text: '' };
+              }
+              if (ent.inStock === true && availFact.polarity === 'out_of_stock') {
+                return { ok: false, reason: 'availability_mismatch', entity: ent.name, text: '' };
+              }
             }
           }
         }

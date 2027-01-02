@@ -19,6 +19,14 @@
 3. **Security & Privacy Enforcement**
    - Preserves all v18–v21 security fixes: `_`-prefixed internal key stripping, `apiKeyEnv` / `connectionStringEnv` allowlists, `authHeader` validation, `data/store/` & symlink blocking in `resolveSafeLocalPath()`, `superadmin`-only `filePath` / direct `connectionString`, Host header validation + `Vary: Host` on `/embed.js` & `/embed-frame`, per-IP failed admin auth lockout (`429`), webhook/email SSRF checks, strict 2-part HMAC token validation, `sanitizeUrl()` on `privacyPolicyUrl`, and `X-Frame-Options: SAMEORIGIN` outside `/embed-frame`.
 
+## v4.5 Correctness Stabilization Pass (from `3950949` audit)
+
+- **Response validation (`backend/ai/response-validator.js`):** Added deterministic evidence-backed binary & superlative price comparison validation (`cheaper than`, `more expensive than`, `costs less/more than`, `same price as`, `cheapest`, `most expensive`, plus negated forms and cross-currency rejection) and structured availability/ordering polarity extraction (`on hand`, `can be ordered`, `available to order/buy`, `ready to ship`, `ships today`, `neither`/`none` negative quantifiers).
+- **Money numeric grouping (`backend/intelligence/money.js`):** Removed blind `.replace(/\s+/g, '')` so `"INR 10 20"` and `"10.99 20"` fail as `ambiguous_format` while legitimate space-grouped thousands (`"1 234.50"`, NBSP/narrow-NBSP) parse cleanly across JSON, CSV, and SQLite.
+- **SQLite aggregation completeness (`backend/connectors/sqlite-connector.js`, `backend/intelligence/response-composer.js`):** Tracks `missingCount` (`NULL`/blank), `invalidCount`, and `excludedCount` separately, marks `incomplete: true` whenever `excludedCount > 0`, and provides `composeAggregationReply()` to disclose partial calculations honestly.
+- **Non-monetary aggregations (`backend/connectors/sqlite-connector.js`):** Currency checks and `currency` metadata now apply only to monetary fields; `SUM(stock)` across mixed-currency catalogues returns `8` with no currency attached.
+- **Regression suite:** Added `test/v45-stabilization.test.js` (including unseen wording variations, positive controls, and JSON/CSV/SQLite consistency).
+
 ## v4.4 Deep Self-Audit Fixes Completed (proactive adversarial sweep of `272b8cd`)
 
 - **Multi-tenant feedback isolation (`sqlite-storage.js`, `storage.js`):** Enforced `allowedConfigIds` inside `listFeedback()` across SQLite, PostgreSQL, and `local-json` and passed `allowedConfigIds` in `getOverviewMetrics()` (closed cross-tenant feedback/rating leak).

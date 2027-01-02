@@ -112,6 +112,18 @@ function parseStrictNumericString(numStr) {
     return Number.isFinite(n) ? { ok: true, amount: n, reason: null } : { ok: false, amount: null, reason: 'non_numeric' };
   }
 
+  // Space thousands grouping (ISO/SI style): 1 234 | 1 234.50 | 12 345 678.99
+  // Validate BEFORE removing spaces so "10 20" or "10.99 20" are REJECTED!
+  if (/^\d{1,3}(?: \d{3})+(?:\.\d+)?$/.test(s)) {
+    const n = Number(s.replace(/ /g, ''));
+    return Number.isFinite(n) ? { ok: true, amount: n, reason: null } : { ok: false, amount: null, reason: 'non_numeric' };
+  }
+
+  // Any other internal whitespace is malformed/ambiguous ("10 20", "10.99 20", "1 23", "1,234 567")
+  if (/\s/.test(s)) {
+    return { ok: false, amount: null, reason: 'ambiguous_format' };
+  }
+
   // Standard thousands grouping: 1,499 | 1,234,567.89
   // OR Indian grouping: 12,34,567 | 1,23,456.50
   if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(s) || /^\d{1,2}(?:,\d{2})*,\d{3}(?:\.\d+)?$/.test(s)) {
@@ -369,8 +381,11 @@ function parseMoney(rawValue, options = {}) {
   const currency = embeddedCode || explicitCur || defaultCur;
   const currencyExplicit = Boolean(embeddedCode || explicitCur);
 
-  // Strip benign whitespace around number after currency extraction (e.g. "- 10" or "799")
-  const cleanedNum = numericPart.replace(/^-\s+/, '-').replace(/\s+/g, '');
+  // Normalize non-breaking / narrow spaces to regular ASCII spaces; NEVER strip internal spaces blindly!
+  const cleanedNum = numericPart
+    .replace(/[\u00A0\u202F]/g, ' ')
+    .trim()
+    .replace(/^-\s+/, '-');
   // Guard trailing/leading formula operators attached directly after currency (e.g. "USD+5")
   if (/^\+/.test(cleanedNum)) {
     return { ok: false, amount: null, currency: embeddedCode || explicitCur || null, currencyExplicit, reliable: false, reason: 'formula' };
