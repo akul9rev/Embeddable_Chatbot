@@ -10,6 +10,7 @@ const { DocsConnector } = require('./docs-connector');
 const { WebsiteConnector } = require('./website-connector');
 const { RestApiConnector } = require('./rest-api-connector');
 const { PostgresConnector } = require('./postgres-connector');
+const { classifyConnector, isConnectorCloudEligible } = require('../security/privacy-policy');
 
 const STORE_DIR = path.join(__dirname, '..', '..', 'data', 'store');
 const CONNECTORS_FILE = path.join(STORE_DIR, 'connectors.json');
@@ -118,36 +119,66 @@ class ConnectorRegistry {
     return { def, instance: instantiateConnector(def) };
   }
 
-  saveConnector(rawDef) {
+  buildCleanConnectorDef(rawDef) {
     const type = String(rawDef.type || '').toLowerCase();
     if (!SUPPORTED_IMPLEMENTED_TYPES.has(type)) {
       throw new Error(`Connector type "${type}" is planned but not yet implemented.`);
     }
     const id = String(rawDef.id || `conn_${crypto.randomBytes(5).toString('hex')}`).trim();
-    const clean = {
+    const capability = String(rawDef.capability || 'general').toLowerCase();
+    const requiresCustomerAuth = Boolean(rawDef.requiresCustomerAuth);
+    const settings = rawDef.settings && typeof rawDef.settings === 'object' ? rawDef.settings : {};
+    const dataClassification = classifyConnector({
+      capability,
+      requiresCustomerAuth,
+      dataClassification: rawDef.dataClassification,
+      settings
+    });
+    const explicitCloudOff = rawDef.cloudAiEnabled === false || settings.cloudAiEnabled === false;
+    const cloudAiEnabled = explicitCloudOff
+      ? false
+      : isConnectorCloudEligible({
+          enabled: true,
+          capability,
+          requiresCustomerAuth,
+          dataClassification,
+          settings
+        });
+    const cloudAllowedFields = Array.isArray(rawDef.cloudAllowedFields)
+      ? rawDef.cloudAllowedFields.map(String).filter(Boolean)
+      : (Array.isArray(settings.cloudAllowedFields) ? settings.cloudAllowedFields.map(String).filter(Boolean) : []);
+
+    return {
       id,
       configId: String(rawDef.configId || 'default').toLowerCase(),
       name: String(rawDef.name || `${type} connector`).trim().slice(0, 80),
       sourceKey: String(rawDef.sourceKey || '').trim(),
       type,
-      capability: String(rawDef.capability || 'general').toLowerCase(),
+      capability,
       description: String(rawDef.description || '').slice(0, 240),
       enabled: rawDef.enabled !== false,
       readOnly: true, // Enforced read-only by default
       priority: Number.isFinite(Number(rawDef.priority)) ? Number(rawDef.priority) : 0,
       version: Math.max(1, Number(rawDef.version) || 1),
-      requiresCustomerAuth: Boolean(rawDef.requiresCustomerAuth),
+      requiresCustomerAuth,
       customerIdField: String(rawDef.customerIdField || '').trim(),
       allowedFields: Array.isArray(rawDef.allowedFields) ? rawDef.allowedFields.map(String) : [],
-      settings: rawDef.settings && typeof rawDef.settings === 'object' ? rawDef.settings : {},
+      dataClassification,
+      cloudAiEnabled,
+      cloudAllowedFields,
+      settings,
       updatedAt: new Date().toISOString()
     };
+  }
+
+  saveConnector(rawDef) {
+    const clean = this.buildCleanConnectorDef(rawDef);
 
     // Validate instantiation succeeds before persisting
     instantiateConnector(clean);
 
     const list = this.loadCustomDefs();
-    const idx = list.findIndex(d => d.id === id);
+    const idx = list.findIndex(d => d.id === clean.id);
     if (idx === -1) list.push(clean);
     else list[idx] = clean;
     if (Array.isArray(this.memoryCache)) this.memoryCache = list;
@@ -158,29 +189,7 @@ class ConnectorRegistry {
   }
 
   async saveConnectorAsync(rawDef) {
-    const type = String(rawDef.type || '').toLowerCase();
-    if (!SUPPORTED_IMPLEMENTED_TYPES.has(type)) {
-      throw new Error(`Connector type "${type}" is planned but not yet implemented.`);
-    }
-    const id = String(rawDef.id || `conn_${crypto.randomBytes(5).toString('hex')}`).trim();
-    const clean = {
-      id,
-      configId: String(rawDef.configId || 'default').toLowerCase(),
-      name: String(rawDef.name || `${type} connector`).trim().slice(0, 80),
-      sourceKey: String(rawDef.sourceKey || '').trim(),
-      type,
-      capability: String(rawDef.capability || 'general').toLowerCase(),
-      description: String(rawDef.description || '').slice(0, 240),
-      enabled: rawDef.enabled !== false,
-      readOnly: true,
-      priority: Number.isFinite(Number(rawDef.priority)) ? Number(rawDef.priority) : 0,
-      version: Math.max(1, Number(rawDef.version) || 1),
-      requiresCustomerAuth: Boolean(rawDef.requiresCustomerAuth),
-      customerIdField: String(rawDef.customerIdField || '').trim(),
-      allowedFields: Array.isArray(rawDef.allowedFields) ? rawDef.allowedFields.map(String) : [],
-      settings: rawDef.settings && typeof rawDef.settings === 'object' ? rawDef.settings : {},
-      updatedAt: new Date().toISOString()
-    };
+    const clean = this.buildCleanConnectorDef(rawDef);
 
     instantiateConnector(clean);
 

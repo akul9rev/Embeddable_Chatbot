@@ -40,13 +40,25 @@ class GeminiProvider extends BaseProvider {
     }));
   }
 
-  async generate({ messages, systemInstruction, tools = [], executeTool, maxOutputTokens, signal, onStatus, onChunk }) {
+  async generate({ messages, systemInstruction, tools = [], executeTool, maxOutputTokens, maxRounds = 2, beforeRound, signal, onStatus, onChunk }) {
     const client = this.getClient();
     const maxTokens = Number(maxOutputTokens) || this.maxOutputTokens;
     const contents = this.toGeminiContents(messages);
     const toolsCalled = [];
     const collectedSources = [];
     const usage = { inputTokens: 0, outputTokens: 0, providerRequests: 0 };
+    const effectiveMaxRounds = Math.max(1, Number(maxRounds) || 2);
+    const guardRound = async () => {
+      if (usage.providerRequests >= effectiveMaxRounds) {
+        throw new ProviderError('rate_limit', 'AI provider round budget exhausted.', { provider: 'gemini', status: 429, code: 'budget_exhausted' });
+      }
+      if (typeof beforeRound === 'function') {
+        const res = await beforeRound({ round: usage.providerRequests + 1, provider: 'gemini' });
+        if (!res || !res.ok) {
+          throw new ProviderError('rate_limit', `AI request budget exhausted (${res?.reason || 'cap'}).`, { provider: 'gemini', status: 429, code: 'budget_exhausted' });
+        }
+      }
+    };
 
     const addUsage = meta => {
       if (!meta) return;
@@ -95,8 +107,10 @@ class GeminiProvider extends BaseProvider {
           }
         }));
 
-        for (let round = 0; round < 2; round += 1) {
+        for (let round = 0; round < Math.min(2, effectiveMaxRounds); round += 1) {
           if (signal?.aborted) throw new ProviderError('timeout', 'Cancelled.', { provider: 'gemini', status: 499 });
+          await guardRound();
+          usage.providerRequests += 1;
           const res = await withTimeout(
             client.models.generateContent({
               model: this.model,
@@ -110,7 +124,6 @@ class GeminiProvider extends BaseProvider {
             }),
             'Gemini tool-calling request timed out.'
           );
-          usage.providerRequests += 1;
           addUsage(res?.usageMetadata);
 
           const calls = res?.functionCalls || [];
@@ -136,6 +149,7 @@ class GeminiProvider extends BaseProvider {
       }
 
       if (typeof onChunk === 'function') {
+        await guardRound();
         usage.providerRequests += 1;
         const stream = await withTimeout(
           client.models.generateContentStream({
@@ -164,6 +178,8 @@ class GeminiProvider extends BaseProvider {
         return { text: text.trim(), toolsCalled, sources: collectedSources, usage, model: this.model, provider: 'gemini' };
       }
 
+      await guardRound();
+      usage.providerRequests += 1;
       const finalRes = await withTimeout(
         client.models.generateContent({
           model: this.model,
@@ -172,7 +188,6 @@ class GeminiProvider extends BaseProvider {
         }),
         'Gemini request timed out.'
       );
-      usage.providerRequests += 1;
       addUsage(finalRes?.usageMetadata);
       return {
         text: String(finalRes?.text || '').trim(),

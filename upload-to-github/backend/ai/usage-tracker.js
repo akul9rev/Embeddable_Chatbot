@@ -61,8 +61,11 @@ class UsageTracker {
         this.inputTokens = Number(data.inputTokens) || 0;
         this.outputTokens = Number(data.outputTokens) || 0;
         this.byBusiness = new Map(Object.entries(data.byBusiness || {}));
+        this.bySession = new Map(Object.entries(data.bySession || {}));
         this.byProvider = new Map(Object.entries(data.byProvider || {}));
         this.failuresByProvider = new Map(Object.entries(data.failuresByProvider || {}));
+        this.rejectedResponses = Number(data.rejectedResponses) || 0;
+        this.quotaExhaustedCount = Number(data.quotaExhaustedCount) || 0;
       }
     } catch {
       // ignore corrupted usage cache
@@ -99,6 +102,77 @@ class UsageTracker {
 
   canMakeCloudCall(opts = {}) {
     return this.canCallCloud(opts);
+  }
+
+  /**
+   * Atomically reserves EXACTLY ONE actual provider round BEFORE sending an
+   * individual HTTP/SDK request (used for every tool round, stream call, retry,
+   * and fallback provider call so limits can NEVER be overshot!).
+   */
+  reserveRound({ configId = 'default', sessionId = 'anon', countVisitorMessage = false } = {}) {
+    this.rollDayIfNeeded();
+    if (this.dailyGlobalCap > 0 && this.cloudRequests >= this.dailyGlobalCap) {
+      this.quotaExhaustedCount += 1;
+      return { ok: false, reason: 'daily_global_cap' };
+    }
+    if (this.dailyBusinessCap > 0 && (this.byBusiness.get(configId) || 0) >= this.dailyBusinessCap) {
+      this.quotaExhaustedCount += 1;
+      return { ok: false, reason: 'daily_business_cap' };
+    }
+    if (this.sessionCap > 0 && sessionId && (this.bySession.get(sessionId) || 0) >= this.sessionCap) {
+      this.quotaExhaustedCount += 1;
+      return { ok: false, reason: 'session_cap' };
+    }
+    if (this.dailyInputTokenCap > 0 && this.inputTokens >= this.dailyInputTokenCap) {
+      this.quotaExhaustedCount += 1;
+      return { ok: false, reason: 'daily_input_token_cap' };
+    }
+    if (this.dailyOutputTokenCap > 0 && this.outputTokens >= this.dailyOutputTokenCap) {
+      this.quotaExhaustedCount += 1;
+      return { ok: false, reason: 'daily_output_token_cap' };
+    }
+
+    if (countVisitorMessage) this.visitorMessages += 1;
+    this.cloudRequests += 1;
+    this.byBusiness.set(configId, (this.byBusiness.get(configId) || 0) + 1);
+    if (sessionId) this.bySession.set(sessionId, (this.bySession.get(sessionId) || 0) + 1);
+    this.save();
+    return { ok: true, configId, sessionId, released: false };
+  }
+
+  recordRoundOutcome(reservation, { provider = 'unknown', inputTokens = 0, outputTokens = 0, isToolRound = false, status = 'ok', errorCode = 'unknown' } = {}) {
+    if (!reservation || reservation.recorded) return;
+    reservation.recorded = true;
+    this.rollDayIfNeeded();
+    if (isToolRound) this.toolRounds += 1;
+    this.inputTokens += Math.max(0, Number(inputTokens) || 0);
+    this.outputTokens += Math.max(0, Number(outputTokens) || 0);
+    this.byProvider.set(provider, (this.byProvider.get(provider) || 0) + 1);
+    if (status === 'rejected') {
+      this.rejectedResponses += 1;
+      this.providerFailures += 1;
+      const key = `${provider}:${errorCode}`;
+      this.failuresByProvider.set(key, (this.failuresByProvider.get(key) || 0) + 1);
+    } else if (status === 'error') {
+      this.providerFailures += 1;
+      const key = `${provider}:${errorCode}`;
+      this.failuresByProvider.set(key, (this.failuresByProvider.get(key) || 0) + 1);
+    }
+    this.save();
+  }
+
+  acquireConcurrencySlot() {
+    this.rollDayIfNeeded();
+    if (this.maxConcurrent > 0 && this.inFlight >= this.maxConcurrent) {
+      this.quotaExhaustedCount += 1;
+      return false;
+    }
+    this.inFlight += 1;
+    return true;
+  }
+
+  releaseConcurrencySlot() {
+    this.inFlight = Math.max(0, this.inFlight - 1);
   }
 
   /**
@@ -233,6 +307,7 @@ class UsageTracker {
       outputTokens: this.outputTokens,
       byProvider: Object.fromEntries(this.byProvider.entries()),
       byBusiness: Object.fromEntries(this.byBusiness.entries()),
+      bySession: Object.fromEntries(this.bySession.entries()),
       failuresByProvider: Object.fromEntries(this.failuresByProvider.entries())
     };
   }

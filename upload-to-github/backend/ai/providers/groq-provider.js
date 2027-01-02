@@ -138,7 +138,7 @@ class GroqProvider extends BaseProvider {
     }
   }
 
-  async generate({ messages, systemInstruction, tools = [], executeTool, maxOutputTokens, signal, onStatus, onChunk }) {
+  async generate({ messages, systemInstruction, tools = [], executeTool, maxOutputTokens, maxRounds = 2, beforeRound, signal, onStatus, onChunk }) {
     if (!this.isConfigured()) {
       throw new ProviderError('auth', 'GROQ_API_KEY is not configured.', { provider: 'groq', status: 401 });
     }
@@ -152,9 +152,20 @@ class GroqProvider extends BaseProvider {
     const toolsCalled = [];
     const collectedSources = [];
     const usage = { inputTokens: 0, outputTokens: 0, providerRequests: 0 };
+    const effectiveMaxRounds = Math.max(1, Number(maxRounds) || 2);
+    const guardRound = async () => {
+      if (usage.providerRequests >= effectiveMaxRounds) {
+        throw new ProviderError('rate_limit', 'AI provider round budget exhausted.', { provider: 'groq', status: 429, code: 'budget_exhausted' });
+      }
+      if (typeof beforeRound === 'function') {
+        const res = await beforeRound({ round: usage.providerRequests + 1, provider: 'groq' });
+        if (!res || !res.ok) {
+          throw new ProviderError('rate_limit', `AI request budget exhausted (${res?.reason || 'cap'}).`, { provider: 'groq', status: 429, code: 'budget_exhausted' });
+        }
+      }
+    };
 
     const addUsage = json => {
-      usage.providerRequests += 1;
       if (json?.usage) {
         usage.inputTokens += Number(json.usage.prompt_tokens) || 0;
         usage.outputTokens += Number(json.usage.completion_tokens) || 0;
@@ -162,7 +173,9 @@ class GroqProvider extends BaseProvider {
     };
 
     if (hasTools) {
-      for (let round = 0; round < 2; round += 1) {
+      for (let round = 0; round < Math.min(2, effectiveMaxRounds); round += 1) {
+        await guardRound();
+        usage.providerRequests += 1;
         const json = await this.callApi({
           model: this.model,
           messages: chatMessages,
@@ -202,6 +215,8 @@ class GroqProvider extends BaseProvider {
     }
 
     if (typeof onChunk === 'function') {
+      await guardRound();
+      usage.providerRequests += 1;
       const res = await this.callApi({
         model: this.model,
         messages: chatMessages,
@@ -211,7 +226,6 @@ class GroqProvider extends BaseProvider {
         stream_options: { include_usage: true }
       }, signal);
       if (res.body && typeof res.body.getReader === 'function') {
-        usage.providerRequests += 1;
         const streamed = await this.readSseStream(res, onChunk, signal);
         usage.inputTokens += streamed.usage.inputTokens;
         usage.outputTokens += streamed.usage.outputTokens;
@@ -224,6 +238,8 @@ class GroqProvider extends BaseProvider {
       return { text: t, toolsCalled, sources: collectedSources, usage, model: this.model, provider: 'groq' };
     }
 
+    await guardRound();
+    usage.providerRequests += 1;
     const finalJson = await this.callApi({
       model: this.model,
       messages: chatMessages,

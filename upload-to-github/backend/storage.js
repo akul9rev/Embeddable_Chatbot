@@ -1116,7 +1116,7 @@ class StorageAdapter {
       );
       return rows.map(r => r.definition_json).filter(Boolean);
     }
-    const file = path.join(this.storeDir || STORE_DIR, 'connectors.json');
+    const file = path.join(this.storeDir || this.dataDir || STORE_DIR, 'connectors.json');
     if (!fs.existsSync(file)) return [];
     try {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -1149,7 +1149,7 @@ class StorageAdapter {
       );
       return def;
     }
-    const dir = this.storeDir || STORE_DIR;
+    const dir = this.storeDir || this.dataDir || STORE_DIR;
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, 'connectors.json');
     const list = await this.listConnectorDefs();
@@ -1167,7 +1167,7 @@ class StorageAdapter {
       const res = await this.pool.query('DELETE FROM ec_connectors WHERE id = $1', [String(id)]);
       return res.rowCount > 0;
     }
-    const file = path.join(this.storeDir || STORE_DIR, 'connectors.json');
+    const file = path.join(this.storeDir || this.dataDir || STORE_DIR, 'connectors.json');
     if (!fs.existsSync(file)) return false;
     const list = await this.listConnectorDefs();
     const next = list.filter(d => d.id !== id);

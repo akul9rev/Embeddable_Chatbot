@@ -162,6 +162,7 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     maxStockInclusive: entities.maxStockInclusive !== false,
     purchaseQuantity: entities.purchaseQuantity,
     purchaseItems: Array.isArray(entities.purchaseItems) ? entities.purchaseItems : [],
+    purchaseOps: Array.isArray(entities.purchaseOps) ? entities.purchaseOps : [],
     purchaseUnresolved: Array.isArray(entities.purchaseUnresolved) ? entities.purchaseUnresolved : [],
     minRating: entities.minRating,
     minRatingInclusive: entities.minRatingInclusive !== false,

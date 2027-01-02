@@ -90,7 +90,7 @@ class CloudflareProvider extends BaseProvider {
     }
   }
 
-  async generate({ messages, systemInstruction, tools = [], executeTool, maxOutputTokens, signal, onStatus, onChunk }) {
+  async generate({ messages, systemInstruction, tools = [], executeTool, maxOutputTokens, maxRounds = 2, beforeRound, signal, onStatus, onChunk }) {
     if (!this.isConfigured()) {
       throw new ProviderError('auth', 'CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required.', { provider: 'cloudflare', status: 401 });
     }
@@ -104,16 +104,27 @@ class CloudflareProvider extends BaseProvider {
     const toolsCalled = [];
     const collectedSources = [];
     const usage = { inputTokens: 0, outputTokens: 0, providerRequests: 0 };
+    const effectiveMaxRounds = Math.max(1, Number(maxRounds) || 2);
+    const guardRound = async () => {
+      if (usage.providerRequests >= effectiveMaxRounds) {
+        throw new ProviderError('rate_limit', 'AI provider round budget exhausted.', { provider: 'cloudflare', status: 429, code: 'budget_exhausted' });
+      }
+      if (typeof beforeRound === 'function') {
+        const res = await beforeRound({ round: usage.providerRequests + 1, provider: 'cloudflare' });
+        if (!res || !res.ok) {
+          throw new ProviderError('rate_limit', `AI request budget exhausted (${res?.reason || 'cap'}).`, { provider: 'cloudflare', status: 429, code: 'budget_exhausted' });
+        }
+      }
+    };
 
     const addUsage = result => {
-      usage.providerRequests += 1;
       if (result?.usage) {
         usage.inputTokens += Number(result.usage.prompt_tokens) || 0;
         usage.outputTokens += Number(result.usage.completion_tokens) || 0;
       }
     };
 
-    for (let round = 0; round < (hasTools ? 2 : 1); round += 1) {
+    for (let round = 0; round < (hasTools ? Math.min(2, effectiveMaxRounds) : 1); round += 1) {
       const payload = {
         messages: chatMessages,
         max_tokens: maxTokens,
@@ -121,6 +132,8 @@ class CloudflareProvider extends BaseProvider {
       };
       if (hasTools) payload.tools = this.formatTools(tools);
 
+      await guardRound();
+      usage.providerRequests += 1;
       const result = await this.callApi(payload, signal);
       addUsage(result);
 
@@ -161,6 +174,8 @@ class CloudflareProvider extends BaseProvider {
       return { text, toolsCalled, sources: collectedSources, usage, model: this.model, provider: 'cloudflare' };
     }
 
+    await guardRound();
+    usage.providerRequests += 1;
     const finalResult = await this.callApi({ messages: chatMessages, max_tokens: maxTokens, temperature: 0.4 }, signal);
     addUsage(finalResult);
     const rawFinal = typeof finalResult?.response === 'string' && finalResult.response.trim()

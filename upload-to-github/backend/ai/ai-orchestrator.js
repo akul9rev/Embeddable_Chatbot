@@ -21,7 +21,7 @@ const { getStructuredFallbackResponse } = require('../fallback-engine');
 const { buildQueryPlan } = require('../intelligence/query-planner');
 const { getSafeState, applyStateUpdate, summarizeStateForPrompt } = require('../intelligence/conversation-state');
 const { KnowledgeIndex } = require('../intelligence/knowledge-index');
-const { buildAgentContext, buildConnectorToolDefinitions } = require('./context-builder');
+const { buildAgentContext, buildConnectorToolDefinitions, filterCloudEligibleRecords } = require('./context-builder');
 const { validateModelResponse } = require('./response-validator');
 const { composeMultiSourceSupplement } = require('../understanding/multi-source');
 const { compressPassage } = require('../intelligence/hybrid-retriever');
@@ -230,23 +230,37 @@ class AiOrchestrator {
     const topHit = retrieval.hits[0] || null;
 
     // ------------------------------------------------------------------
-    // 4. Online AI Provider (ONLY if non-sensitive, approved, healthy, within atomic budget)
+    // 4. Online AI Provider (ONLY if non-sensitive, approved, healthy, within strict per-round budget)
     // ------------------------------------------------------------------
     const cloudEligibleConnectors = connectors.filter(isConnectorCloudEligible);
     const candidates = [activeCloud, this.registry.getAuthorizedFallbackProvider()].filter(Boolean);
     if (!isSensitiveTurn && config?.allowCloudAi !== false && candidates.length > 0 && this.usageTracker.canMakeCloudCall({ configId, sessionId })) {
-      const publicStructuredRecords = (toolHit?.records || []).filter(() => !toolHit?.isSensitive);
+      // CENTRAL DEFAULT-DENY CLOUD BOUNDARY: filter ALL structured records, docs & stateSummary!
+      const publicStructuredRecords = toolHit?.isSensitive
+        ? []
+        : filterCloudEligibleRecords(toolHit?.records || [], connectors);
+      const stateOwner = state?.connectorId ? connectors.find(c => c.id === state.connectorId) : null;
+      const safeStateSummary = (!stateOwner || isConnectorCloudEligible(stateOwner))
+        ? summarizeStateForPrompt(state)
+        : '';
+      const publicChunks = retrieval.hits
+        .filter(h => h?.doc?.cloudAiEnabled !== false && (!h?.doc?.dataClassification || h.doc.dataClassification === DATA_CLASSIFICATION.PUBLIC))
+        .map(h => ({
+          sourceLabel: h.doc.sourceLabel,
+          dataClassification: h.doc.dataClassification || DATA_CLASSIFICATION.PUBLIC,
+          cloudAiEnabled: h.doc.cloudAiEnabled !== false,
+          text: compressPassage(`${h.doc.title}: ${h.doc.text}`, message, 420)
+        }));
+
       const { systemInstruction, messages } = buildAgentContext({
         config,
         pageContext: safePageContext,
         history: [...cloudEligibleHistory, { role: 'user', content: message, classification: DATA_CLASSIFICATION.PUBLIC, isSensitive: false, cloudEligible: true }],
         evidence: {
           structuredRecords: publicStructuredRecords,
-          retrievedChunks: retrieval.hits.map(h => ({
-            sourceLabel: h.doc.sourceLabel,
-            text: compressPassage(`${h.doc.title}: ${h.doc.text}`, message, 420)
-          })),
-          stateSummary: summarizeStateForPrompt(state)
+          connectors,
+          retrievedChunks: publicChunks,
+          stateSummary: safeStateSummary
         }
       });
 
@@ -267,121 +281,172 @@ class AiOrchestrator {
         }
       };
 
-      for (let i = 0; i < candidates.length; i += 1) {
-        const provider = candidates[i];
-        const reservation = this.usageTracker.reserveCloudCall({ configId, sessionId, estimatedRounds: 1 });
-        if (!reservation.ok) break;
-        let finalized = false;
-        try {
-          const collectedEvidence = [...publicStructuredRecords];
-          const bufferedChunks = [];
-          const mStart = Date.now();
-          const result = await provider.generate({
-            messages,
-            systemInstruction,
-            tools: defs,
-            executeTool: async (fnName, fnArgs) => {
-              const out = await executeTool(fnName, fnArgs);
-              if (Array.isArray(out?.records)) collectedEvidence.push(...out.records);
-              return out;
-            },
-            signal,
-            onStatus,
-            // Buffer provider chunks until FULL validation succeeds so rejected/leaked/unverified
-            // output NEVER reaches visitors and fallback text is NEVER appended to rejected partials!
-            onChunk: chunk => {
-              if (chunk) bufferedChunks.push(chunk);
-            }
-          });
-          timings.modelMs += Date.now() - mStart;
+      const maxMsgRounds = Math.max(1, Number(this.usageTracker.maxProviderRounds) || 3);
+      let msgRoundsUsed = 0;
+      const concurrencyAcquired = typeof this.usageTracker.acquireConcurrencySlot === 'function'
+        ? this.usageTracker.acquireConcurrencySlot()
+        : true;
+      if (concurrencyAcquired) try {
+        let budgetExhausted = false;
+        for (let i = 0; i < candidates.length && !budgetExhausted; i += 1) {
+          const provider = candidates[i];
+          const remainingMsgRounds = maxMsgRounds - msgRoundsUsed;
+          if (remainingMsgRounds <= 0) break;
 
-          const candidateText = String(result.text || bufferedChunks.join('')).trim();
-          const kb = config?.knowledgeBase || {};
-          const policyText = [kb.shippingPolicy, kb.returnPolicy, kb.refundPolicy, kb.discountPolicy, kb.hours, kb.pricing, kb.bookingInfo].filter(Boolean).join(' ');
-          const knowledgeText = [policyText, ...retrieval.hits.map(h => h.doc.text || '')].filter(Boolean).join(' ');
-          const vStart = Date.now();
-          const check = validateModelResponse(candidateText, {
-            configId,
-            defaultCurrency: config?.currency || 'INR',
-            evidenceRecords: collectedEvidence,
-            knowledgeText
-          });
-          timings.validationMs += Date.now() - vStart;
-          const actualRounds = Math.max(1, Number(result.usage?.providerRequests) || 1);
-          if (check.ok) {
-            if (toolHit?.nextQueryState) {
-              applyStateUpdate(session, toolHit.nextQueryState, configId, verifiedCustomerId);
+          const roundReservations = [];
+          const beforeRound = async () => {
+            if (msgRoundsUsed >= maxMsgRounds) {
+              budgetExhausted = true;
+              return { ok: false, reason: 'max_provider_rounds' };
             }
-            this.registry.recordSuccess(provider.name);
-            this.usageTracker.finalizeCloudCall(reservation, {
-              provider: provider.name,
-              inputTokens: result.usage?.inputTokens || 0,
-              outputTokens: result.usage?.outputTokens || 0,
-              actualRounds,
-              toolCalls: result.toolsCalled?.length || 0,
-              status: 'ok'
+            const rr = this.usageTracker.reserveRound({
+              configId,
+              sessionId,
+              countVisitorMessage: msgRoundsUsed === 0
             });
-            finalized = true;
-            if (typeof onChunk === 'function') {
-              if (bufferedChunks.length > 0 && bufferedChunks.join('').trim() === check.text) {
-                for (const piece of bufferedChunks) onChunk(piece);
-              } else {
-                onChunk(check.text);
+            if (!rr.ok) {
+              budgetExhausted = true;
+              return rr;
+            }
+            msgRoundsUsed += 1;
+            roundReservations.push(rr);
+            return { ok: true };
+          };
+
+          // Enforce strict per-round cap EVEN for mock/custom providers that ignore `beforeRound`!
+          // If a provider doesn't call `beforeRound`, reserve 1 round BEFORE invoking it.
+          let preReserved = null;
+          const wrapBeforeRound = async () => {
+            if (preReserved) {
+              // Provider supports beforeRound — reuse the pre-reserved slot on round 1!
+              const reused = preReserved;
+              preReserved = null;
+              return { ok: reused.ok };
+            }
+            return beforeRound();
+          };
+          const initialCheck = await beforeRound();
+          if (!initialCheck.ok) break;
+          preReserved = initialCheck;
+
+          try {
+            const collectedEvidence = [...publicStructuredRecords];
+            const bufferedChunks = [];
+            const mStart = Date.now();
+            const result = await provider.generate({
+              messages,
+              systemInstruction,
+              tools: defs,
+              maxRounds: remainingMsgRounds,
+              beforeRound: wrapBeforeRound,
+              executeTool: async (fnName, fnArgs) => {
+                const out = await executeTool(fnName, fnArgs);
+                if (Array.isArray(out?.records)) collectedEvidence.push(...out.records);
+                return out;
+              },
+              signal,
+              onStatus,
+              // Buffer provider chunks until FULL validation succeeds so rejected/leaked/unverified
+              // output NEVER reaches visitors and fallback text is NEVER appended to rejected partials!
+              onChunk: chunk => {
+                if (chunk) bufferedChunks.push(chunk);
               }
+            });
+            timings.modelMs += Date.now() - mStart;
+
+            // If a mock provider made >1 actual round WITHOUT calling beforeRound, account for extras
+            const reportedRounds = Math.max(roundReservations.length, Number(result.usage?.providerRequests) || 1);
+            for (let extra = roundReservations.length; extra < reportedRounds; extra += 1) {
+              const er = this.usageTracker.reserveRound({ configId, sessionId });
+              if (er.ok) roundReservations.push(er);
+              else budgetExhausted = true;
             }
-            return finish({
-              response: check.text,
-              cards: toolHit?.cards || [],
-              isAI: true,
-              isSensitive: false,
-              classification: DATA_CLASSIFICATION.PUBLIC,
-              source: provider.name,
-              model: result.model || provider.model,
-              engine: provider.name,
-              toolsCalled: result.toolsCalled || [],
-              matched: true,
-              intent: plan.intent,
-              sources: result.sources || [],
-              evidence: buildEvidenceRecords(collectedEvidence, { sourceId: provider.name, defaultCurrency: config?.currency || 'INR' }),
-              countIsExact: toolHit?.countIsExact,
-              freshnessStatus: toolHit?.freshnessStatus || 'current',
-              unavailableSources: toolHit?.unavailableSources || [],
-              offerLead: false,
-              avoidedCloudCall: false
+
+            const candidateText = String(result.text || bufferedChunks.join('')).trim();
+            const kb = config?.knowledgeBase || {};
+            const policyText = [kb.shippingPolicy, kb.returnPolicy, kb.refundPolicy, kb.discountPolicy, kb.hours, kb.pricing, kb.bookingInfo].filter(Boolean).join(' ');
+            const knowledgeText = [policyText, ...retrieval.hits.map(h => h.doc.text || '')].filter(Boolean).join(' ');
+            const vStart = Date.now();
+            const check = validateModelResponse(candidateText, {
+              configId,
+              defaultCurrency: config?.currency || 'INR',
+              evidenceRecords: collectedEvidence,
+              knowledgeText
             });
-          }
-          // Invalid, leaked, or factually mismatched output — STILL count billable attempt & tokens!
-          this.usageTracker.finalizeCloudCall(reservation, {
-            provider: provider.name,
-            inputTokens: result.usage?.inputTokens || 0,
-            outputTokens: result.usage?.outputTokens || 0,
-            actualRounds,
-            toolCalls: result.toolsCalled?.length || 0,
-            status: 'rejected',
-            errorCode: check.reason || 'validation_failed'
-          });
-          finalized = true;
-        } catch (err) {
-          this.registry.recordFailure(provider.name);
-          this.usageTracker.finalizeCloudCall(reservation, {
-            provider: provider.name,
-            actualRounds: 1,
-            status: 'error',
-            errorCode: err?.code || 'unknown'
-          });
-          finalized = true;
-          if (i === 0 && candidates.length > 1 && typeof onStatus === 'function') {
-            onStatus('Switching to backup AI provider…');
-          }
-        } finally {
-          if (!finalized) {
-            this.usageTracker.finalizeCloudCall(reservation, {
-              provider: provider.name,
-              actualRounds: 1,
-              status: 'error',
-              errorCode: 'aborted'
+            timings.validationMs += Date.now() - vStart;
+
+            if (check.ok) {
+              if (toolHit?.nextQueryState) {
+                applyStateUpdate(session, toolHit.nextQueryState, configId, verifiedCustomerId);
+              }
+              this.registry.recordSuccess(provider.name);
+              roundReservations.forEach((rr, idx) => {
+                this.usageTracker.recordRoundOutcome(rr, {
+                  provider: provider.name,
+                  inputTokens: idx === 0 ? (result.usage?.inputTokens || 0) : 0,
+                  outputTokens: idx === 0 ? (result.usage?.outputTokens || 0) : 0,
+                  isToolRound: idx > 0 && (result.toolsCalled?.length || 0) > 0,
+                  status: 'ok'
+                });
+              });
+              if (typeof onChunk === 'function') {
+                if (bufferedChunks.length > 0 && bufferedChunks.join('').trim() === check.text) {
+                  for (const piece of bufferedChunks) onChunk(piece);
+                } else {
+                  onChunk(check.text);
+                }
+              }
+              return finish({
+                response: check.text,
+                cards: toolHit?.cards || [],
+                isAI: true,
+                isSensitive: false,
+                classification: DATA_CLASSIFICATION.PUBLIC,
+                source: provider.name,
+                model: result.model || provider.model,
+                engine: provider.name,
+                toolsCalled: result.toolsCalled || [],
+                matched: true,
+                intent: plan.intent,
+                sources: result.sources || [],
+                evidence: buildEvidenceRecords(collectedEvidence, { sourceId: provider.name, defaultCurrency: config?.currency || 'INR' }),
+                countIsExact: toolHit?.countIsExact,
+                freshnessStatus: toolHit?.freshnessStatus || 'current',
+                unavailableSources: toolHit?.unavailableSources || [],
+                offerLead: false,
+                avoidedCloudCall: false
+              });
+            }
+            // Invalid, leaked, or factually mismatched output — STILL count all billable rounds & tokens!
+            roundReservations.forEach((rr, idx) => {
+              this.usageTracker.recordRoundOutcome(rr, {
+                provider: provider.name,
+                inputTokens: idx === 0 ? (result.usage?.inputTokens || 0) : 0,
+                outputTokens: idx === 0 ? (result.usage?.outputTokens || 0) : 0,
+                isToolRound: idx > 0 && (result.toolsCalled?.length || 0) > 0,
+                status: 'rejected',
+                errorCode: check.reason || 'validation_failed'
+              });
             });
+          } catch (err) {
+            const isBudgetErr = err?.code === 'budget_exhausted';
+            if (!isBudgetErr) this.registry.recordFailure(provider.name);
+            else budgetExhausted = true;
+            roundReservations.forEach(rr => {
+              this.usageTracker.recordRoundOutcome(rr, {
+                provider: provider.name,
+                status: 'error',
+                errorCode: err?.code || 'unknown'
+              });
+            });
+            if (!isBudgetErr && i === 0 && candidates.length > 1 && typeof onStatus === 'function') {
+              onStatus('Switching to backup AI provider…');
+            }
           }
+        }
+      } finally {
+        if (typeof this.usageTracker.releaseConcurrencySlot === 'function') {
+          this.usageTracker.releaseConcurrencySlot();
         }
       }
     }

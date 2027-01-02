@@ -284,10 +284,19 @@ function attachFreshnessNotice(text, capability, unavailableSources = [], uncert
   return `${text}${note}`;
 }
 
+const { classifyConnector, isConnectorCloudEligible } = require('../security/privacy-policy');
+
 function tagRecordSource(rec, conn) {
   if (!rec || typeof rec !== 'object') return rec;
   if (rec._ecSourceId) return rec;
-  return { ...rec, _ecSourceId: conn.id, _ecSourceLabel: conn.name };
+  return {
+    ...rec,
+    _ecSourceId: conn.id,
+    _ecSourceLabel: conn.name,
+    _ecDataClassification: classifyConnector(conn),
+    _ecCloudAiEnabled: isConnectorCloudEligible(conn),
+    _ecCloudAllowedFields: Array.isArray(conn.cloudAllowedFields) ? conn.cloudAllowedFields : []
+  };
 }
 
 function applyPostExcludeNames(rows = [], excludeNames = []) {
@@ -940,7 +949,8 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
   // and refuses to emit a complete order total when ANY segment is unresolved, missing, or invalid!
   const hasMultiOrPartialPurchase = Array.isArray(plan.purchaseItems) && (
     plan.purchaseItems.length >= 2 ||
-    (plan.purchaseItems.length >= 1 && Array.isArray(plan.purchaseUnresolved) && plan.purchaseUnresolved.length > 0)
+    (plan.purchaseItems.length >= 1 && Array.isArray(plan.purchaseUnresolved) && plan.purchaseUnresolved.length > 0) ||
+    (plan.purchaseItems.length >= 1 && Array.isArray(plan.purchaseOps) && plan.purchaseOps.length > 0)
   );
   if (hasMultiOrPartialPurchase) {
     const asksBuy = /\b(?:can\s+i\s+(?:buy|order|purchase|get)|i\s+(?:want|need)\s+to\s+(?:buy|order)|available|stock)\b/i.test(plan.raw);
@@ -1012,6 +1022,78 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
       } else {
         aggregated.set(idKey, { rec, qty: effectiveQty, name: itemName });
         matchedRecs.push(rec);
+      }
+    }
+
+    // Apply explicit purchase corrections (replace quantity / remove item) AFTER SKU resolution!
+    const purchaseOps = Array.isArray(plan.purchaseOps) ? plan.purchaseOps : [];
+    for (const op of purchaseOps) {
+      if (op.op === 'replace') {
+        if (op.quantity <= 0) {
+          hasInvalidQty = true;
+          allAvailable = false;
+          allHaveKnownPrice = false;
+          lines.push(`- **${op.quantity} × ${op.phrase}** — please specify a quantity of at least **1**.`);
+          continue;
+        }
+        const subPlan = { ...plan, normalized: op.phrase, raw: op.phrase, query: op.phrase, sku: null, purchaseItems: [], purchaseOps: [], purchaseUnresolved: [] };
+        const hits = await findMentionedProducts(subPlan, connectors, context);
+        if (Array.isArray(hits.unavailableSources) && hits.unavailableSources.length) {
+          allUnavailable = dedupeUnavailableSources(allUnavailable, hits.unavailableSources);
+        }
+        if (hits.length !== 1) {
+          allAvailable = false;
+          allHaveKnownPrice = false;
+          lines.push(`- **Correction for "${op.phrase}"** — could not uniquely identify the product; please clarify.`);
+          continue;
+        }
+        const { rec, conn } = hits[0];
+        const itemName = rec.name || rec.dish || op.phrase;
+        let effectiveQty = op.quantity;
+        if (op.unit) {
+          const packSize = getVerifiedPackSize(rec, op.unit);
+          if (packSize === null) {
+            hasUnverifiedUnit = true;
+            allAvailable = false;
+            allHaveKnownPrice = false;
+            lines.push(`- **${op.quantity} ${op.unit}${op.quantity === 1 ? '' : 's'} of ${itemName}** — I don't have verified pack-size information (units per ${op.unit}) for this item, so please clarify the number of individual units.`);
+            continue;
+          }
+          effectiveQty = op.quantity * packSize;
+        }
+        const skuKey = String(rec.sku || '').trim().toLowerCase();
+        const nameKey = String(rec.name || rec.dish || '').trim().toLowerCase();
+        const idKey = skuKey ? `sku:${skuKey}` : (nameKey ? `name:${nameKey}` : `id:${String(rec.id || op.phrase).toLowerCase()}`);
+        const sk = `${conn.name}:${conn.type}`;
+        if (!seenSrc.has(sk)) { seenSrc.add(sk); usedSrcs.push({ label: conn.name, type: conn.type }); }
+        if (aggregated.has(idKey)) {
+          aggregated.get(idKey).qty = effectiveQty;
+        } else {
+          aggregated.set(idKey, { rec, qty: effectiveQty, name: itemName });
+          matchedRecs.push(rec);
+        }
+      } else if (op.op === 'remove') {
+        const subPlan = { ...plan, normalized: op.phrase, raw: op.phrase, query: op.phrase, sku: null, purchaseItems: [], purchaseOps: [], purchaseUnresolved: [] };
+        const hits = await findMentionedProducts(subPlan, connectors, context);
+        if (hits.length !== 1) {
+          allAvailable = false;
+          allHaveKnownPrice = false;
+          lines.push(`- **Removal of "${op.phrase}"** — could not uniquely identify the product; please clarify.`);
+          continue;
+        }
+        const { rec } = hits[0];
+        const skuKey = String(rec.sku || '').trim().toLowerCase();
+        const nameKey = String(rec.name || rec.dish || '').trim().toLowerCase();
+        const idKey = skuKey ? `sku:${skuKey}` : (nameKey ? `name:${nameKey}` : `id:${String(rec.id || op.phrase).toLowerCase()}`);
+        if (aggregated.has(idKey)) {
+          aggregated.delete(idKey);
+          const rmIdx = matchedRecs.findIndex(r => r === rec);
+          if (rmIdx >= 0) matchedRecs.splice(rmIdx, 1);
+        } else {
+          allAvailable = false;
+          allHaveKnownPrice = false;
+          lines.push(`- **Removal of "${rec.name || op.phrase}"** — that item wasn't in your request; please clarify your order.`);
+        }
       }
     }
 
