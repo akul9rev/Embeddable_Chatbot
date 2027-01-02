@@ -165,7 +165,7 @@ function extractAvailabilityFact(cLow) {
 
   // Negative-quantifier set claims: "Neither lamp is in stock", "None of the items are available", "Neither can be ordered"
   const negQuantMatch = /\b(neither|none)\b/i.test(cLow);
-  const availPredicateRe = /\b(?:in\s+stock|on\s+hand|in\s+store|stocked|available(?:\s+(?:now|right\s+now|today|to\s+(?:order|buy|purchase)|for\s+(?:order|purchase|pickup|delivery)))?|ready\s+(?:to\s+ship|for\s+pickup)|orderable|can\s+be\s+ordered|open\s+for\s+orders?|accepting\s+orders?|ships?\s+(?:today|now)|you\s+can\s+(?:order|buy|purchase))\b/i;
+  const availPredicateRe = /\b(?:in\s+stock|on\s+hand|in\s+store|stocked|available(?:\s+(?:now|right\s+now|today|to\s+(?:order|buy|purchase)|for\s+(?:order|purchase|pickup|delivery)))?|ready\s+(?:to\s+ship|for\s+pickup)|orderable|can\s+be\s+ordered|open\s+for\s+orders?|accepting\s+orders?|ships?\s+(?:today|now)|you\s+can\s+(?:order|buy|purchase|get)|get\s+(?:either|both))\b/i;
   const unavailPredicateRe = /\b(?:out\s+of\s+stock|sold\s+out|unavailable|currently\s+unavailable|backorder(?:ed)?|on\s+backorder)\b/i;
 
   if (negQuantMatch) {
@@ -194,19 +194,89 @@ function extractAvailabilityFact(cLow) {
 }
 
 /**
- * Validates binary and superlative price comparisons deterministically against structured facts.
+ * Validates deterministic mathematical price claims between entities:
+ *   - Absolute differences:  "Orbit Lamp costs INR 300 less than Nova Lamp." -> |799-499| === 300
+ *   - Ratios / multiples:    "Nova Lamp costs twice as much as Orbit Lamp." -> 799/499 !== 2
+ *   - Binary comparisons:    "Nova Lamp is cheaper than Orbit Lamp." -> 799 < 499 is false
+ *   - Superlatives:          "Nova Lamp is the cheapest option."
+ * Returns { failure, consumedRanges } so delta amounts (like "INR 300") are NOT
+ * falsely rejected as unverified absolute selling prices!
  */
 function validatePriceComparisons(clause, matchedWithPos, entities) {
   const cLow = String(clause || '').toLowerCase();
+  const consumedRanges = [];
 
-  // 1) Binary comparisons between two named entities ("A is cheaper than B", "A costs more than B", "A is the same price as B")
   if (matchedWithPos.length >= 2) {
     const left = matchedWithPos[0].ent;
     const right = matchedWithPos[1].ent;
-    const between = cLow.slice(matchedWithPos[0].index + left.nameLow.length, matchedWithPos[1].index);
-
-    let op = null;
+    const betweenStart = matchedWithPos[0].index + left.nameLow.length;
+    const betweenEnd = matchedWithPos[1].index;
+    const between = cLow.slice(betweenStart, betweenEnd);
     const negated = /\b(?:not|n['’]t|no\s+longer|never)\b/i.test(between);
+
+    // 1A) Ratio / multiple claims ("twice as much as", "half the price of", "3x the price of", "2 times")
+    let ratioTarget = null;
+    if (/\b(?:twice|double)(?:\s+as\s+much\s+as|\s+the\s+(?:price|cost)\s+of|\s+what|\s+more\s+than|\s+of|\s*$)|\b2\s*(?:x|times)\b/i.test(between)) {
+      ratioTarget = 2;
+    } else if (/\b(?:triple)(?:\s+the\s+(?:price|cost)\s+of|\s+as\s+much\s+as|\s+of|\s*$)|\b3\s*(?:x|times)\b/i.test(between)) {
+      ratioTarget = 3;
+    } else if (/\bhalf\s+(?:the\s+(?:price|cost)\s+of|as\s+much\s+as|of)\b|\b0\.5\s*(?:x|times)\b/i.test(between)) {
+      ratioTarget = 0.5;
+    } else if (/\b(?:a\s+|one[- ]?)quarter\s+(?:the\s+(?:price|cost)\s+of|of)\b|\b0\.25\s*(?:x|times)\b/i.test(between)) {
+      ratioTarget = 0.25;
+    } else {
+      const numTimes = between.match(/\b(\d+(?:\.\d+)?)\s*(?:x|times)\s+(?:as\s+much\s+as|the\s+(?:price|cost)\s+of|more\s+than|higher\s+than|of)?/i);
+      if (numTimes) {
+        const k = Number(numTimes[1]);
+        if (Number.isFinite(k) && k > 0) ratioTarget = k;
+      }
+    }
+    if (ratioTarget !== null) {
+      if (left.effectivePrice === null || right.effectivePrice === null || right.effectivePrice <= 0) {
+        return { failure: { ok: false, reason: 'unverified_comparison', entity: left.name, text: '' }, consumedRanges };
+      }
+      if (left.currency !== right.currency) {
+        return { failure: { ok: false, reason: 'currency_mismatch', entity: left.name, text: '' }, consumedRanges };
+      }
+      const actualRatio = left.effectivePrice / right.effectivePrice;
+      const tol = Math.max(0.05, 0.02 * ratioTarget);
+      const matchesRatio = Math.abs(actualRatio - ratioTarget) <= tol;
+      if (negated ? matchesRatio : !matchesRatio) {
+        return { failure: { ok: false, reason: 'price_ratio_mismatch', entity: left.name, text: '' }, consumedRanges };
+      }
+      return { failure: null, consumedRanges };
+    }
+
+    // 1B) Difference claims ("costs INR 300 less than", "INR 300 cheaper than", "is $50 more than")
+    const betweenRaw = String(clause || '').slice(betweenStart, betweenEnd);
+    const diffMentions = extractCurrencyMentions(betweenRaw);
+    const diffDirMatch = between.match(/\b(less|cheaper|lower|more|pricier|higher|more\s+expensive)\s+than\b/i);
+    if (diffMentions.length === 1 && diffDirMatch) {
+      const dm = diffMentions[0];
+      const absStart = betweenStart + dm.index;
+      consumedRanges.push([absStart, absStart + dm.raw.length]);
+      if (left.effectivePrice === null || right.effectivePrice === null) {
+        return { failure: { ok: false, reason: 'unverified_comparison', entity: left.name, text: '' }, consumedRanges };
+      }
+      if (left.currency !== right.currency) {
+        return { failure: { ok: false, reason: 'currency_mismatch', entity: left.name, text: '' }, consumedRanges };
+      }
+      if (dm.hasExplicitCurrency && dm.currency !== left.currency) {
+        return { failure: { ok: false, reason: 'currency_mismatch', entity: left.name, offendingPrice: dm.raw, text: '' }, consumedRanges };
+      }
+      const expectsLess = /^(?:less|cheaper|lower)$/i.test(diffDirMatch[1]);
+      const signedActual = expectsLess
+        ? (right.effectivePrice - left.effectivePrice)
+        : (left.effectivePrice - right.effectivePrice);
+      const okDiff = signedActual > 0 && Math.abs(signedActual - dm.amount) <= 0.01;
+      if (negated ? okDiff : !okDiff) {
+        return { failure: { ok: false, reason: 'price_difference_mismatch', entity: left.name, offendingPrice: dm.raw, text: '' }, consumedRanges };
+      }
+      return { failure: null, consumedRanges };
+    }
+
+    // 1C) Ordinal binary comparisons ("cheaper than", "more expensive than", "same price as")
+    let op = null;
     if (/\b(?:cheaper\s+than|less\s+expensive\s+than|costs?\s+less\s+than|priced?\s+lower\s+than|lower[- ]priced\s+than|lower\s+price\s+than|more\s+affordable\s+than|is\s+less\s+than|less\s+than)\b/i.test(between)) {
       op = negated ? '>=' : '<';
     } else if (/\b(?:more\s+expensive\s+than|pricier\s+than|costlier\s+than|costs?\s+more\s+than|priced?\s+higher\s+than|higher[- ]priced\s+than|higher\s+price\s+than|is\s+more\s+than|more\s+than)\b/i.test(between)) {
@@ -217,10 +287,10 @@ function validatePriceComparisons(clause, matchedWithPos, entities) {
 
     if (op) {
       if (left.effectivePrice === null || right.effectivePrice === null) {
-        return { ok: false, reason: 'unverified_comparison', entity: left.name, text: '' };
+        return { failure: { ok: false, reason: 'unverified_comparison', entity: left.name, text: '' }, consumedRanges };
       }
       if (left.currency !== right.currency) {
-        return { ok: false, reason: 'currency_mismatch', entity: left.name, text: '' };
+        return { failure: { ok: false, reason: 'currency_mismatch', entity: left.name, text: '' }, consumedRanges };
       }
       const lp = left.effectivePrice;
       const rp = right.effectivePrice;
@@ -232,7 +302,7 @@ function validatePriceComparisons(clause, matchedWithPos, entities) {
         (op === '=' && lp === rp) ||
         (op === '!=' && lp !== rp);
       if (!ok) {
-        return { ok: false, reason: 'price_comparison_mismatch', entity: left.name, text: '' };
+        return { failure: { ok: false, reason: 'price_comparison_mismatch', entity: left.name, text: '' }, consumedRanges };
       }
     }
   }
@@ -246,26 +316,26 @@ function validatePriceComparisons(clause, matchedWithPos, entities) {
       const negated = /\b(?:not|n['’]t|isn['’]t|never)\b[^.!?]{0,20}\b(?:the\s+cheapest|lowest[- ]priced|least\s+expensive|most\s+affordable|the\s+most\s+expensive|the\s+priciest|highest[- ]priced|the\s+costliest)\b/i.test(cLow);
       const currencies = new Set(entities.filter(e => e.effectivePrice !== null).map(e => e.currency));
       if (currencies.size > 1) {
-        return { ok: false, reason: 'currency_mismatch', entity: ent.name, text: '' };
+        return { failure: { ok: false, reason: 'currency_mismatch', entity: ent.name, text: '' }, consumedRanges };
       }
       const priced = entities.filter(e => e.effectivePrice !== null);
       if (ent.effectivePrice === null || priced.length < 2) {
-        return { ok: false, reason: 'unverified_comparison', entity: ent.name, text: '' };
+        return { failure: { ok: false, reason: 'unverified_comparison', entity: ent.name, text: '' }, consumedRanges };
       }
       const minP = Math.min(...priced.map(e => e.effectivePrice));
       const maxP = Math.max(...priced.map(e => e.effectivePrice));
       if (isCheapestClaim) {
         const holds = negated ? ent.effectivePrice > minP : ent.effectivePrice === minP;
-        if (!holds) return { ok: false, reason: 'price_comparison_mismatch', entity: ent.name, text: '' };
+        if (!holds) return { failure: { ok: false, reason: 'price_comparison_mismatch', entity: ent.name, text: '' }, consumedRanges };
       }
       if (isPriciestClaim) {
         const holds = negated ? ent.effectivePrice < maxP : ent.effectivePrice === maxP;
-        if (!holds) return { ok: false, reason: 'price_comparison_mismatch', entity: ent.name, text: '' };
+        if (!holds) return { failure: { ok: false, reason: 'price_comparison_mismatch', entity: ent.name, text: '' }, consumedRanges };
       }
     }
   }
 
-  return null;
+  return { failure: null, consumedRanges };
 }
 
 function isOriginalPriceContext(clauseLow) {
@@ -292,14 +362,15 @@ function splitIntoSentences(text) {
 function splitSentenceIntoClauses(sentence) {
   const s = String(sentence || '').trim();
   const hasCollective = /\b(?:both|neither|none|each|all|every|apiece|per\s+item)\b/i.test(s);
+  const hasContrast = /\b(?:but|however|yet|although|though|while|whereas|vs\.?|versus)\b|;/i.test(s);
+  // Split at contrastive discourse markers ("Orbit is available but Nova is sold out"),
+  // semicolons, and entity-leading comma boundaries, keeping true collective clauses together
+  // ("Neither Nova Lamp nor Orbit Lamp is in stock.", "Nova and Orbit both cost ₹499.").
   const splitParts = s
-    .split(/,\s+(?=and\s+(?:both|neither|none|each|all|every)\b|[A-Z])|\s+(?:and|while|whereas|vs\.?|versus)\s+|;\s*/i)
+    .split(/,\s+(?=(?:and\s+)?(?:both|neither|none|each|all|every)\b|but\b|however\b|yet\b|although\b|though\b|while\b|whereas\b|[A-Z])|\s+(?:but|however|yet|although|though|while|whereas|vs\.?|versus)\s+|;\s*|\s+and\s+/i)
     .map(c => c.trim())
     .filter(Boolean);
-  // Keep collective pricing/stock sentences together ("Nova and Orbit both cost $499",
-  // "Neither Nova Lamp nor Orbit Lamp is in stock.") while STILL splitting trailing collective
-  // statements ("Nova costs $799 and Orbit costs $499, and both are in stock.")!
-  if (hasCollective && !/,\s+and\s+(?:both|neither|none|each|all|every)\b/i.test(s)) {
+  if (hasCollective && !hasContrast && !/,\s+and\s+(?:both|neither|none|each|all|every)\b/i.test(s)) {
     return [s];
   }
   return splitParts.length ? splitParts : [s];
@@ -541,22 +612,27 @@ function validateModelResponse(text, context = {}) {
         const cLow = clause.toLowerCase();
         const explicitMatches = findMatchingEntitiesWithPos(cLow, entities);
         const explicitEntities = explicitMatches.map(x => x.ent);
-        // 0. Deterministic evidence-backed price comparisons (binary & superlative)
-        const cmpFail = validatePriceComparisons(clause, explicitMatches, entities);
-        if (cmpFail) return cmpFail;
+        // 0. Deterministic evidence-backed price comparisons (ratios, differences, binary & superlative)
+        const cmpResult = validatePriceComparisons(clause, explicitMatches, entities);
+        if (cmpResult.failure) return cmpResult.failure;
+        const consumedRanges = cmpResult.consumedRanges || [];
 
         // Inherit previous entity for pronouns ("It is in stock.") OR subjectless continuation
         // clauses in the same sentence ("Nova costs $799 and is currently out of stock.").
         const isContinuation = cIdx > 0 && /^(?:is|are|costs?|priced|currently|now|still|sold\s+out|out\s+of\s+stock|in\s+stock|on\s+hand|available|unavailable|not\s+available|not\s+in\s+stock|can\s+be\s+ordered|cannot\s+be\s+ordered)\b/i.test(cLow);
         const pronounRef = explicitEntities.length === 0 && lastEntity && /\b(it|this|that|the\s+item|the\s+product)\b/i.test(cLow);
-        const collectivePronounRef = explicitEntities.length === 0 && entities.length >= 2 && /\b(both|neither|none|all|every|each)\b/i.test(cLow) && !/\b(?:all\s+(?:day|week|year|orders?|items?\s+ship|major|credit|payments?)|both\s+(?:ways|options?|sides?))\b/i.test(cLow);
+        const isEitherOffer = /\beither\b/i.test(cLow) && !/\beither\b[^.!?]{0,30}\bor\b/i.test(cLow);
+        const collectivePronounRef = explicitEntities.length === 0 && entities.length >= 2 && (/\b(both|neither|none|all|every|each)\b/i.test(cLow) || isEitherOffer) && !/\b(?:all\s+(?:day|week|year|orders?|items?\s+ship|major|credit|payments?)|both\s+(?:ways|options?|sides?))\b/i.test(cLow);
         const activeEntities = explicitEntities.length > 0
           ? explicitEntities
           : (collectivePronounRef ? entities : ((pronounRef || (isContinuation && lastEntity)) ? [lastEntity] : []));
         if (explicitEntities.length === 1) lastEntity = explicitEntities[0];
 
         // 1. Price & currency validation across ALL active entities in this clause
-        const mentions = extractCurrencyMentions(clause);
+        // (Skip numeric spans already validated as price differences like "INR 300 less than"!)
+        const mentions = extractCurrencyMentions(clause).filter(m =>
+          !consumedRanges.some(([a, b]) => m.index >= a && m.index < b)
+        );
         if (mentions.length > 0) {
           const allowOriginal = isOriginalPriceContext(cLow);
           if (activeEntities.length > 0) {

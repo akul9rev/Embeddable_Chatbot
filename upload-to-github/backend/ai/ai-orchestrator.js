@@ -38,6 +38,7 @@ const {
 const EXACT_DETERMINISTIC_INTENTS = new Set([
   'orders',
   'orders_auth_required',
+  'aggregation',
   'product',
   'product_price',
   'product_not_found',

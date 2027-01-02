@@ -11,6 +11,53 @@ const { extractProductTypeTokens } = require('../connectors/json-connector');
 
 const VALID_SORT_MODES = new Set(['price_asc', 'price_desc', 'rating_desc', 'battery_desc', null]);
 
+/**
+ * Extracts explicit database-side aggregation intent (SUM / AVG / MIN / MAX)
+ * without hijacking multi-item purchase quotes ("total for 2 Desk Fans and 1 Table Fan")
+ * or simple product-count / cheapest-item queries.
+ */
+function extractAggregationIntent(rawText, entities) {
+  if (!rawText || entities.purchaseQuantity != null || (Array.isArray(entities.purchaseItems) && entities.purchaseItems.length > 0)) {
+    return { aggregateOp: null, aggregateTargetHint: null };
+  }
+  const s = String(rawText).toLowerCase().trim();
+  // Explicit field/column aggregation phrases
+  const sumRe = /\b(?:what(?:'s|\s+is)\s+(?:the\s+)?|calculate\s+(?:the\s+)?|show\s+(?:the\s+)?|give\s+(?:me\s+)?(?:the\s+)?)?(?:total|sum(?:\s+of)?|combined)\s+([a-z_][a-z0-9_]{1,40})(?:\s+value)?\b|\bhow\s+many\s+(units?|total_units|items?|stock|pieces)\s+(?:do\s+you\s+have\s+)?in\s+total\b/i;
+  const avgRe = /\b(?:average|avg|mean)(?:\s+of)?\s+([a-z_][a-z0-9_]{1,40})\b/i;
+  const minRe = /\b(?:minimum|min)(?:\s+of)?\s+([a-z_][a-z0-9_]{1,40})\b/i;
+  const maxRe = /\b(?:maximum|max)(?:\s+of)?\s+([a-z_][a-z0-9_]{1,40})\b/i;
+
+  const rejectTarget = /^(?:for|order|orders|products?|items?|catalog(?:ue)?|results?|matching|available|in|the|my|our|of|to|with|under|above|please|this|that)$/i;
+  const normalizeHint = raw => {
+    const h = String(raw || '').toLowerCase().trim();
+    if (!h || rejectTarget.test(h)) return null;
+    if (/^(?:prices?|selling_price|mrp)$/.test(h)) return 'price';
+    if (/^(?:costs?|unit_cost)$/.test(h)) return 'cost';
+    if (/^(?:inventory|stocks?|qty|quantity|units?|total_units|pieces?)$/.test(h)) return h === 'total_units' ? 'total_units' : 'stock';
+    if (/^(?:ratings?|stars?)$/.test(h)) return 'rating';
+    return h;
+  };
+
+  let m;
+  if ((m = s.match(sumRe))) {
+    const hint = normalizeHint(m[1] || m[2]);
+    if (hint) return { aggregateOp: 'sum', aggregateTargetHint: hint };
+  }
+  if ((m = s.match(avgRe))) {
+    const hint = normalizeHint(m[1]);
+    if (hint) return { aggregateOp: 'avg', aggregateTargetHint: hint };
+  }
+  if ((m = s.match(minRe))) {
+    const hint = normalizeHint(m[1]);
+    if (hint) return { aggregateOp: 'min', aggregateTargetHint: hint };
+  }
+  if ((m = s.match(maxRe))) {
+    const hint = normalizeHint(m[1]);
+    if (hint) return { aggregateOp: 'max', aggregateTargetHint: hint };
+  }
+  return { aggregateOp: null, aggregateTargetHint: null };
+}
+
 function buildQueryPlan(message, prevState = null, options = {}) {
   const entities = extractEntities(message);
   const classified = classifyIntent(message, { entities });
@@ -117,6 +164,8 @@ function buildQueryPlan(message, prevState = null, options = {}) {
   const filterExpr = entities.filterExpr
     || (isFollowUp && !isCategorySwitch && entities.minPrice === null && entities.maxPrice === null ? (prevState.filterExpr || null) : null);
 
+  const { aggregateOp, aggregateTargetHint } = extractAggregationIntent(message, entities);
+
   return {
     intent: classified.intent,
     intentConfidence: classified.confidence,
@@ -125,6 +174,8 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     isFollowUp,
     isAmbiguousRef: entities.isAmbiguousRef,
     asksCount: entities.asksCount,
+    aggregateOp,
+    aggregateTargetHint,
     asksRemainingStock: Boolean(entities.asksRemainingStock),
     asksCompare: entities.asksCompare,
     asksComparative: Boolean(entities.asksComparative),

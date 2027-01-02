@@ -31,7 +31,8 @@ const {
   composeCountReply,
   composeAttributeCheckReply,
   composeComparisonReply,
-  composeClarificationReply
+  composeClarificationReply,
+  composeAggregationReply
 } = require('../intelligence/response-composer');
 
 /**
@@ -1679,6 +1680,124 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           freshnessStatus: unavail.length ? 'stale_backup' : 'current'
         }
       };
+    }
+  }
+
+  // 4b. Live database-side aggregation (SUM / AVG / MIN / MAX) through authorized connectors
+  // Executes directly on connectors declaring `aggregate: true` and surfaces incomplete-data
+  // warnings and mixed-currency refusals faithfully via composeAggregationReply()!
+  if (plan.aggregateOp) {
+    const aggCandidates = connectors.filter(c => c.enabled !== false && typeof c.getCapabilities === 'function' && c.getCapabilities().aggregate === true);
+    if (aggCandidates.length > 0) {
+      const pickTargetField = conn => {
+        const hint = String(plan.aggregateTargetHint || '').toLowerCase();
+        const allowed = Array.isArray(conn.allowedFields) ? conn.allowedFields : [];
+        const exact = allowed.find(f => f.toLowerCase() === hint);
+        if (exact) return exact;
+        if (hint === 'stock' || hint === 'total_units' || hint === 'units' || hint === 'inventory') {
+          if (conn.stockColumn && allowed.includes(conn.stockColumn)) return conn.stockColumn;
+          const qMatch = allowed.find(f => /^(?:total_units|stock|qty|quantity|inventory|units)$/i.test(f));
+          if (qMatch) return qMatch;
+        }
+        if (hint === 'cost') {
+          const cMatch = allowed.find(f => /cost/i.test(f));
+          if (cMatch) return cMatch;
+        }
+        if (hint === 'rating') {
+          if (conn.ratingColumn && allowed.includes(conn.ratingColumn)) return conn.ratingColumn;
+          const rMatch = allowed.find(f => /rating/i.test(f));
+          if (rMatch) return rMatch;
+        }
+        if (hint === 'price' && conn.priceColumn && allowed.includes(conn.priceColumn)) {
+          return conn.priceColumn;
+        }
+        return null;
+      };
+
+      const aggConn = aggCandidates
+        .sort((a, b) => (Number(b.priority) || 0) - (Number(a.priority) || 0))
+        .find(c => Boolean(pickTargetField(c)));
+
+      if (aggConn) {
+        const targetField = pickTargetField(aggConn);
+        // Never bypass customer authorization on private connectors!
+        if (aggConn.requiresCustomerAuth && !context.verifiedCustomerId) {
+          return {
+            handled: true,
+            answer: 'To calculate that total for your account, please sign in or verify your identity first.',
+            cards: [],
+            toolUsed: aggConn.id,
+            records: [],
+            sources: [{ label: aggConn.name, type: aggConn.type }],
+            matched: true,
+            isSensitive: true,
+            intent: 'orders_auth_required'
+          };
+        }
+
+        // Preserve category / in-stock / text scoping ONLY when actually expressed
+        const aggParams = {
+          op: plan.aggregateOp,
+          field: targetField,
+          category: plan.category && aggConn.categoryColumn ? plan.category : undefined,
+          inStockOnly: plan.inStockOnly && aggConn.stockColumn ? true : undefined,
+          currency: plan.currencyExplicit ? plan.currency : undefined
+        };
+        try {
+          const agg = await aggConn.aggregate(aggParams, context);
+          if (!agg.ok) {
+            return {
+              handled: true,
+              answer: agg.error || 'I could not complete that calculation for your account right now.',
+              cards: [],
+              toolUsed: aggConn.id,
+              records: [],
+              sources: [{ label: aggConn.name, type: aggConn.type }],
+              aggregation: agg,
+              matched: true,
+              intent: 'aggregation'
+            };
+          }
+          const isQty = agg.semanticType === 'quantity';
+          const answer = composeAggregationReply(agg, {
+            unit: isQty ? 'units' : undefined,
+            label: targetField
+          });
+          return {
+            handled: true,
+            answer,
+            cards: [],
+            toolUsed: aggConn.id,
+            records: [],
+            sources: [{ label: aggConn.name, type: aggConn.type }],
+            aggregation: agg,
+            matched: true,
+            intent: 'aggregation',
+            nextQueryState: {
+              capability: aggConn.capability,
+              connectorId: aggConn.id,
+              lastRecords: [],
+              selectedProduct: null
+            }
+          };
+        } catch (err) {
+          if (err && (err.code === 'MIXED_CURRENCY_AGGREGATION' || err.code === 'MIXED_CURRENCY_COMPARISON')) {
+            const curList = Array.isArray(err.currencies) && err.currencies.length ? ` (${err.currencies.join(', ')})` : '';
+            return {
+              handled: true,
+              answer: `I cannot calculate a single combined ${plan.aggregateOp} for **${targetField}** because matching records use different currencies${curList} and automatic currency conversion is not configured. Please specify a currency (for example, INR or USD).`,
+              cards: [],
+              toolUsed: aggConn.id,
+              records: [],
+              sources: [{ label: aggConn.name, type: aggConn.type }],
+              aggregation: { ok: false, code: err.code, currencies: err.currencies || [] },
+              matched: true,
+              intent: 'aggregation'
+            };
+          }
+          throw err;
+        }
+      }
     }
   }
 

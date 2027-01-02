@@ -19,6 +19,15 @@
 3. **Security & Privacy Enforcement**
    - Preserves all v18–v21 security fixes: `_`-prefixed internal key stripping, `apiKeyEnv` / `connectionStringEnv` allowlists, `authHeader` validation, `data/store/` & symlink blocking in `resolveSafeLocalPath()`, `superadmin`-only `filePath` / direct `connectionString`, Host header validation + `Vary: Host` on `/embed.js` & `/embed-frame`, per-IP failed admin auth lockout (`429`), webhook/email SSRF checks, strict 2-part HMAC token validation, `sanitizeUrl()` on `privacyPolicyUrl`, and `X-Frame-Options: SAMEORIGIN` outside `/embed-frame`.
 
+## v4.6 Architectural Stabilization Pass (from `d4d9424` audit)
+
+- **Production aggregation call path (`query-planner.js`, `tool-router.js`, `ai-orchestrator.js`):** Wired `Visitor question → extractAggregationIntent() → authorized connector.aggregate() → completeness check → composeAggregationReply() → POST /api/chat & POST /api/chat/stream`. Added `'aggregation'` to `EXACT_DETERMINISTIC_INTENTS` so exact totals and incomplete-data warnings are never rewritten by cloud LLMs.
+- **Field-specific currency resolution (`sqlite-connector.js`):** Resolved currency from the actual aggregated field (`currencyColumns[field]` or `price`'s `currencyColumn` only for `price`, else embedded currency inside that field). `SUM(cost)` across mixed `USD`/`INR` costs rejects loudly even when `price` is all `INR`.
+- **Semantic field classification (`backend/understanding/field-types.js`):** Explicit hierarchy (`fieldTypes`/role mappings → schema hints → conservative inference). Ambiguous names (`total_units`, `amount_in_stock`, bare `total`/`amount`) never default to `money`.
+- **Database filter order (`sqlite-connector.js`):** Applies `customerId`, `sku`, `category`, `inStockOnly`, `query`, and `currency` BEFORE checking currency compatibility for price filters/sorts.
+- **Structured math & contrastive multi-entity validation (`response-validator.js`):** Validates price ratios (`twice`/`half`/`Nx`), price differences (`INR 300 less than`), disjunctive `"either"` offers, and contrastive clauses (`but`/`however`/`yet`/`whereas`/`while`/`;`) in both entity orders.
+- **Integration suite:** Added `test/v46-architectural-stabilization.test.js` covering real SQLite fixtures, mocked cloud provider bypass, and both standard & SSE streaming HTTP endpoints.
+
 ## v4.5 Correctness Stabilization Pass (from `3950949` audit)
 
 - **Response validation (`backend/ai/response-validator.js`):** Added deterministic evidence-backed binary & superlative price comparison validation (`cheaper than`, `more expensive than`, `costs less/more than`, `same price as`, `cheapest`, `most expensive`, plus negated forms and cross-currency rejection) and structured availability/ordering polarity extraction (`on hand`, `can be ordered`, `available to order/buy`, `ready to ship`, `ships today`, `neither`/`none` negative quantifiers).
