@@ -439,20 +439,20 @@ function extractTypedNumericAttributes(text) {
     deliveryDays: null
   };
 
-  // Stock quantity constraints (unified comparator table including "fewer than"!)
+  // Stock quantity constraints (unified comparator table including "fewer than", "at or above/below", "N or more/fewer")
   const stockNoun = '(?:units?|items?|pcs|pieces?)';
   const stockState = '(?:left|remaining|in\\s+stock|available)';
-  const stockMinMatch = s.match(new RegExp(`(?:(more\\s+than|over|greater\\s+than|above|>)|(at\\s+least|min(?:imum)?|>=))\\s*(\\d+)\\s*(?:${stockNoun}(?:\\s+${stockState})?|${stockState})\\b|\\b(\\d+)\\+\\s*(?:${stockNoun}\\s*)?${stockState}\\b`, 'i'));
+  const stockMinMatch = s.match(new RegExp(`(?:(more\\s+than|over|greater\\s+than|above|>)|(at\\s+least|at\\s+or\\s+above|at\\s+or\\s+over|more\\s+than\\s+or\\s+equal\\s+to|greater\\s+than\\s+or\\s+equal\\s+to|no\\s+less\\s+than|not\\s+less\\s+than|min(?:imum)?|>=))\\s*(\\d+)\\s*(?:${stockNoun}(?:\\s+${stockState})?|${stockState})\\b|\\b(\\d+)\\+\\s*(?:${stockNoun}\\s*)?${stockState}\\b|\\b(\\d+)\\s+or\\s+(?:more|higher|above|over)\\s+${stockNoun}(?:\\s+${stockState})?\\b`, 'i'));
   if (stockMinMatch) {
-    const val = Number(stockMinMatch[3] || stockMinMatch[4]);
+    const val = Number(stockMinMatch[3] || stockMinMatch[4] || stockMinMatch[5]);
     if (Number.isFinite(val)) {
       out.minStock = val;
       out.minStockInclusive = !stockMinMatch[1];
     }
   }
-  const stockMaxMatch = s.match(new RegExp(`(?:(fewer\\s+than|less\\s+than|under|below|<)|(at\\s+most|no\\s+more\\s+than|not\\s+more\\s+than|max(?:imum)?|up\\s+to|<=))\\s*(\\d+)\\s*(?:${stockNoun}(?:\\s+${stockState})?|${stockState})\\b`, 'i'));
+  const stockMaxMatch = s.match(new RegExp(`(?:(fewer\\s+than|less\\s+than|under|below|<)|(at\\s+most|at\\s+or\\s+below|at\\s+or\\s+under|less\\s+than\\s+or\\s+equal\\s+to|no\\s+more\\s+than|not\\s+more\\s+than|max(?:imum)?|up\\s+to|<=))\\s*(\\d+)\\s*(?:${stockNoun}(?:\\s+${stockState})?|${stockState})\\b|\\b(\\d+)\\s+or\\s+(?:fewer|less|lower|below|under)\\s+${stockNoun}(?:\\s+${stockState})?\\b`, 'i'));
   if (stockMaxMatch) {
-    const val = Number(stockMaxMatch[3]);
+    const val = Number(stockMaxMatch[3] || stockMaxMatch[4]);
     if (Number.isFinite(val)) {
       out.maxStock = val;
       out.maxStockInclusive = !stockMaxMatch[1];
@@ -594,9 +594,9 @@ function extractPriceBounds(text) {
 
   const NON_PRICE_UNIT_RE = '(?!\\s*(?:gb|tb|mb|mah|hrs?|hours?|days?|nights?|years?|months?|cm|mm|inch(?:es)?|kg|ml|hz|fps|%|percent|units?|items?|pcs|pieces?|left|remaining|in\\s+stock|stars?|rating|people|guests?|persons?|seats?)\\b)';
 
-  // Negated upper bounds FIRST (so "no more than 600" / "not over 600" / "600 or less" NEVER flip into minPrice!)
+  // Negated & inclusive upper bounds FIRST (so "at or below 199" / "no more than 600" NEVER fall into strict `<`!)
   if (maxPrice === null) {
-    const negatedMax = s.match(new RegExp(`(?:no\\s+more\\s+than|not\\s+more\\s+than|not\\s+over|not\\s+above|no\\s+higher\\s+than|doesn'?t\\s+exceed|cannot\\s+exceed)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
+    const negatedMax = s.match(new RegExp(`(?:at\\s+or\\s+below|at\\s+or\\s+under|less\\s+than\\s+or\\s+equal\\s+to|equal\\s+to\\s+or\\s+less\\s+than|no\\s+more\\s+than|not\\s+more\\s+than|not\\s+over|not\\s+above|no\\s+higher\\s+than|doesn'?t\\s+exceed|cannot\\s+exceed)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
     if (negatedMax) {
       maxPrice = normalizeNumberToken(negatedMax[1], negatedMax[2]);
       maxPriceInclusive = true;
@@ -614,7 +614,7 @@ function extractPriceBounds(text) {
 
   // Strictly below / under / less than / cheaper than -> exclusive (<)
   if (maxPrice === null) {
-    const strictUnder = s.match(new RegExp(`(?<!\\bnot\\s+)(?<!\\bno\\s+)(?:under|below|less\\s+than|cheaper\\s+than|se\\s+kam)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
+    const strictUnder = s.match(new RegExp(`(?<!\\bnot\\s+)(?<!\\bno\\s+)(?<!\\bor\\s+)(?:under|below|less\\s+than|cheaper\\s+than|se\\s+kam)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
     if (strictUnder) {
       maxPrice = normalizeNumberToken(strictUnder[1], strictUnder[2]);
       maxPriceInclusive = false;
@@ -639,9 +639,9 @@ function extractPriceBounds(text) {
     }
   }
 
-  // Negated lower bounds ("no less than 500", "not under 500") & suffix lower bounds ("500 or more")
+  // Inclusive & negated lower bounds ("at or above 500", "no less than 500", "not under 500") & suffix lower bounds ("500 or more")
   if (minPrice === null) {
-    const negatedMin = s.match(new RegExp(`(?:no\\s+less\\s+than|not\\s+less\\s+than|not\\s+under|not\\s+below)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
+    const negatedMin = s.match(new RegExp(`(?:at\\s+or\\s+above|at\\s+or\\s+over|more\\s+than\\s+or\\s+equal\\s+to|greater\\s+than\\s+or\\s+equal\\s+to|equal\\s+to\\s+or\\s+(?:more|greater)\\s+than|no\\s+less\\s+than|not\\s+less\\s+than|not\\s+under|not\\s+below)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
     if (negatedMin) {
       minPrice = normalizeNumberToken(negatedMin[1], negatedMin[2]);
       minPriceInclusive = true;
@@ -659,10 +659,10 @@ function extractPriceBounds(text) {
   // Inclusive at least / min / minimum / starting from -> inclusive (>=)
   // Guard with negative lookbehind so "no more than" / "not more than" / "not over" NEVER match here!
   if (minPrice === null) {
-    const above = s.match(new RegExp(`(?<!\\bno\\s+)(?<!\\bnot\\s+)(?:above|over|more\\s+than|at\\s+least|min(?:imum)?|starting\\s+from|greater\\s+than|se\\s+zyada|se\\s+upar)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
+    const above = s.match(new RegExp(`(?<!\\bno\\s+)(?<!\\bnot\\s+)(?<!\\bor\\s+)(?:above|over|more\\s+than|at\\s+least|min(?:imum)?|starting\\s+from|greater\\s+than|se\\s+zyada|se\\s+upar)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
     if (above) {
       minPrice = normalizeNumberToken(above[1], above[2]);
-      minPriceInclusive = /(?:at\s+least|min(?:imum)?|starting\s+from)/i.test(above[0]);
+      minPriceInclusive = /(?:at\\s+least|min(?:imum)?|starting\\s+from)/i.test(above[0]);
     }
   }
 

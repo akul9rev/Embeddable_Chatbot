@@ -165,7 +165,7 @@ describe('Unfamiliar multi-domain HTTP scenarios (Furniture, Books, Local Servic
       await reqJson(baseUrl, 'POST', '/api/admin/configs', { id: tc, businessName: 'TimberCraft Furniture' }, hdr);
       const tcImp = await reqJson(baseUrl, 'POST', '/api/understanding/spreadsheet', {
         configId: tc, sourceName: 'Furniture Sheet', saveAsConnector: true,
-        csvText: `Product name,Selling price,Stock\nOak Swatch,0,50\nCedar Bench,,3\nWalnut Table,₹18,999,0\n`
+        csvText: `Product name,Selling price,Stock\nOak Swatch,0,50\nCedar Bench,,3\nWalnut Table,"₹18,999",0\n`
       }, hdr);
       createdConns.push(tcImp.json.savedConnector.id);
 

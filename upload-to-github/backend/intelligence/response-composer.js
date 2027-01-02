@@ -154,8 +154,8 @@ function composeEmptyReply(plan, intentLabel = 'items') {
     const condTxt = plan.filterExpr.conditions.map(c => `${c.operator} ${formatMoney(c.value, c.currency || cur)}`).join(' or ');
     constraints.push(`with price ${condTxt}`);
   } else if (plan.minPrice != null && plan.maxPrice != null) constraints.push(`between ${formatMoney(plan.minPrice, cur)} and ${formatMoney(plan.maxPrice, cur)}`);
-  else if (plan.maxPrice != null) constraints.push(`under ${formatMoney(plan.maxPrice, cur)}`);
-  else if (plan.minPrice != null) constraints.push(`above ${formatMoney(plan.minPrice, cur)}`);
+  else if (plan.maxPrice != null) constraints.push(`${plan.maxPriceInclusive === false ? 'under' : 'at or below'} ${formatMoney(plan.maxPrice, cur)}`);
+  else if (plan.minPrice != null) constraints.push(`${plan.minPriceInclusive === false ? 'above' : 'at or above'} ${formatMoney(plan.minPrice, cur)}`);
   if (plan.minStock != null) constraints.push(`with at least ${plan.minStock} unit${plan.minStock === 1 ? '' : 's'} in stock`);
   if (plan.availabilityStatus === 'out_of_stock') constraints.push('currently out of stock');
   else if (plan.availabilityStatus === 'preorder') constraints.push('on preorder');
@@ -348,9 +348,11 @@ function composeRecordsReply(records = [], plan, options = {}) {
   if (plan.category) intro.push(plan.category);
   const label = intro.length ? intro.join(' ') : (plan.capability === 'menu' ? 'menu options' : 'options');
   const displayCur = records[0]?.currency || plan.currency || 'INR';
-  const budgetNote = plan.maxPrice != null
-    ? ` under ${formatMoney(plan.maxPrice, displayCur)}`
-    : (plan.minPrice != null ? ` above ${formatMoney(plan.minPrice, displayCur)}` : '');
+  const budgetNote = (plan.minPrice != null && plan.maxPrice != null)
+    ? ` priced between ${formatMoney(plan.minPrice, displayCur)} and ${formatMoney(plan.maxPrice, displayCur)}`
+    : (plan.maxPrice != null
+        ? ` ${plan.maxPriceInclusive === false ? 'under' : 'at or below'} ${formatMoney(plan.maxPrice, displayCur)}`
+        : (plan.minPrice != null ? ` ${plan.minPriceInclusive === false ? 'above' : 'at or above'} ${formatMoney(plan.minPrice, displayCur)}` : ''));
 
   const availNote = plan.availabilityStatus === 'out_of_stock'
     ? 'out-of-stock '
@@ -382,27 +384,27 @@ function composeAggregationReply(agg, options = {}) {
   const warnings = Array.isArray(options.notes) && options.notes.length
     ? `\n\nNote: ${options.notes.join(' ')}`
     : '';
+  const opLabel = op === 'sum_product'
+    ? (options.valuationLabel || 'total inventory value')
+    : (op === 'sum' ? 'total' : (op === 'avg' ? 'average' : (op === 'min' ? 'minimum' : (op === 'max' ? 'maximum' : 'count'))));
   if (agg.value === null || agg.value === undefined) {
     if (agg.incomplete) {
       const reasons = [];
       if (agg.missingCount > 0) reasons.push(`${agg.missingCount} missing`);
-      if (agg.invalidCount > 0) reasons.push(`${agg.invalidCount} invalid/ambiguous or unparseable`);
-      return `I cannot calculate a reliable ${op} for **${field}**${scopeSuffix} because all matching records were excluded (${reasons.join(' and ') || `${agg.excludedCount || 0} excluded`}).${warnings}`;
+      if (agg.invalidCount > 0) reasons.push(`${agg.invalidCount} invalid or unreadable`);
+      return `I can't calculate a reliable ${opLabel} for **${field}**${scopeSuffix} because all matching records had incomplete values (${reasons.join(' and ') || `${agg.excludedCount || 0} excluded`}).${warnings}`;
     }
-    return `I couldn't find any matching records for **${field}**${scopeSuffix}.${warnings}`;
+    return `I couldn't find any matching records to calculate the ${opLabel} for **${field}**${scopeSuffix}.${warnings}`;
   }
   const formattedVal = isMonetary ? formatMoney(agg.value, agg.currency) : String(agg.value);
   const unitSuffix = !isMonetary && options.unit ? ` ${options.unit}` : '';
-  const opLabel = op === 'sum_product'
-    ? (options.valuationLabel || 'total inventory value')
-    : (op === 'sum' ? 'total' : (op === 'avg' ? 'average' : (op === 'min' ? 'minimum' : (op === 'max' ? 'maximum' : 'count'))));
   const heading = op === 'sum_product'
     ? `**${opLabel}**`
     : (scopeSuffix ? `${opLabel} **${field}**` : `${opLabel} for **${field}**`);
   if (agg.incomplete) {
     const reasons = [];
     if (agg.missingCount > 0) reasons.push(`${agg.missingCount} missing`);
-    if (agg.invalidCount > 0) reasons.push(`${agg.invalidCount} invalid/ambiguous or unparseable`);
+    if (agg.invalidCount > 0) reasons.push(`${agg.invalidCount} invalid or unreadable`);
     const detail = reasons.length ? reasons.join(' and ') : `${agg.excludedCount || agg.excludedUnparseableCount || 0} excluded`;
     return `Partial ${heading}${scopeSuffix}: **${formattedVal}${unitSuffix}** — **incomplete calculation** (${detail} record(s) excluded, so this is not a complete ${op === 'sum_product' ? 'value' : opLabel}).${warnings}`;
   }

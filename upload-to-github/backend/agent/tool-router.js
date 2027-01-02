@@ -11,6 +11,12 @@
 const { extractPriceBounds, extractDietary, extractCategory, extractExcludeCategories, extractSortAndLimit, extractOrderId, extractDateHint, extractQuotationOps } = require('../intelligence/entity-extractor');
 const { isFollowUpRefinement } = require('../intelligence/intent-classifier');
 const { buildQueryPlan, toConnectorParams } = require('../intelligence/query-planner');
+const {
+  resolveEntitiesAcrossQuestion,
+  classifyInterpretation,
+  humanOpLabel,
+  humanFilterLabel
+} = require('../intelligence/scope-resolver');
 const { resolveReferencedProduct, MAX_QUOTATION_ITEMS } = require('../intelligence/conversation-state');
 const {
   filterRecords,
@@ -1696,12 +1702,21 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     }
   }
 
-  // 4b. Live database-side aggregation (SUM / AVG / MIN / MAX / SUM_PRODUCT) through authorized connectors
-  // Reuses `toConnectorParams(plan)` so NO requested constraint is ever dropped or silently broadened!
-  // Distinguishes 5 scope states: `none`, `resolved`, `unresolved`, `zero_match`, `unsupported` (plus `clarification`).
+  // 4b. Live database-side aggregation (SUM / AVG / MIN / MAX / SUM_PRODUCT)
+  // Architectural guarantee (v4.8):
+  //   1. Entity recognition runs FIRST across the FULL normalized question (word-order-independent,
+  //      longest-match, bounded indexed lookup — zero full-table loads!).
+  //   2. Matched entity spans are MASKED before attribute/constraint extraction so
+  //      "Bolt Pack XL" never emits `size: 'XL'` and "Salt and Pepper" is never split on `and`.
+  //   3. One of 7 explicit interpretation states is assigned:
+  //      explicit_global | resolved_entities | unresolved_entities | ambiguous_entities |
+  //      unsupported_constraint | zero_matching_records | incomplete_interpretation.
+  //   4. Unresolved or incomplete questions NEVER broaden into database-wide queries!
+  //   5. Visitor-facing answers use plain, friendly language (no internal codes/column names/engine names).
   if (plan.aggregateOp) {
     const aggCandidates = connectors.filter(c => c.enabled !== false && typeof c.getCapabilities === 'function' && c.getCapabilities().aggregate === true);
     if (aggCandidates.length > 0) {
+      const opWord = humanOpLabel(plan.aggregateOp);
       const pickTargetField = (conn, hintRaw) => {
         const hint = String(hintRaw || '').toLowerCase();
         const allowed = Array.isArray(conn.allowedFields) ? conn.allowedFields : [];
@@ -1741,13 +1756,15 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
       if (!aggConn) {
         return {
           handled: true,
-          answer: `I cannot calculate the requested ${plan.aggregateOp} for **${plan.aggregateTargetHint || 'that field'}** because no authorized connected data source exposes the required field.`,
+          answer: `I can't calculate the requested ${opWord} because this catalog doesn't provide that information.`,
           cards: [],
           toolUsed: sortedAggCandidates[0].id,
           records: [],
           sources: [{ label: sortedAggCandidates[0].name, type: sortedAggCandidates[0].type }],
+          interpretationState: 'unsupported_constraint',
           scopeStatus: 'unsupported',
           resolvedEntities: [],
+          unresolvedText: '',
           appliedFilters: {},
           aggregation: { ok: false, code: 'UNSUPPORTED_OPERATION', field: plan.aggregateTargetHint },
           matched: true,
@@ -1757,6 +1774,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
 
       const targetField = pickTargetField(aggConn, plan.aggregateTargetHint);
       const weightField = isSumProduct ? pickTargetField(aggConn, plan.aggregateWeightHint || 'stock') : null;
+      const friendlyField = /^total_units|on_hand|qty|quantity|stock$/i.test(targetField) ? 'stock' : targetField;
 
       // Never bypass customer authorization on private connectors!
       if (aggConn.requiresCustomerAuth && !context.verifiedCustomerId) {
@@ -1767,6 +1785,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           toolUsed: aggConn.id,
           records: [],
           sources: [{ label: aggConn.name, type: aggConn.type }],
+          interpretationState: 'unsupported_constraint',
           scopeStatus: 'unsupported',
           matched: true,
           isSensitive: true,
@@ -1774,267 +1793,267 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         };
       }
 
-      // Ambiguous "inventory value" when BOTH retail price and acquisition cost exist
-      if (isSumProduct && plan.aggregateValuationAmbiguous) {
-        const allowed = Array.isArray(aggConn.allowedFields) ? aggConn.allowedFields : [];
-        const hasPriceCol = Boolean(aggConn.priceColumn && allowed.includes(aggConn.priceColumn));
-        const costCol = allowed.find(f => /cost/i.test(f) && f !== aggConn.priceColumn);
-        if (hasPriceCol && costCol) {
+      // STEP 1: Word-order-independent longest-match entity recognition across the FULL question!
+      const entityRes = await resolveEntitiesAcrossQuestion(plan.normalized, aggConn, context);
+      if (entityRes.error) {
+        return {
+          handled: true,
+          answer: 'I couldn\'t check the catalog right now to confirm which product you mean. Please try again in a moment.',
+          cards: [],
+          toolUsed: aggConn.id,
+          records: [],
+          sources: [{ label: aggConn.name, type: aggConn.type }],
+          interpretationState: 'incomplete_interpretation',
+          scopeStatus: 'unsupported',
+          resolvedEntities: [],
+          unresolvedText: '',
+          appliedFilters: {},
+          technicalError: entityRes.error,
+          matched: true,
+          intent: 'aggregation'
+        };
+      }
+
+      const resolvedEntities = entityRes.resolved.map(e => ({ id: e.id, name: e.name, stock: e.stock, matchedBy: e.matchedBy }));
+      const ambiguousGroups = entityRes.ambiguousGroups || [];
+
+      // STEP 2: Extract ALL typed attributes & constraints strictly on ENTITY-MASKED text!
+      const maskedPlan = buildQueryPlan(entityRes.maskedText, prevState);
+      const baseParams = toConnectorParams(maskedPlan);
+      delete baseParams.query;
+      delete baseParams.sku;
+      delete baseParams.limit;
+      delete baseParams.sortBy;
+
+      // Detect unsupported constraints (without running any DB query or leaking internal key names!)
+      const unsupportedKeys = [];
+      const connectorUnsupportedCheckKeys = ['dietary', 'minRating', 'color', 'size', 'filterExpr', 'excludeCategory', 'excludeKeywords', 'excludeNames', 'minRamGb', 'brand', 'date'];
+      if (typeof aggConn._assertSupportedFilters === 'function') {
+        for (const k of connectorUnsupportedCheckKeys) {
+          const v = baseParams[k];
+          if (v !== undefined && v !== null && v !== '' && !(Array.isArray(v) && v.length === 0)) {
+            unsupportedKeys.push(k);
+          }
+        }
+        if (baseParams.currency && !aggConn.currencyColumn && !aggConn.priceColumn) unsupportedKeys.push('currency');
+        if (baseParams.category && !aggConn.categoryColumn) unsupportedKeys.push('category');
+        if ((baseParams.minPrice != null || baseParams.maxPrice != null) && !aggConn.priceColumn) unsupportedKeys.push('price');
+        if ((baseParams.minStock != null || baseParams.maxStock != null || (baseParams.availabilityStatus && baseParams.availabilityStatus !== 'any')) && !aggConn.stockColumn) unsupportedKeys.push('stock');
+      }
+
+      // Detect exclusion keywords directly preceding a matched entity span (e.g. "excluding Bolt Pack")
+      // so entity-masking never hides an unsupported exclusion constraint as an unknown word!
+      if (typeof aggConn._assertSupportedFilters === 'function' && Array.isArray(entityRes.matchedSpans)) {
+        const hasExcludedMatchedEntity = entityRes.matchedSpans.some(([s]) => {
+          const before = plan.normalized.slice(Math.max(0, s - 28), s);
+          return /\b(?:exclude|excluding|except|without|not\s+including|other\s+than|apart\s+from|but\s+not|minus)\s+(?:the\s+|a\s+|an\s+)?$/i.test(before);
+        });
+        if (hasExcludedMatchedEntity && !unsupportedKeys.includes('excludeNames')) {
+          unsupportedKeys.push('excludeNames');
+        }
+      }
+
+      const hasValuationAmbiguity = Boolean(
+        isSumProduct && plan.aggregateValuationAmbiguous && (() => {
+          const allowed = Array.isArray(aggConn.allowedFields) ? aggConn.allowedFields : [];
+          const hasPriceCol = Boolean(aggConn.priceColumn && allowed.includes(aggConn.priceColumn));
+          const costCol = allowed.find(f => /cost/i.test(f) && f !== aggConn.priceColumn);
+          return hasPriceCol && Boolean(costCol);
+        })()
+      );
+
+      const hasActiveStructuredFilter = Boolean(
+        baseParams.category
+        || (baseParams.availabilityStatus && baseParams.availabilityStatus !== 'any')
+        || baseParams.inStockOnly
+        || baseParams.minPrice != null
+        || baseParams.maxPrice != null
+        || baseParams.minStock != null
+        || baseParams.maxStock != null
+        || baseParams.currency
+      );
+
+      // STEP 3: Explicit 7-state classification — NEVER silently broaden unresolved or incomplete text!
+      const interp = classifyInterpretation({
+        maskedText: entityRes.maskedText,
+        resolvedEntities,
+        ambiguousGroups,
+        unsupportedFilters: unsupportedKeys,
+        hasValuationAmbiguity,
+        hasActiveStructuredFilter,
+        hasCategoryFilter: Boolean(baseParams.category),
+        categoryValue: baseParams.category
+      });
+
+      if (interp.state === 'unsupported_constraint') {
+        const friendlyList = unsupportedKeys.map(k => `**${humanFilterLabel(k)}**`).join(', ');
+        return {
+          handled: true,
+          answer: `I can't calculate the ${opWord} for **${friendlyField}** because filtering by ${friendlyList || 'that constraint'} isn't supported for this catalog yet. I won't broaden the calculation to other products.`,
+          cards: [],
+          toolUsed: aggConn.id,
+          records: [],
+          sources: [{ label: aggConn.name, type: aggConn.type }],
+          interpretationState: 'unsupported_constraint',
+          scopeStatus: 'unsupported',
+          resolvedEntities,
+          unresolvedText: '',
+          appliedFilters: {},
+          technicalError: `unsupported_filters:${unsupportedKeys.join(',')}`,
+          aggregation: { ok: false, code: 'UNSUPPORTED_FILTER', fields: unsupportedKeys },
+          matched: true,
+          intent: 'aggregation'
+        };
+      }
+
+      if (interp.state === 'ambiguous_entities') {
+        if (hasValuationAmbiguity) {
           return {
             handled: true,
-            answer: `Your catalog includes both **retail price** (\`${aggConn.priceColumn}\`) and **acquisition cost** (\`${costCol}\`). Should I calculate the inventory value using **retail price** or **acquisition cost**?`,
+            answer: 'Your catalog includes both **retail price** and **acquisition cost**. Would you like the inventory value calculated using **retail price** or **acquisition cost**?',
             cards: [],
             toolUsed: aggConn.id,
             records: [],
             sources: [{ label: aggConn.name, type: aggConn.type }],
+            interpretationState: 'ambiguous_entities',
             scopeStatus: 'clarification',
-            resolvedEntities: [],
+            resolvedEntities,
+            unresolvedText: '',
             appliedFilters: {},
             matched: true,
             intent: 'clarification'
           };
         }
-      }
-
-      // Pre-validate non-entity filters BEFORE entity lookup so unsupported filters
-      // (e.g. "Average price of vegan products" or "Average price excluding Bolt Pack")
-      // immediately return an honest `unsupported` refusal instead of misreporting entity lookup!
-      const preBaseParams = toConnectorParams(plan);
-      delete preBaseParams.query;
-      delete preBaseParams.sku;
-      delete preBaseParams.limit;
-      delete preBaseParams.sortBy;
-      if (typeof aggConn._assertSupportedFilters === 'function') {
-        try {
-          aggConn._assertSupportedFilters(preBaseParams);
-        } catch (err) {
-          const msg = String(err?.message || '');
-          if (err && (err.code === 'UNSUPPORTED_FILTER' || msg.startsWith('UNSUPPORTED_FILTER:'))) {
-            return {
-              handled: true,
-              answer: `I cannot calculate that ${plan.aggregateOp} accurately because one of your filters isn't supported by the connected data source (${msg.replace(/^UNSUPPORTED_FILTER:\s*/, '')}). I won't broaden the calculation to unrelated records.`,
-              cards: [],
-              toolUsed: aggConn.id,
-              records: [],
-              sources: [{ label: aggConn.name, type: aggConn.type }],
-              scopeStatus: 'unsupported',
-              resolvedEntities: [],
-              appliedFilters: {},
-              aggregation: { ok: false, code: 'UNSUPPORTED_FILTER', error: msg },
-              matched: true,
-              intent: 'aggregation'
-            };
-          }
-          throw err;
-        }
-      }
-
-      // Targeted SQL/connector entity resolution (ZERO full-table memory loads!)
-      const resolveScope = async () => {
-        const rawPhrases = Array.isArray(plan.aggregateScopePhrases) && plan.aggregateScopePhrases.length > 0
-          ? plan.aggregateScopePhrases
-          : (plan.sku ? [plan.sku] : []);
-        const phrases = [...new Set(rawPhrases.map(p => String(p || '').trim()).filter(Boolean))];
-        if (!phrases.length) {
-          return { status: 'none', ids: [], exactNames: [], entities: [], missing: [], records: [] };
-        }
-        const getName = r => String((aggConn.nameColumn && r[aggConn.nameColumn] !== undefined ? r[aggConn.nameColumn] : (r.name ?? r.dish ?? r.title ?? '')) || '').trim();
-        const getId = r => (aggConn.idColumn && r[aggConn.idColumn] !== undefined ? r[aggConn.idColumn] : (r.sku ?? r.id ?? null));
-        const getStock = r => {
-          const raw = aggConn.stockColumn && r[aggConn.stockColumn] !== undefined ? r[aggConn.stockColumn] : undefined;
-          if (raw !== undefined && raw !== null && raw !== '') {
-            const n = Number(String(raw).trim());
-            if (Number.isFinite(n)) return n;
-          }
-          return getNumericStockOrNull(r);
-        };
-        const matchExact = (row, phraseLow, phraseSing) => {
-          const idVal = getId(row);
-          if (idVal !== null && idVal !== undefined && String(idVal).trim().toLowerCase() === phraseLow) return true;
-          const nmLow = getName(row).toLowerCase();
-          if (!nmLow) return false;
-          if (nmLow === phraseLow || (phraseSing && nmLow === phraseSing)) return true;
-          const nmSing = singularize(nmLow);
-          return Boolean(nmSing && nmSing === phraseSing);
-        };
-
-        const missing = [];
-        const matchedRecords = [];
-        const seenKeys = new Set();
-        const entities = [];
-
-        for (const phrase of phrases) {
-          const phraseLow = phrase.toLowerCase();
-          const phraseSing = singularize(phraseLow);
-          let hits = [];
-
-          if (aggConn.idColumn) {
-            try {
-              const skuRes = await aggConn.query({ sku: phrase, limit: 5 }, context);
-              if (skuRes && !skuRes.ok) {
-                return { status: 'error', error: skuRes.error || 'lookup_failed', missing: [], entities: [], records: [] };
-              }
-              if (skuRes?.records?.length) {
-                hits = skuRes.records.filter(r => matchExact(r, phraseLow, phraseSing));
-              }
-            } catch (err) {
-              if (!err || (err.code !== 'UNSUPPORTED_FILTER' && !String(err.message || '').startsWith('UNSUPPORTED_FILTER:'))) {
-                return { status: 'error', error: err.message || 'lookup_failed', missing: [], entities: [], records: [] };
-              }
-            }
-          }
-
-          if (!hits.length) {
-            const qRes = await aggConn.query({ query: phrase, limit: 20 }, context);
-            if (qRes && !qRes.ok) {
-              return { status: 'error', error: qRes.error || 'lookup_failed', missing: [], entities: [], records: [] };
-            }
-            if (qRes?.records?.length) {
-              hits = qRes.records.filter(r => matchExact(r, phraseLow, phraseSing));
-            }
-          }
-
-          if (!hits.length) {
-            missing.push(phrase);
-            continue;
-          }
-
-          for (const rec of hits) {
-            const idVal = getId(rec);
-            const nameVal = getName(rec) || String(idVal || phrase);
-            const key = idVal !== null && idVal !== undefined ? `id:${String(idVal).toLowerCase()}` : `name:${nameVal.toLowerCase()}`;
-            if (!seenKeys.has(key)) {
-              seenKeys.add(key);
-              matchedRecords.push(rec);
-              entities.push({
-                id: idVal !== null && idVal !== undefined ? String(idVal) : null,
-                name: nameVal,
-                stock: getStock(rec)
-              });
-            }
-          }
-        }
-
-        if (missing.length > 0) {
-          return { status: 'unresolved', ids: [], exactNames: [], entities, missing, records: matchedRecords };
-        }
-        const ids = aggConn.idColumn
-          ? [...new Set(matchedRecords.map(r => getId(r)).filter(v => v !== null && v !== undefined && String(v).trim() !== '').map(String))]
-          : [];
-        const exactNames = (!ids.length && aggConn.nameColumn)
-          ? [...new Set(matchedRecords.map(r => getName(r)).filter(Boolean))]
-          : [];
-        if (!ids.length && !exactNames.length) {
-          return {
-            status: 'unsupported',
-            error: 'Scoped aggregation requires an id/sku or name column on the connected data source.',
-            ids: [],
-            exactNames: [],
-            entities,
-            missing: [],
-            records: matchedRecords
-          };
-        }
-        return { status: 'resolved', ids, exactNames, entities, missing: [], records: matchedRecords };
-      };
-
-      const scope = await resolveScope();
-      if (scope.status === 'error') {
+        const grp = ambiguousGroups[0];
+        const opts = grp.candidates.slice(0, 5).map(c => c.id ? `${c.name} (${c.id})` : c.name).join(', ');
         return {
           handled: true,
-          answer: `I couldn't verify the requested product scope right now (${scope.error}). Please try again.`,
+          answer: `There are multiple products matching **${grp.phrase}** (${opts}). Which SKU or exact product would you like me to calculate the ${opWord} for?`,
           cards: [],
           toolUsed: aggConn.id,
           records: [],
           sources: [{ label: aggConn.name, type: aggConn.type }],
-          scopeStatus: 'unsupported',
-          resolvedEntities: [],
+          interpretationState: 'ambiguous_entities',
+          scopeStatus: 'clarification',
+          resolvedEntities,
+          unresolvedText: '',
           appliedFilters: {},
           matched: true,
-          intent: 'aggregation'
+          intent: 'clarification'
         };
       }
-      if (scope.status === 'unsupported') {
+
+      if (interp.state === 'unresolved_entities') {
+        const missingDisplay = interp.unresolvedText;
         return {
           handled: true,
-          answer: scope.error,
+          answer: `I couldn't find **${missingDisplay}** in the catalog, so I can't calculate the ${opWord} for **${friendlyField}**. Please double-check the product name or SKU.`,
           cards: [],
           toolUsed: aggConn.id,
           records: [],
           sources: [{ label: aggConn.name, type: aggConn.type }],
-          scopeStatus: 'unsupported',
-          resolvedEntities: scope.entities,
-          appliedFilters: {},
-          matched: true,
-          intent: 'aggregation'
-        };
-      }
-      if (scope.status === 'unresolved') {
-        const missingList = scope.missing.map(m => `**${m}**`).join(', ');
-        const opWord = isSumProduct ? 'inventory value' : `${plan.aggregateOp} for **${targetField}**`;
-        return {
-          handled: true,
-          answer: `I couldn't find ${missingList} in the catalog, so I can't calculate the ${opWord}. Please double-check the product name or SKU.`,
-          cards: [],
-          toolUsed: aggConn.id,
-          records: [],
-          sources: [{ label: aggConn.name, type: aggConn.type }],
+          interpretationState: 'unresolved_entities',
           scopeStatus: 'unresolved',
-          resolvedEntities: scope.entities,
-          appliedFilters: { missing: scope.missing },
-          aggregation: { ok: false, code: 'UNRESOLVED_ENTITY', missing: scope.missing },
+          resolvedEntities,
+          unresolvedText: missingDisplay,
+          appliedFilters: {},
+          aggregation: { ok: false, code: 'UNRESOLVED_ENTITY', missing: [missingDisplay] },
           matched: true,
           intent: 'aggregation'
         };
       }
 
-      // Build complete aggregation params directly from shared `toConnectorParams(plan)`
-      const baseParams = toConnectorParams(plan);
-      delete baseParams.query;
-      delete baseParams.sku;
-      delete baseParams.limit;
-      delete baseParams.sortBy;
+      if (interp.state === 'incomplete_interpretation') {
+        return {
+          handled: true,
+          answer: `I'm not sure how **"${interp.unresolvedText || plan.raw}"** should narrow the ${opWord} for **${friendlyField}**. Could you clarify which product or filter you mean, or confirm if you want the calculation across all products?`,
+          cards: [],
+          toolUsed: aggConn.id,
+          records: [],
+          sources: [{ label: aggConn.name, type: aggConn.type }],
+          interpretationState: 'incomplete_interpretation',
+          scopeStatus: 'clarification',
+          resolvedEntities,
+          unresolvedText: interp.unresolvedText,
+          appliedFilters: {},
+          matched: true,
+          intent: 'clarification'
+        };
+      }
+
+      // STEP 4: Build complete connector params preserving EVERY resolved entity & constraint
+      const ids = aggConn.idColumn
+        ? [...new Set(resolvedEntities.map(e => e.id).filter(v => v !== null && v !== undefined && String(v).trim() !== '').map(String))]
+        : [];
+      const exactNames = (!ids.length && aggConn.nameColumn && resolvedEntities.length)
+        ? [...new Set(resolvedEntities.map(e => e.name).filter(Boolean))]
+        : [];
+
+      if (interp.state === 'resolved_entities' && !ids.length && !exactNames.length) {
+        return {
+          handled: true,
+          answer: `I found matching products but can't apply a product-level filter on this catalog right now. I won't broaden the calculation to all products.`,
+          cards: [],
+          toolUsed: aggConn.id,
+          records: [],
+          sources: [{ label: aggConn.name, type: aggConn.type }],
+          interpretationState: 'unsupported_constraint',
+          scopeStatus: 'unsupported',
+          resolvedEntities,
+          unresolvedText: '',
+          appliedFilters: {},
+          matched: true,
+          intent: 'aggregation'
+        };
+      }
+
       const aggParams = {
         ...baseParams,
         op: plan.aggregateOp,
         field: targetField,
         ...(isSumProduct ? { weightField } : {}),
-        ...(scope.ids.length ? { ids: scope.ids } : {}),
-        ...(scope.exactNames.length ? { exactNames: scope.exactNames } : {})
+        ...(ids.length ? { ids } : {}),
+        ...(exactNames.length ? { exactNames } : {})
       };
 
-      // Compact snapshot of active filters for diagnostics & evidence table
       const appliedFilters = {};
       for (const [k, v] of Object.entries(aggParams)) {
-        if (['op', 'field', 'weightField', 'minPriceInclusive', 'maxPriceInclusive', 'minStockInclusive', 'minRatingInclusive', 'currencyExplicit'].includes(k)) continue;
+        if (['op', 'field', 'weightField', 'minPriceInclusive', 'maxPriceInclusive', 'minStockInclusive', 'maxStockInclusive', 'minRatingInclusive', 'currencyExplicit'].includes(k)) continue;
         if (v === undefined || v === null || v === '' || v === false || v === 'any') continue;
         if (Array.isArray(v) && v.length === 0) continue;
         appliedFilters[k] = v;
       }
 
-      // Build human-readable scopeLabel
       const buildScopeLabel = () => {
-        if (scope.status === 'resolved' && scope.entities.length) {
-          const names = [...new Set(scope.entities.map(e => e.name))];
-          if (names.length === 1) return names[0];
-          if (names.length === 2) return `${names[0]} and ${names[1]}`;
-          return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
-        }
         const parts = [];
-        if (aggParams.availabilityStatus === 'in_stock') parts.push('available');
-        else if (aggParams.availabilityStatus === 'out_of_stock') parts.push('out-of-stock');
-        if (aggParams.category) parts.push(aggParams.category);
-        else if (parts.length) parts.push('products');
-        const curCode = aggParams.currency || plan.currency || 'INR';
+        if (resolvedEntities.length) {
+          const names = [...new Set(resolvedEntities.map(e => e.name))];
+          if (names.length === 1) parts.push(names[0]);
+          else if (names.length === 2) parts.push(`${names[0]} and ${names[1]}`);
+          else parts.push(`${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
+        }
+        if (aggParams.availabilityStatus === 'in_stock') parts.push(resolvedEntities.length ? '(in stock)' : 'available products');
+        else if (aggParams.availabilityStatus === 'out_of_stock') parts.push(resolvedEntities.length ? '(out of stock)' : 'out-of-stock products');
+        if (aggParams.category) parts.push(resolvedEntities.length ? `in ${aggParams.category}` : aggParams.category);
+        const curCode = aggParams.currency || maskedPlan.currency || 'INR';
+        const ensurePrefix = () => { if (!parts.length) parts.push('products'); };
         if (aggParams.minPrice != null && aggParams.maxPrice != null) {
-          if (!parts.length) parts.push('products');
-          parts.push(`between ${formatMoney(aggParams.minPrice, curCode)} and ${formatMoney(aggParams.maxPrice, curCode)}`);
+          ensurePrefix();
+          parts.push(`priced between ${formatMoney(aggParams.minPrice, curCode)} and ${formatMoney(aggParams.maxPrice, curCode)}`);
         } else if (aggParams.maxPrice != null) {
-          if (!parts.length) parts.push('products');
-          parts.push(`under ${formatMoney(aggParams.maxPrice, curCode)}`);
+          ensurePrefix();
+          parts.push(`${aggParams.maxPriceInclusive === false ? 'under' : 'at or below'} ${formatMoney(aggParams.maxPrice, curCode)}`);
         } else if (aggParams.minPrice != null) {
-          if (!parts.length) parts.push('products');
-          parts.push(`over ${formatMoney(aggParams.minPrice, curCode)}`);
+          ensurePrefix();
+          parts.push(`${aggParams.minPriceInclusive === false ? 'over' : 'at or above'} ${formatMoney(aggParams.minPrice, curCode)}`);
+        }
+        if (aggParams.minStock != null) {
+          ensurePrefix();
+          parts.push(`with ${aggParams.minStockInclusive === false ? 'more than' : 'at least'} ${aggParams.minStock} units in stock`);
+        }
+        if (aggParams.maxStock != null) {
+          ensurePrefix();
+          parts.push(`with ${aggParams.maxStockInclusive === false ? 'fewer than' : 'at most'} ${aggParams.maxStock} units in stock`);
         }
         return parts.join(' ').trim();
       };
@@ -2045,14 +2064,17 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         if (!agg.ok) {
           return {
             handled: true,
-            answer: agg.error || 'I could not complete that calculation for your account right now.',
+            answer: 'I couldn\'t complete that calculation right now. Please try again in a moment.',
             cards: [],
             toolUsed: aggConn.id,
             records: [],
             sources: [{ label: aggConn.name, type: aggConn.type }],
+            interpretationState: 'unsupported_constraint',
             scopeStatus: 'unsupported',
-            resolvedEntities: scope.entities,
+            resolvedEntities,
+            unresolvedText: '',
             appliedFilters,
+            technicalError: agg.error || 'aggregation_failed',
             aggregation: agg,
             matched: true,
             intent: 'aggregation'
@@ -2061,13 +2083,15 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         if (agg.matchedCount === 0) {
           return {
             handled: true,
-            answer: `I couldn't find any matching products${scopeLabel ? ` for **${scopeLabel}**` : ''} to calculate the ${isSumProduct ? 'inventory value' : `${plan.aggregateOp} for **${targetField}**`}.`,
+            answer: `I couldn't find any matching products${scopeLabel ? ` for **${scopeLabel}**` : ''} to calculate the ${opWord} for **${friendlyField}**.`,
             cards: [],
             toolUsed: aggConn.id,
             records: [],
             sources: [{ label: aggConn.name, type: aggConn.type }],
+            interpretationState: 'zero_matching_records',
             scopeStatus: 'zero_match',
-            resolvedEntities: scope.entities,
+            resolvedEntities,
+            unresolvedText: '',
             appliedFilters,
             aggregation: agg,
             matched: true,
@@ -2076,8 +2100,8 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         }
         const isQty = agg.semanticType === 'quantity';
         const notes = [];
-        if (agg.currency && scope.status === 'resolved' && aggParams.availabilityStatus !== 'out_of_stock') {
-          const oosNames = scope.entities.filter(e => e.stock !== null && e.stock <= 0).map(e => e.name);
+        if (agg.currency && interp.state === 'resolved_entities' && aggParams.availabilityStatus !== 'out_of_stock') {
+          const oosNames = resolvedEntities.filter(e => e.stock !== null && e.stock <= 0).map(e => e.name);
           if (oosNames.length === 1) {
             notes.push(`**${oosNames[0]}** is currently out of stock.`);
           } else if (oosNames.length > 1) {
@@ -2091,7 +2115,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           : undefined;
         const answer = composeAggregationReply(agg, {
           unit: isQty ? 'units' : undefined,
-          label: targetField,
+          label: friendlyField,
           scopeLabel: scopeLabel || undefined,
           valuationLabel,
           notes
@@ -2103,8 +2127,10 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           toolUsed: aggConn.id,
           records: [],
           sources: [{ label: aggConn.name, type: aggConn.type }],
-          scopeStatus: scope.status,
-          resolvedEntities: scope.entities,
+          interpretationState: interp.state,
+          scopeStatus: interp.state === 'resolved_entities' ? 'resolved' : 'none',
+          resolvedEntities,
+          unresolvedText: '',
           appliedFilters,
           aggregation: agg,
           matched: true,
@@ -2119,17 +2145,22 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
       } catch (err) {
         const msg = String(err?.message || '');
         if (err && (err.code === 'UNSUPPORTED_FILTER' || msg.startsWith('UNSUPPORTED_FILTER:') || err.code === 'UNSUPPORTED_OPERATION' || msg.startsWith('UNSUPPORTED_OPERATION:'))) {
+          const keyMatch = msg.match(/"([^"]+)"/);
+          const friendlyReason = keyMatch ? humanFilterLabel(keyMatch[1]) : 'that filter';
           return {
             handled: true,
-            answer: `I cannot calculate that ${plan.aggregateOp} accurately because one of your filters isn't supported by the connected data source (${msg.replace(/^UNSUPPORTED_(?:FILTER|OPERATION):\s*/, '')}). I won't broaden the calculation to unrelated records.`,
+            answer: `I can't calculate the ${opWord} for **${friendlyField}** because filtering by **${friendlyReason}** isn't supported for this catalog yet. I won't broaden the calculation to other products.`,
             cards: [],
             toolUsed: aggConn.id,
             records: [],
             sources: [{ label: aggConn.name, type: aggConn.type }],
+            interpretationState: 'unsupported_constraint',
             scopeStatus: 'unsupported',
-            resolvedEntities: scope.entities,
+            resolvedEntities,
+            unresolvedText: '',
             appliedFilters,
-            aggregation: { ok: false, code: err.code || 'UNSUPPORTED_FILTER', error: msg },
+            technicalError: msg,
+            aggregation: { ok: false, code: err.code || 'UNSUPPORTED_FILTER' },
             matched: true,
             intent: 'aggregation'
           };
@@ -2138,14 +2169,17 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           const curList = Array.isArray(err.currencies) && err.currencies.length ? ` (${err.currencies.join(', ')})` : '';
           return {
             handled: true,
-            answer: `I cannot calculate a single combined ${plan.aggregateOp} for **${targetField}** because matching records use different currencies${curList} and automatic currency conversion is not configured. Please specify a currency (for example, INR or USD).`,
+            answer: `I can't calculate a single combined ${opWord} for **${friendlyField}** because matching products use different currencies${curList} and automatic currency conversion isn't configured. Please specify a currency (for example, INR or USD).`,
             cards: [],
             toolUsed: aggConn.id,
             records: [],
             sources: [{ label: aggConn.name, type: aggConn.type }],
+            interpretationState: 'unsupported_constraint',
             scopeStatus: 'unsupported',
-            resolvedEntities: scope.entities,
+            resolvedEntities,
+            unresolvedText: '',
             appliedFilters,
+            technicalError: msg,
             aggregation: { ok: false, code: err.code, currencies: err.currencies || [] },
             matched: true,
             intent: 'aggregation'
