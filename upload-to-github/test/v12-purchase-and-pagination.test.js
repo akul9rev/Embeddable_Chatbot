@@ -148,8 +148,8 @@ describe('v12 #5: Postgres direction-aware cursor pagination for rating, battery
       ['stock_desc', 'stock', 12]
     ]) {
       const built = pg.buildReadOnlyQuery({ sortBy, afterCursor: { value: val, tieBreaker: 42 }, limit: 10 }, {});
-      assert.ok(built.sql.includes(`("${col}", "id") < ($1, $2)`), `Missing tuple predicate for ${sortBy}: ${built.sql}`);
-      assert.ok(built.sql.includes(`ORDER BY "${col}" DESC, "id" DESC`), `Missing deterministic tie-break order for ${sortBy}: ${built.sql}`);
+      assert.ok(built.sql.includes(`(("${col}", "id") < ($1, $2) OR "${col}" IS NULL)`), `Missing null-safe tuple predicate for ${sortBy}: ${built.sql}`);
+      assert.ok(built.sql.includes(`ORDER BY "${col}" DESC NULLS LAST, "id" DESC`), `Missing deterministic NULLS LAST tie-break order for ${sortBy}: ${built.sql}`);
       assert.deepEqual(built.values, [val, 42, 10]);
     }
   });

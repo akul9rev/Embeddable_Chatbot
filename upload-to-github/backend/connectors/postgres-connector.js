@@ -272,7 +272,8 @@ class PostgresConnector extends BaseConnector {
 
     // Direction-aware keyset pagination with unique tie-breaker column across ALL rankings!
     //   - price_asc/desc, rating_desc, battery_desc, stock_desc
-    //   - Rejects scalar cursor on non-unique ranking columns & rejects cursor when ranking column is missing!
+    //   - Handles nullable ranking columns consistently with `NULLS LAST` on EVERY page!
+    //   - Rejects scalar cursors, missing tieBreakers, undefined values, or missing ranking columns!
     const rawCursor = params.afterCursor;
     const hasCursor = rawCursor !== undefined && rawCursor !== null && rawCursor !== '' && Boolean(this.cursorColumn);
     const hasAnyCursorRequest = rawCursor !== undefined && rawCursor !== null && rawCursor !== '';
@@ -282,14 +283,20 @@ class PostgresConnector extends BaseConnector {
       const cmpOp = sortDir === 'DESC' ? '<' : '>';
       if (hasCursor) {
         const idCol = assertSafeIdentifier(this.cursorColumn, this.allowedFields, 'cursorColumn');
-        if (typeof rawCursor === 'object' && rawCursor.value !== undefined && rawCursor.tieBreaker !== undefined) {
-          const vPh = pushParam(rawCursor.value);
-          const tPh = pushParam(rawCursor.tieBreaker);
-          where.push(`(${quoteIdent(rCol)}, ${quoteIdent(idCol)}) ${cmpOp} (${vPh}, ${tPh})`);
-        } else {
+        if (typeof rawCursor !== 'object' || rawCursor.value === undefined || rawCursor.tieBreaker === undefined || rawCursor.tieBreaker === null) {
           throw new Error(`UNSUPPORTED_FILTER: afterCursor on ${params.sortBy} requires { value, tieBreaker }`);
         }
-        return ` ORDER BY ${quoteIdent(rCol)} ${sortDir}, ${quoteIdent(idCol)} ${sortDir}`;
+        if (rawCursor.value === null) {
+          // Already inside the NULLS LAST tail: continue strictly through remaining NULL-ranked rows by tie-breaker!
+          const tPh = pushParam(rawCursor.tieBreaker);
+          where.push(`(${quoteIdent(rCol)} IS NULL AND ${quoteIdent(idCol)} ${cmpOp} ${tPh})`);
+        } else {
+          // Still inside non-null rows: continue strictly past tuple OR enter the NULLS LAST tail!
+          const vPh = pushParam(rawCursor.value);
+          const tPh = pushParam(rawCursor.tieBreaker);
+          where.push(`((${quoteIdent(rCol)}, ${quoteIdent(idCol)}) ${cmpOp} (${vPh}, ${tPh}) OR ${quoteIdent(rCol)} IS NULL)`);
+        }
+        return ` ORDER BY ${quoteIdent(rCol)} ${sortDir} NULLS LAST, ${quoteIdent(idCol)} ${sortDir}`;
       }
       if (hasAnyCursorRequest && !this.cursorColumn) {
         throw new Error(`UNSUPPORTED_FILTER: afterCursor on ${params.sortBy} requires cursorColumn`);

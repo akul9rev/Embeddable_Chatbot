@@ -279,8 +279,8 @@ describe('P1-7 & P1-8: Postgres direction-aware tuple cursor pagination', () => 
       limit: 10,
       includeTotalCount: false
     });
-    assert.match(descBuilt.sql, /\("price", "id"\) < \(\$1, \$2\)/);
-    assert.match(descBuilt.sql, /ORDER BY "price" DESC, "id" DESC/);
+    assert.match(descBuilt.sql, /\(\("price", "id"\) < \(\$1, \$2\) OR "price" IS NULL\)/);
+    assert.match(descBuilt.sql, /ORDER BY "price" DESC NULLS LAST, "id" DESC/);
     assert.deepEqual(descBuilt.values, [900, 42, 10]);
 
     const ascBuilt = pg.buildReadOnlyQuery({
@@ -288,8 +288,8 @@ describe('P1-7 & P1-8: Postgres direction-aware tuple cursor pagination', () => 
       afterCursor: { value: 500, tieBreaker: 10 },
       limit: 10
     });
-    assert.match(ascBuilt.sql, /\("price", "id"\) > \(\$1, \$2\)/);
-    assert.match(ascBuilt.sql, /ORDER BY "price" ASC, "id" ASC/);
+    assert.match(ascBuilt.sql, /\(\("price", "id"\) > \(\$1, \$2\) OR "price" IS NULL\)/);
+    assert.match(ascBuilt.sql, /ORDER BY "price" ASC NULLS LAST, "id" ASC/);
 
     const badScalar = await pg.query({ sortBy: 'price_desc', afterCursor: 900 }, {});
     assert.equal(badScalar.ok, false);

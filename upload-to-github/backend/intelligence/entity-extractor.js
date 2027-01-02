@@ -138,31 +138,112 @@ function stripThousandsCommasOnly(text) {
   return out;
 }
 
+const PACK_UNIT_MAP = {
+  pack: 'pack', packs: 'pack',
+  box: 'box', boxes: 'box',
+  case: 'case', cases: 'case',
+  carton: 'carton', cartons: 'carton',
+  bundle: 'bundle', bundles: 'bundle',
+  crate: 'crate', crates: 'crate',
+  set: 'set', sets: 'set',
+  bag: 'bag', bags: 'bag'
+};
+
+const NON_UNIT_PACK_SRC = '(?:packs?|boxes?|cases?|cartons?|bundles?|crates?|sets?|bags?)';
+const INDIVIDUAL_UNIT_SRC = '(?:units?|pieces?|pcs|pc)';
+const UNIT_QUALIFIER_SRC = `(?:(${INDIVIDUAL_UNIT_SRC}|${NON_UNIT_PACK_SRC})\\s+of\\s+)`;
+const CONTINUATION_CLAUSE_RE = /^(?:(?:also|and|plus|add|include|grab|get|throw\s+in|along\s+with|as\s+well\s+as|in\s+addition(?:\s+to)?|need|want|order|buy|purchase)\s+)+/i;
+const PURCHASE_BODY_SPLIT_RE = /\s*,\s*(?:and|plus)\s+|\s+(?:and|plus|along\s+with|as\s+well\s+as|in\s+addition\s+to)\s+|\s*(?:[+&;,])\s*/i;
+const TRAILING_MODIFIER_RE = /\s+(?:in\s+(?:dollars?|usd|rupees?|inr|euros?|eur|pounds?|gbp)|please|right\s+now|thanks|thank\s+you)$/i;
+const EMBEDDED_QTY_PRODUCT_RE = new RegExp(`(?<!\\b(?:model|series|edition|gen|ver|version|size|sku|no\\.?|part|type|class|tier|grade|pack|box|case)\\s+)\\b(?:${QTY_TOKEN_SRC})\\s+(?!dollars?|usd|rupees?|inr|euros?|eur|pounds?|gbp|rs\\.?|percent|%|stars?|months?|years?|days?|hrs?|hours?|gb|tb|mb|cm|mm|kg|grams?|ml|watts?|w|v|volts?|inches?|inch|oz|lb|lbs|pack|packs|size)\\b[a-z]{3,}`, 'i');
+const STANDALONE_QTY_RE = new RegExp(`\\b(${QTY_TOKEN_SRC})\\b`, 'i');
+
+function stripTrailingModifiers(seg) {
+  let out = String(seg || '').trim();
+  while (TRAILING_MODIFIER_RE.test(out)) {
+    out = out.replace(TRAILING_MODIFIER_RE, '').trim();
+  }
+  return out;
+}
+
+function splitPurchaseSentences(body) {
+  // Split on sentence boundaries (`. `, `; `, `! `, `? `) WITHOUT breaking decimal numbers like `1.5`
+  return String(body || '')
+    .split(/(?<!\d)[.!?]+(?:\s+|$)|(?<=\d)[.!?]+(?=\s+[a-z]|$)/i)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
 /**
- * Extracts `{ items: [{ quantity, phrase }], unresolved: [string] }` from requests like:
+ * Checks whether a trailing sentence after a purchase request looks like a
+ * continuation item clause rather than an unrelated follow-up question
+ * (e.g. "Do you deliver tomorrow?" is skipped; "Also include 1 Ceiling Fan." is kept!).
+ */
+function isContinuationPurchaseSentence(sentence) {
+  const s = String(sentence || '').trim();
+  if (!s) return false;
+  if (/^(?:also|plus|add|include|along\s+with|as\s+well\s+as|in\s+addition|and\s+|extra\b)/i.test(s)) return true;
+  if (new RegExp(`^(?:${QTY_TOKEN_SRC})\\s+`, 'i').test(s)) return true;
+  // Unrelated question sentence (starts with do/does/is/are/can/will/when/where/what/how/who/why)
+  if (/^(?:do|does|did|is|are|was|were|can|could|will|would|should|when|where|what|how|who|why|which)\b/i.test(s)) return false;
+  return false;
+}
+
+/**
+ * Extracts `{ items: [{ quantity, phrase, unit? }], unresolved: [string] }` from requests like:
  *   - "How much for two Orbit Lamps?"
  *   - "Can I buy half a dozen Orbit Lamps?"
- *   - "How much for 2 Orbit Lamps, 1 Nova Lamp and 1 Pine Lamp?"
- *   - "Can I buy 3 Orbit Lamps and 3 Orbit Lamps?"
- * Preserves list commas and records any unparseable segment in `unresolved`
- * so totals are NEVER silently computed over a partially parsed list!
+ *   - "How much for 2 Desk Fans and 1 Table Fan plus 1 Ceiling Fan?"
+ *   - "How much for 2 Desk Fans and 1 Table Fan. Also include 1 Ceiling Fan."
+ *   - "Can I buy 2 packs of Orbit Lamps?" -> { quantity: 2, phrase: 'Orbit Lamps', unit: 'pack' }
+ *
+ * Completeness invariant:
+ *   - Never truncates at the first sentence boundary when continuation sentences follow.
+ *   - Preserves list commas while stripping numeric thousands separators.
+ *   - Rejects any segment that still contains an embedded standalone quantity+noun pair
+ *     (e.g. joined by an unrecognized connector word) into `unresolved` instead of
+ *     silently dropping products or reassigning quantities!
  */
 function extractPurchaseItems(text) {
   const s = stripThousandsCommasOnly(normalizeText(text));
   const isPurchaseAsk = /\b(?:can\s+i\s+(?:buy|order|purchase|get)|i\s+(?:want|need)\s+to\s+(?:buy|order)|how\s+much\s+(?:for|is|are)|price\s+(?:for|of)|total\s+(?:for|of)|cost\s+(?:for|of)|buy|order|purchase)\b/i.test(s);
   if (!isPurchaseAsk) return { items: [], unresolved: [] };
 
-  const bodyMatch = s.match(/\b(?:buy|order|purchase|get|need|want|how\s+much\s+(?:for|is|are)|price\s+(?:for|of)|total\s+(?:for|of)|cost\s+(?:for|of))\s+(.+?)(?:[?.!;]|$)/i);
+  const bodyMatch = s.match(/\b(?:buy|order|purchase|get|need|want|how\s+much\s+(?:for|is|are)|price\s+(?:for|of)|total\s+(?:for|of)|cost\s+(?:for|of))\s+([\s\S]+)$/i);
   if (!bodyMatch) return { items: [], unresolved: [] };
-  const body = bodyMatch[1].trim();
-  const segments = body.split(/\s*,\s*and\s+|\s+(?:and|\+)\s+|\s*,\s*/i).map(x => x.trim()).filter(Boolean);
+
+  const rawSentences = splitPurchaseSentences(bodyMatch[1]);
+  if (!rawSentences.length) return { items: [], unresolved: [] };
+
+  const purchaseClauses = [rawSentences[0]];
+  for (let i = 1; i < rawSentences.length; i += 1) {
+    if (isContinuationPurchaseSentence(rawSentences[i])) {
+      purchaseClauses.push(rawSentences[i]);
+    }
+  }
+
+  const segments = [];
+  for (let ci = 0; ci < purchaseClauses.length; ci += 1) {
+    let clause = purchaseClauses[ci];
+    if (ci > 0) clause = clause.replace(CONTINUATION_CLAUSE_RE, '').trim();
+    const parts = clause
+      .split(PURCHASE_BODY_SPLIT_RE)
+      .map(x => stripTrailingModifiers(x.replace(/^[.!;,\s]+|[.!;,\s]+$/g, '')))
+      .filter(Boolean);
+    for (const part of parts) {
+      const cleaned = (ci > 0 || segments.length > 0) ? part.replace(CONTINUATION_CLAUSE_RE, '').trim() : part;
+      if (cleaned) segments.push(cleaned);
+    }
+  }
+
   const items = [];
   const unresolved = [];
-  const itemRe = new RegExp(`^(${QTY_TOKEN_SRC})\\s+(?:(?:units?|pieces?|pcs|packs?)\\s+of\\s+)?(?:the\\s+|a\\s+|an\\s+)?([a-z0-9][a-z0-9\\s_-]{1,50}?)(?:\\s+(?:in\\s+(?:dollars?|usd|rupees?|inr|euros?|eur|pounds?|gbp)|please|right\\s+now))?$`, 'i');
+  const itemRe = new RegExp(`^(${QTY_TOKEN_SRC})\\s+${UNIT_QUALIFIER_SRC}?(?:the\\s+|a\\s+|an\\s+)?([a-z0-9][a-z0-9\\s_-]{1,50}?)$`, 'i');
+
   for (const seg of segments) {
     const m = seg.match(itemRe);
     if (!m) {
-      if (segments.length > 1) unresolved.push(seg);
+      if (segments.length > 1 || STANDALONE_QTY_RE.test(seg)) unresolved.push(seg);
       continue;
     }
     const qty = parseQuantityToken(m[1]);
@@ -170,15 +251,28 @@ function extractPurchaseItems(text) {
       unresolved.push(seg);
       continue;
     }
-    const phrase = m[2].trim();
-    if (!phrase || /^(?:unit|units|piece|pieces|pcs|pack|packs|item|items|more|less)$/i.test(phrase)) {
+    const rawUnit = m[2] ? m[2].toLowerCase() : null;
+    const mappedPackUnit = rawUnit && PACK_UNIT_MAP[rawUnit] ? PACK_UNIT_MAP[rawUnit] : null;
+    const phrase = m[3].trim();
+    if (!phrase || /^(?:unit|units|piece|pieces|pcs|pc|pack|packs|box|boxes|case|cases|carton|cartons|bundle|bundles|crate|crates|set|sets|bag|bags|item|items|more|less)$/i.test(phrase)) {
       unresolved.push(seg);
       continue;
     }
-    items.push({ quantity: qty, phrase });
+    // COMPLETENESS INVARIANT: if `phrase` itself still contains another standalone
+    // quantity + noun pair (e.g. an unhandled connector like "Table Fan alongside 1 Ceiling Fan"),
+    // DO NOT guess or reassign the quantity — mark the segment unresolved!
+    if (EMBEDDED_QTY_PRODUCT_RE.test(phrase)) {
+      unresolved.push(seg);
+      continue;
+    }
+    const item = { quantity: qty, phrase };
+    if (mappedPackUnit) item.unit = mappedPackUnit;
+    items.push(item);
   }
-  // If ZERO segments parsed as quantities, treat as a non-quantity question (not unresolved purchase list)
-  if (!items.length) return { items: [], unresolved: [] };
+  // If ZERO segments parsed as quantities AND none had a multi-segment unresolved purchase list,
+  // treat as a non-quantity question (e.g. "How much is Orbit Lamp?")
+  if (!items.length && !(segments.length > 1 && unresolved.length > 0)) return { items: [], unresolved: [] };
+  if (!items.length && unresolved.length > 0) return { items: [], unresolved: [] };
   return { items, unresolved };
 }
 

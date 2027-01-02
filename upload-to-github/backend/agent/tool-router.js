@@ -240,6 +240,41 @@ async function reconcileAgainstHigherSources(candidates = [], higherAuthorities 
   return { kept, unverified, uncertain };
 }
 
+function dedupeUnavailableSources(...lists) {
+  const seen = new Set();
+  const out = [];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const src of list) {
+      if (!src) continue;
+      const key = `${src.label || ''}:${src.type || ''}:${src.error || ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(src);
+    }
+  }
+  return out;
+}
+
+function getVerifiedPackSize(rec, unit) {
+  if (!rec || !unit) return null;
+  const u = String(unit).toLowerCase();
+  const fieldCandidates = u === 'box'
+    ? ['unitsPerBox', 'boxSize', 'packSize', 'unitsPerPack']
+    : (u === 'case'
+        ? ['unitsPerCase', 'caseSize', 'packSize', 'unitsPerPack']
+        : (u === 'carton'
+            ? ['unitsPerCarton', 'cartonSize', 'packSize', 'unitsPerPack']
+            : (u === 'bundle'
+                ? ['unitsPerBundle', 'bundleSize', 'packSize', 'unitsPerPack']
+                : ['packSize', 'unitsPerPack', 'itemsPerPack', 'qtyPerPack', 'packageSize'])));
+  for (const f of fieldCandidates) {
+    const val = Number(rec[f]);
+    if (Number.isFinite(val) && val > 0) return val;
+  }
+  return null;
+}
+
 function attachFreshnessNotice(text, capability, unavailableSources = [], uncertain = false) {
   if (!unavailableSources.length && !uncertain) return text;
   if (capability === 'orders' || capability === 'appointments') return text;
@@ -872,20 +907,27 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
   // 1b. Follow-up remaining-stock question ("How many are left?")
   if (plan.asksRemainingStock && !plan.hasExplicitCategory && prevState?.selectedProduct) {
     const sp = prevState.selectedProduct;
+    const prevUnavail = dedupeUnavailableSources(prevState?.unavailableSources);
+    const prevUncertain = prevState?.freshnessStatus === 'unverified';
+    const isStale = prevUnavail.length > 0 || prevUncertain;
     const stockNum = getNumericStockOrNull(sp);
     const spName = sp.name || sp.dish || 'that item';
     const answer = stockNum !== null
-      ? (stockNum > 0
-          ? `We currently have **${stockNum}** unit${stockNum === 1 ? '' : 's'} of **${spName}** left in stock.`
-          : `**${spName}** is currently **out of stock** (0 units left).`)
+      ? (isStale
+          ? `According to backup records, **${spName}** was last listed with **${stockNum}** unit${stockNum === 1 ? '' : 's'} left. Live availability cannot be confirmed right now.`
+          : (stockNum > 0
+              ? `We currently have **${stockNum}** unit${stockNum === 1 ? '' : 's'} of **${spName}** left in stock.`
+              : `**${spName}** is currently **out of stock** (0 units left).`))
       : `I don't have an exact remaining unit count listed for **${spName}**.`;
     return {
       handled: true,
-      answer,
+      answer: attachFreshnessNotice(answer, prevState?.capability || 'products', prevUnavail, prevUncertain),
       cards: [],
       toolUsed: prevState.connectorId || 'context',
       records: [sp],
       sources: sp._ecSourceLabel ? [{ label: sp._ecSourceLabel, type: 'catalog' }] : [],
+      unavailableSources: prevUnavail,
+      freshnessStatus: prevUnavail.length ? 'stale_backup' : (prevUncertain ? 'unverified' : 'current'),
       matched: true,
       intent: 'inventory',
       nextQueryState: prevState
@@ -893,8 +935,9 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
   }
 
   // 1c. Multi-product purchase & subtotal requests ("Can I buy 4 Orbit Lamps and 2 Nova Lamps?")
-  // Aggregates repeated resolved SKUs/products BEFORE checking inventory and refuses
-  // to emit a complete order total when ANY segment is unresolved, missing, or invalid!
+  // Aggregates repeated resolved SKUs/products BEFORE checking inventory, enforces
+  // pack-unit verification, requested currency disclosure, source freshness propagation,
+  // and refuses to emit a complete order total when ANY segment is unresolved, missing, or invalid!
   const hasMultiOrPartialPurchase = Array.isArray(plan.purchaseItems) && (
     plan.purchaseItems.length >= 2 ||
     (plan.purchaseItems.length >= 1 && Array.isArray(plan.purchaseUnresolved) && plan.purchaseUnresolved.length > 0)
@@ -905,11 +948,13 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     const matchedRecs = [];
     const usedSrcs = [];
     const seenSrc = new Set();
+    let allUnavailable = [];
     const aggregated = new Map(); // stable key -> { rec, qty, name }
     const unresolvedSegments = Array.isArray(plan.purchaseUnresolved) ? [...plan.purchaseUnresolved] : [];
     let allAvailable = unresolvedSegments.length === 0;
     let allHaveKnownPrice = unresolvedSegments.length === 0;
     let hasInvalidQty = false;
+    let hasUnverifiedUnit = false;
     const currencies = new Set();
     let grandTotal = 0;
 
@@ -927,6 +972,9 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
       }
       const subPlan = { ...plan, normalized: item.phrase, raw: item.phrase, query: item.phrase, sku: null, purchaseItems: [], purchaseUnresolved: [] };
       const hits = await findMentionedProducts(subPlan, connectors, context);
+      if (Array.isArray(hits.unavailableSources) && hits.unavailableSources.length) {
+        allUnavailable = dedupeUnavailableSources(allUnavailable, hits.unavailableSources);
+      }
       if (hits.length === 0) {
         allAvailable = false;
         allHaveKnownPrice = false;
@@ -937,22 +985,38 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         allAvailable = false;
         allHaveKnownPrice = false;
         const opts = hits.slice(0, 3).map(h => h.rec.sku ? `SKU \`${h.rec.sku}\`` : h.rec.name).join(', ');
-        lines.push(`- **${item.quantity} × ${item.phrase}** — multiple matching items (${opts}); please specify the SKU.`);
+        lines.push(`- **${item.quantity} × ${item.phrase}** — multiple matching items (${opts}); please specify the SKU or separate them clearly.`);
         continue;
       }
       const { rec, conn } = hits[0];
       const sk = `${conn.name}:${conn.type}`;
       if (!seenSrc.has(sk)) { seenSrc.add(sk); usedSrcs.push({ label: conn.name, type: conn.type }); }
+      const itemName = rec.name || rec.dish || item.phrase;
+      let effectiveQty = item.quantity;
+      if (item.unit) {
+        const packSize = getVerifiedPackSize(rec, item.unit);
+        if (packSize === null) {
+          hasUnverifiedUnit = true;
+          allAvailable = false;
+          allHaveKnownPrice = false;
+          lines.push(`- **${item.quantity} ${item.unit}${item.quantity === 1 ? '' : 's'} of ${itemName}** — I don't have verified pack-size information (units per ${item.unit}) for this item, so please clarify the number of individual units.`);
+          continue;
+        }
+        effectiveQty = item.quantity * packSize;
+      }
       const skuKey = String(rec.sku || '').trim().toLowerCase();
       const nameKey = String(rec.name || rec.dish || '').trim().toLowerCase();
       const idKey = skuKey ? `sku:${skuKey}` : (nameKey ? `name:${nameKey}` : `id:${String(rec.id || item.phrase).toLowerCase()}`);
       if (aggregated.has(idKey)) {
-        aggregated.get(idKey).qty += item.quantity;
+        aggregated.get(idKey).qty += effectiveQty;
       } else {
-        aggregated.set(idKey, { rec, qty: item.quantity, name: rec.name || rec.dish || item.phrase });
+        aggregated.set(idKey, { rec, qty: effectiveQty, name: itemName });
         matchedRecs.push(rec);
       }
     }
+
+    const isBackup = allUnavailable.length > 0;
+    if (isBackup) allAvailable = false;
 
     // Check aggregate inventory & calculate totals ONCE per unique resolved SKU/product!
     for (const entry of aggregated.values()) {
@@ -967,6 +1031,8 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         if (stockNum === null) {
           allAvailable = false;
           lines.push(`- **${qty} × ${name}** — **${formatMoney(sub, cur)}** (${formatMoney(unitPrice, cur)} each) · quantity availability unconfirmed.`);
+        } else if (isBackup) {
+          lines.push(`- **${qty} × ${name}** — **${formatMoney(sub, cur)}** (${formatMoney(unitPrice, cur)} each) · backup record shows ${stockNum} in stock; live availability unconfirmed.`);
         } else if (stockNum <= 0) {
           allAvailable = false;
           lines.push(`- **${qty} × ${name}** — currently **out of stock** (0 available; unit price ${formatMoney(unitPrice, cur)}).`);
@@ -981,6 +1047,8 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         if (stockNum === null) {
           allAvailable = false;
           lines.push(`- **${qty} × ${name}** — price and quantity availability unconfirmed.`);
+        } else if (isBackup) {
+          lines.push(`- **${qty} × ${name}** — backup record shows ${stockNum} in stock; live availability and price unconfirmed.`);
         } else if (qty > stockNum) {
           allAvailable = false;
           lines.push(`- **${qty} × ${name}** — only **${stockNum}** left in stock (price unconfirmed).`);
@@ -990,30 +1058,41 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
       }
     }
 
-    if (matchedRecs.length > 0 || unresolvedSegments.length > 0) {
+    if (matchedRecs.length > 0 || unresolvedSegments.length > 0 || hasInvalidQty || hasUnverifiedUnit || lines.length > 0) {
       let summary = '';
-      if (unresolvedSegments.length > 0 || hasInvalidQty || !allHaveKnownPrice) {
-        summary = '\n\nI cannot calculate a complete order total or confirm the full order until all requested items and valid quantities are resolved.';
+      if (unresolvedSegments.length > 0 || hasInvalidQty || hasUnverifiedUnit || !allHaveKnownPrice) {
+        summary = '\n\nI cannot calculate a complete order total or confirm the full order until all requested items, units, and valid quantities are resolved.';
       } else if (currencies.size > 1) {
         summary = `\n\nItems use different currencies (${[...currencies].join(', ')}), so a combined total cannot be calculated without currency conversion.`;
       } else if (currencies.size === 1) {
         const onlyCur = [...currencies][0];
-        summary = allAvailable
-          ? `\n\nEstimated total for the complete order: **${formatMoney(grandTotal, onlyCur)}**.`
-          : `\n\nI cannot confirm the complete order right now because one or more items are unavailable, short on stock, or unconfirmed.`;
+        if (isBackup) {
+          summary = `\n\nEstimated total from backup records: **${formatMoney(grandTotal, onlyCur)}** (live prices and inventory cannot be confirmed right now).`;
+        } else {
+          summary = allAvailable
+            ? `\n\nEstimated total for the complete order: **${formatMoney(grandTotal, onlyCur)}**.`
+            : `\n\nI cannot confirm the complete order right now because one or more items are unavailable, short on stock, or unconfirmed.`;
+        }
       } else if (!allAvailable && asksBuy) {
         summary = '\n\nI cannot confirm the complete order right now.';
       }
+      if (plan.requestedCurrency && [...currencies].some(c => c !== plan.requestedCurrency)) {
+        const shownCurs = [...currencies].join(', ') || 'INR';
+        summary += `\n\n*Note: Automatic currency conversion to ${plan.requestedCurrency} isn't configured, so amounts above are shown in ${shownCurs} (unconverted).*`;
+      }
+      const freshnessStatus = isBackup ? 'stale_backup' : 'current';
       return {
         handled: true,
-        answer: `Here is the check for your requested items:\n\n${lines.join('\n')}${summary}`,
+        answer: attachFreshnessNotice(`Here is the check for your requested items:\n\n${lines.join('\n')}${summary}`, 'products', allUnavailable, false),
         cards: [],
         toolUsed: 'multi_purchase',
         records: matchedRecs,
         sources: usedSrcs,
+        unavailableSources: allUnavailable,
+        freshnessStatus,
         matched: true,
         intent: 'purchase_availability',
-        nextQueryState: { ...prevState, lastRecords: matchedRecs, selectedProduct: null }
+        nextQueryState: { ...prevState, lastRecords: matchedRecs, selectedProduct: null, unavailableSources: allUnavailable, freshnessStatus }
       };
     }
   }
@@ -1021,6 +1100,8 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
   // 2. Compare products ("Compare X and Y") & comparative arithmetic ("Is X more expensive than Y?")
   if (plan.asksCompare || plan.asksComparative) {
     const mentioned = await findMentionedProducts(plan, connectors, context);
+    const cmpUnavail = dedupeUnavailableSources(mentioned.unavailableSources);
+    const cmpFreshness = cmpUnavail.length ? 'stale_backup' : 'current';
     if (mentioned.length >= 2) {
       const recs = mentioned.map(m => m.rec);
       const uniqueSources = [];
@@ -1060,11 +1141,13 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         }
         return {
           handled: true,
-          answer,
+          answer: attachFreshnessNotice(answer, mentioned[0].conn.capability, cmpUnavail, false),
           cards: [],
           toolUsed: mentioned[0].conn.id,
           records: recs.slice(0, 2),
           sources: uniqueSources,
+          unavailableSources: cmpUnavail,
+          freshnessStatus: cmpFreshness,
           matched: true,
           intent: 'compare',
           nextQueryState: {
@@ -1072,17 +1155,21 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
             capability: mentioned[0].conn.capability,
             connectorId: mentioned[0].conn.id,
             lastRecords: recs.slice(0, 2),
-            selectedProduct: null
+            selectedProduct: null,
+            unavailableSources: cmpUnavail,
+            freshnessStatus: cmpFreshness
           }
         };
       }
       return {
         handled: true,
-        answer: composeComparisonReply(recs),
+        answer: attachFreshnessNotice(composeComparisonReply(recs), mentioned[0].conn.capability, cmpUnavail, false),
         cards: [],
         toolUsed: mentioned[0].conn.id,
         records: recs,
         sources: uniqueSources,
+        unavailableSources: cmpUnavail,
+        freshnessStatus: cmpFreshness,
         matched: true,
         intent: 'compare',
         nextQueryState: {
@@ -1090,7 +1177,9 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           capability: mentioned[0].conn.capability,
           connectorId: mentioned[0].conn.id,
           lastRecords: recs,
-          selectedProduct: null
+          selectedProduct: null,
+          unavailableSources: cmpUnavail,
+          freshnessStatus: cmpFreshness
         }
       };
     }
@@ -1099,23 +1188,29 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
       const foundLabel = mentioned.length === 1 ? ` to compare with **${mentioned[0].rec.name || mentioned[0].rec.dish}**` : '';
       return {
         handled: true,
-        answer: `I couldn't find **${missingTarget}** in the catalog${foundLabel}. Please double-check the product name or model number.`,
+        answer: attachFreshnessNotice(`I couldn't find **${missingTarget}** in the catalog${foundLabel}. Please double-check the product name or model number.`, 'products', cmpUnavail, false),
         cards: [],
         toolUsed: 'compare_missing',
         records: [],
         sources: mentioned.length === 1 ? [{ label: mentioned[0].conn.name, type: mentioned[0].conn.type }] : [],
+        unavailableSources: cmpUnavail,
+        freshnessStatus: cmpFreshness,
         matched: true,
         intent: 'product_not_found'
       };
     }
     if (prevState && Array.isArray(prevState.lastRecords) && prevState.lastRecords.length >= 2) {
+      const prevUnavail = dedupeUnavailableSources(prevState.unavailableSources);
+      const prevUncertain = prevState.freshnessStatus === 'unverified';
       return {
         handled: true,
-        answer: composeComparisonReply(prevState.lastRecords),
+        answer: attachFreshnessNotice(composeComparisonReply(prevState.lastRecords), prevState.capability || 'products', prevUnavail, prevUncertain),
         cards: [],
         toolUsed: prevState.connectorId,
         records: prevState.lastRecords,
         sources: [],
+        unavailableSources: prevUnavail,
+        freshnessStatus: prevUnavail.length ? 'stale_backup' : (prevUncertain ? 'unverified' : 'current'),
         matched: true,
         intent: 'compare'
       };
@@ -1128,18 +1223,23 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
   );
   if ((plan.intent === 'attribute_check' || plan.isAmbiguousRef) && !hasExplicitNewFilter) {
     const mentioned = await findMentionedProducts(plan, connectors, context);
+    const attrUnavail = dedupeUnavailableSources(mentioned.unavailableSources, prevState?.unavailableSources);
+    const attrUncertain = prevState?.freshnessStatus === 'unverified';
+    const attrFreshness = attrUnavail.length ? 'stale_backup' : (attrUncertain ? 'unverified' : 'current');
     const resolved = resolveReferencedProduct(prevState, mentioned);
     if (resolved.status === 'ambiguous') {
       return {
         handled: true,
-        answer: composeClarificationReply(resolved.candidates, plan.language),
+        answer: attachFreshnessNotice(composeClarificationReply(resolved.candidates, plan.language), 'products', attrUnavail, attrUncertain),
         cards: [],
         toolUsed: 'clarifier',
         records: [],
         sources: [],
+        unavailableSources: attrUnavail,
+        freshnessStatus: attrFreshness,
         matched: true,
         intent: 'clarification',
-        nextQueryState: { ...prevState, pendingClarification: resolved.candidates.map(c => (c.rec || c).name) }
+        nextQueryState: { ...prevState, pendingClarification: resolved.candidates.map(c => (c.rec || c).name), unavailableSources: attrUnavail, freshnessStatus: attrFreshness }
       };
     }
     if (resolved.status === 'single' && resolved.item?.rec) {
@@ -1150,11 +1250,13 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         : composeRecordsReply([rec], { ...plan, capability: conn?.capability || 'products' }).text;
       return {
         handled: true,
-        answer: reply,
+        answer: attachFreshnessNotice(reply, conn?.capability || 'products', attrUnavail, attrUncertain),
         cards: composeRecordsReply([rec], { ...plan, capability: conn?.capability || 'products' }).cards,
         toolUsed: conn?.id || 'context',
         records: [rec],
         sources: conn ? [{ label: conn.name, type: conn.type }] : [],
+        unavailableSources: attrUnavail,
+        freshnessStatus: attrFreshness,
         matched: true,
         intent: plan.color || plan.size ? 'attribute_check' : 'product_followup',
         nextQueryState: {
@@ -1162,7 +1264,9 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           connectorId: conn?.id || prevState?.connectorId,
           capability: conn?.capability || prevState?.capability,
           selectedProduct: rec,
-          lastRecords: [rec]
+          lastRecords: [rec],
+          unavailableSources: attrUnavail,
+          freshnessStatus: attrFreshness
         }
       };
     }
@@ -1251,34 +1355,55 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     }
     if (mentioned.length === 1) {
       const { rec, conn } = mentioned[0];
-      // Quantity-based purchasing & subtotal arithmetic (handles qty <= 0 cleanly too!)
+      // Quantity-based purchasing & subtotal arithmetic (handles qty <= 0, unverified packs, and outage freshness!)
       if (plan.purchaseQuantity != null) {
-        const qty = plan.purchaseQuantity;
+        const parsedItem = Array.isArray(plan.purchaseItems) ? plan.purchaseItems[0] : null;
+        const unit = parsedItem?.unit || null;
+        const rawQty = plan.purchaseQuantity;
         const rName = rec.name || rec.dish || 'item';
+        const isBackup = unavail.length > 0;
         const stockNum = getNumericStockOrNull(rec);
         const unitPrice = parsePriceValue(rec.price);
         const cur = getRecordCurrency(rec, 'INR');
         const asksBuy = /\b(?:can\s+i\s+(?:buy|order|purchase|get)|do\s+you\s+have|available|stock)\b/i.test(plan.raw);
+        let qty = rawQty;
         let qtyText;
-        if (qty <= 0) {
+        let packNote = '';
+        if (rawQty <= 0) {
           qtyText = `Please specify a quantity of at least **1** for **${rName}**.`;
-        } else if (asksBuy && stockNum !== null && qty > stockNum) {
-          qtyText = stockNum <= 0
-            ? `Sorry, **${rName}** is currently **out of stock**, so **${qty}** units aren't available.`
-            : `Sorry, we only have **${stockNum}** unit${stockNum === 1 ? '' : 's'} of **${rName}** in stock right now, so **${qty}** aren't available. You can order up to **${stockNum}**.`;
-        } else if (stockNum === null) {
-          // NEVER confirm availability for a requested quantity when numeric stock is unknown!
-          qtyText = unitPrice !== null
-            ? `**${qty} × ${rName}** would cost **${formatMoney(unitPrice * qty, cur)}** (${formatMoney(unitPrice, cur)} each). I cannot currently confirm whether **${qty}** unit${qty === 1 ? '' : 's'} ${qty === 1 ? 'is' : 'are'} available.`
-            : `I cannot currently confirm the price or whether **${qty}** unit${qty === 1 ? '' : 's'} of **${rName}** ${qty === 1 ? 'is' : 'are'} available.`;
-        } else if (unitPrice !== null) {
-          const total = unitPrice * qty;
-          const availNote = qty <= stockNum ? ` (${stockNum} in stock)` : ` (only ${stockNum} currently in stock)`;
-          qtyText = asksBuy
-            ? `Yes, **${qty}** unit${qty === 1 ? '' : 's'} of **${rName}** are available${availNote}. Total: **${formatMoney(total, cur)}** (${qty} × ${formatMoney(unitPrice, cur)}).`
-            : `**${qty} × ${rName}** would be **${formatMoney(total, cur)}** (${formatMoney(unitPrice, cur)} each)${availNote}.`;
-        } else {
-          qtyText = `I don't have a confirmed unit price for **${rName}** to calculate the total for **${qty}**.`;
+        } else if (unit) {
+          const packSize = getVerifiedPackSize(rec, unit);
+          if (packSize === null) {
+            qtyText = `I don't have verified pack-size information (how many individual units are in one ${unit}) for **${rName}**. Please tell me how many individual units you need.`;
+          } else {
+            qty = rawQty * packSize;
+            packNote = ` (${rawQty} ${unit}${rawQty === 1 ? '' : 's'} × ${packSize} units/${unit})`;
+          }
+        }
+        if (!qtyText) {
+          if (isBackup) {
+            const backupStockNote = stockNum !== null ? `backup stock shows **${stockNum}**` : 'availability unconfirmed';
+            qtyText = unitPrice !== null
+              ? `According to backup records, **${qty} × ${rName}**${packNote} would be **${formatMoney(unitPrice * qty, cur)}** (${formatMoney(unitPrice, cur)} each; ${backupStockNote}). Live availability and pricing cannot be confirmed right now.`
+              : `According to backup records, I cannot confirm the current price or availability of **${qty} × ${rName}**${packNote} right now.`;
+          } else if (asksBuy && stockNum !== null && qty > stockNum) {
+            qtyText = stockNum <= 0
+              ? `Sorry, **${rName}** is currently **out of stock**, so **${qty}** units${packNote} aren't available.`
+              : `Sorry, we only have **${stockNum}** unit${stockNum === 1 ? '' : 's'} of **${rName}** in stock right now, so **${qty}**${packNote} aren't available. You can order up to **${stockNum}**.`;
+          } else if (stockNum === null) {
+            // NEVER confirm availability for a requested quantity when numeric stock is unknown!
+            qtyText = unitPrice !== null
+              ? `**${qty} × ${rName}**${packNote} would cost **${formatMoney(unitPrice * qty, cur)}** (${formatMoney(unitPrice, cur)} each). I cannot currently confirm whether **${qty}** unit${qty === 1 ? '' : 's'} ${qty === 1 ? 'is' : 'are'} available.`
+              : `I cannot currently confirm the price or whether **${qty}** unit${qty === 1 ? '' : 's'} of **${rName}**${packNote} ${qty === 1 ? 'is' : 'are'} available.`;
+          } else if (unitPrice !== null) {
+            const total = unitPrice * qty;
+            const availNote = qty <= stockNum ? ` (${stockNum} in stock)` : ` (only ${stockNum} currently in stock)`;
+            qtyText = asksBuy
+              ? `Yes, **${qty}** unit${qty === 1 ? '' : 's'} of **${rName}**${packNote} are available${availNote}. Total: **${formatMoney(total, cur)}** (${qty} × ${formatMoney(unitPrice, cur)}).`
+              : `**${qty} × ${rName}**${packNote} would be **${formatMoney(total, cur)}** (${formatMoney(unitPrice, cur)} each)${availNote}.`;
+          } else {
+            qtyText = `I don't have a confirmed unit price for **${rName}** to calculate the total for **${qty}**${packNote}.`;
+          }
         }
         if (plan.requestedCurrency && plan.requestedCurrency !== cur) {
           qtyText += ` (Currency conversion from ${cur} to ${plan.requestedCurrency} isn't configured.)`;
@@ -1291,7 +1416,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           records: [rec],
           sources: [{ label: conn.name, type: conn.type }],
           unavailableSources: unavail,
-          freshnessStatus: unavail.length ? 'stale_backup' : 'current',
+          freshnessStatus: isBackup ? 'stale_backup' : 'current',
           matched: true,
           intent: asksBuy ? 'inventory' : 'product_price',
           nextQueryState: {
@@ -1299,7 +1424,9 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
             capability: conn.capability,
             connectorId: conn.id,
             selectedProduct: rec,
-            lastRecords: [rec]
+            lastRecords: [rec],
+            unavailableSources: unavail,
+            freshnessStatus: isBackup ? 'stale_backup' : 'current'
           }
         };
       }
@@ -1334,7 +1461,9 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           excludeCategory: [],
           excludeKeywords: [],
           selectedProduct: rec,
-          lastRecords: [rec]
+          lastRecords: [rec],
+          unavailableSources: unavail,
+          freshnessStatus: unavail.length ? 'stale_backup' : 'current'
         }
       };
     }
@@ -1369,7 +1498,9 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
             connectorId: res.primaryId,
             ...params,
             selectedProduct: res.records.length === 1 ? res.records[0] : null,
-            lastRecords: res.records
+            lastRecords: res.records,
+            unavailableSources: res.unavailableSources || [],
+            freshnessStatus: res.freshnessStatus || 'current'
           }
         };
       }
@@ -1523,7 +1654,9 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
             connectorId: res.primaryId,
             ...params,
             selectedProduct: res.records.length === 1 ? res.records[0] : null,
-            lastRecords: res.records
+            lastRecords: res.records,
+            unavailableSources: res.unavailableSources || [],
+            freshnessStatus: res.freshnessStatus || 'current'
           }
         };
       }
