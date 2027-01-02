@@ -13,26 +13,31 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { JsonConnector } = require('../backend/connectors/json-connector');
 const { routeWithDeterministicAgent } = require('../backend/agent/tool-router');
 const { applyStateUpdate, MAX_QUOTATION_ITEMS } = require('../backend/intelligence/conversation-state');
 
-async function startTempServer(port) {
+async function startTempServer(port, storeDir) {
   const serverPath = path.join(__dirname, '..', 'backend', 'server.js');
   const child = spawn(process.execPath, [serverPath], {
     env: {
       ...process.env,
       PORT: String(port),
+      STORE_DIR: storeDir,
       ADMIN_API_KEY: 'test-v16-admin-key',
       CUSTOMER_TOKEN_SECRET: 'test-v16-cust-secret'
     },
     stdio: 'pipe'
   });
+  let stderrBuf = '';
+  child.stderr.on('data', d => { stderrBuf += d.toString(); });
   const base = `http://127.0.0.1:${port}`;
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Server start timeout')), 9000);
+    const timer = setTimeout(() => reject(new Error(`Server start timeout${stderrBuf ? `: ${stderrBuf}` : ''}`)), 12000);
     const poll = async () => {
       try {
         const r = await fetch(`${base}/api/health`);
@@ -40,18 +45,27 @@ async function startTempServer(port) {
       } catch {}
       setTimeout(poll, 120);
     };
+    child.once('exit', code => { clearTimeout(timer); reject(new Error(`Server exited early (${code})${stderrBuf ? `: ${stderrBuf}` : ''}`)); });
     poll();
   });
   return { child, base };
+}
+
+async function stopChild(child) {
+  if (!child || child.exitCode !== null) return;
+  const exited = new Promise(resolve => child.once('exit', resolve));
+  child.kill();
+  await exited;
 }
 
 describe('v16 P0-1 & P0-2: Business-rule preservation across spreadsheet replace & dashboard publish', () => {
   it('preserves paise price conversion and inactive-product exclusion across refreshes without resubmitting rules', async () => {
     const cfgId = `v16-rules-${Date.now().toString(36)}`;
     const sourceName = 'V16 Rules Sheet';
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ec-v16-rules-'));
     const adminHeaders = { 'Content-Type': 'application/json', 'X-Admin-Key': 'test-v16-admin-key' };
     const port = 41000 + Math.floor(Math.random() * 2000);
-    const { child, base } = await startTempServer(port);
+    const { child, base } = await startTempServer(port, tmpDir);
     let connId = null;
 
     try {
@@ -144,7 +158,8 @@ describe('v16 P0-1 & P0-2: Business-rule preservation across spreadsheet replace
       if (connId) await fetch(`${base}/api/admin/connectors/${connId}`, { method: 'DELETE', headers: { 'X-Admin-Key': 'test-v16-admin-key' } });
       await fetch(`${base}/api/admin/configs/${cfgId}`, { method: 'DELETE', headers: { 'X-Admin-Key': 'test-v16-admin-key' } });
     } finally {
-      child.kill('SIGTERM');
+      await stopChild(child);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });
@@ -181,9 +196,10 @@ describe('v16 P1-1, P1-2, P1-3: Unified single-item state, recap questions & cat
   it('supports single-item start -> add -> recap AND preserves quotation across live price update over HTTP', async () => {
     const cfgId = `v16-qt-${Date.now().toString(36)}`;
     const sourceName = 'Fan Sheet V16';
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ec-v16-qt-'));
     const adminHeaders = { 'Content-Type': 'application/json', 'X-Admin-Key': 'test-v16-admin-key' };
     const port = 43000 + Math.floor(Math.random() * 2000);
-    const { child, base } = await startTempServer(port);
+    const { child, base } = await startTempServer(port, tmpDir);
     let connId = null;
 
     try {
@@ -237,7 +253,8 @@ describe('v16 P1-1, P1-2, P1-3: Unified single-item state, recap questions & cat
       if (connId) await fetch(`${base}/api/admin/connectors/${connId}`, { method: 'DELETE', headers: { 'X-Admin-Key': 'test-v16-admin-key' } });
       await fetch(`${base}/api/admin/configs/${cfgId}`, { method: 'DELETE', headers: { 'X-Admin-Key': 'test-v16-admin-key' } });
     } finally {
-      child.kill('SIGTERM');
+      await stopChild(child);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

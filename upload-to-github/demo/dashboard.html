@@ -481,7 +481,10 @@
           <div id="cn-guided-sqlite" class="grid-2 hidden">
             <div class="field"><label for="cn-sq-path">SQLite file path inside data/</label><input id="cn-sq-path" placeholder="catalog/shop.sqlite" /></div>
             <div class="field"><label for="cn-sq-table">Table or view name</label><input id="cn-sq-table" placeholder="products" /></div>
+            <div class="field"><label for="cn-sq-sku">SKU / ID column (optional)</label><input id="cn-sq-sku" placeholder="sku or id" /></div>
+            <div class="field"><label for="cn-sq-search">Searchable columns (comma-separated)</label><input id="cn-sq-search" placeholder="name, description, category" /></div>
             <div class="field"><label for="cn-sq-price">Price column (optional)</label><input id="cn-sq-price" placeholder="price" /></div>
+            <div class="field"><label for="cn-sq-currency">Currency column (optional)</label><input id="cn-sq-currency" placeholder="currency" /></div>
             <div class="field"><label for="cn-sq-stock">Stock column (optional)</label><input id="cn-sq-stock" placeholder="stock" /></div>
             <div class="field"><label for="cn-sq-cat">Category column (optional)</label><input id="cn-sq-cat" placeholder="category" /></div>
             <div class="field"><label for="cn-sq-name">Product name column (optional)</label><input id="cn-sq-name" placeholder="name" /></div>
@@ -999,7 +1002,10 @@
             filePath: document.getElementById('cn-sq-path').value.trim(),
             table: tbl,
             allowedTables: tbl ? [tbl] : [],
+            skuColumn: document.getElementById('cn-sq-sku').value.trim(),
+            searchableColumns: document.getElementById('cn-sq-search').value.split(',').map(s => s.trim()).filter(Boolean),
             priceColumn: document.getElementById('cn-sq-price').value.trim(),
+            currencyColumn: document.getElementById('cn-sq-currency').value.trim(),
             stockColumn: document.getElementById('cn-sq-stock').value.trim(),
             categoryColumn: document.getElementById('cn-sq-cat').value.trim(),
             nameColumn: document.getElementById('cn-sq-name').value.trim()

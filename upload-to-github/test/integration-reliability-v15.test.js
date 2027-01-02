@@ -34,9 +34,11 @@ async function startTempServer(port, extraEnv = {}) {
     },
     stdio: 'pipe'
   });
+  let stderrBuf = '';
+  child.stderr.on('data', d => { stderrBuf += d.toString(); });
   const base = `http://127.0.0.1:${port}`;
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Server start timeout')), 9000);
+    const timer = setTimeout(() => reject(new Error(`Server start timeout${stderrBuf ? `: ${stderrBuf}` : ''}`)), 12000);
     const poll = async () => {
       try {
         const r = await fetch(`${base}/api/health`);
@@ -44,18 +46,27 @@ async function startTempServer(port, extraEnv = {}) {
       } catch {}
       setTimeout(poll, 120);
     };
+    child.once('exit', code => { clearTimeout(timer); reject(new Error(`Server exited early (${code})${stderrBuf ? `: ${stderrBuf}` : ''}`)); });
     poll();
   });
   return { child, base };
+}
+
+async function stopChild(child) {
+  if (!child || child.exitCode !== null) return;
+  const exited = new Promise(resolve => child.once('exit', resolve));
+  child.kill();
+  await exited;
 }
 
 describe('v15 #1: Connector privacy lifecycle across spreadsheet replace, publish, PATCH & restart', () => {
   it('preserves privacy, disabled state, priority, and cloudAllowedFields across real HTTP workflows & restart', async () => {
     const cfgId = `v15-priv-${Date.now().toString(36)}`;
     const sourceName = 'V15 Private Sheet';
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ec-v15-iso-'));
     const adminHeaders = { 'Content-Type': 'application/json', 'X-Admin-Key': 'test-v15-admin-key' };
     const port1 = 35000 + Math.floor(Math.random() * 2000);
-    const { child: s1, base: b1 } = await startTempServer(port1);
+    const { child: s1, base: b1 } = await startTempServer(port1, { STORE_DIR: tmpDir });
     let connectorId = null;
 
     try {
@@ -135,12 +146,12 @@ describe('v15 #1: Connector privacy lifecycle across spreadsheet replace, publis
       assert.equal(pubRes.savedConnector.enabled, false);
       assert.equal(pubRes.savedConnector.priority, 80);
     } finally {
-      s1.kill('SIGTERM');
+      await stopChild(s1);
     }
 
     // 5. Restart fresh server process & verify persisted restrictions survived!
     const port2 = 37000 + Math.floor(Math.random() * 2000);
-    const { child: s2, base: b2 } = await startTempServer(port2);
+    const { child: s2, base: b2 } = await startTempServer(port2, { STORE_DIR: tmpDir });
     try {
       const listRes = await (await fetch(`${b2}/api/admin/connectors?configId=${cfgId}`, {
         headers: { 'X-Admin-Key': 'test-v15-admin-key' }
@@ -157,7 +168,8 @@ describe('v15 #1: Connector privacy lifecycle across spreadsheet replace, publis
       await fetch(`${b2}/api/admin/connectors/${connectorId}`, { method: 'DELETE', headers: { 'X-Admin-Key': 'test-v15-admin-key' } });
       await fetch(`${b2}/api/admin/configs/${cfgId}`, { method: 'DELETE', headers: { 'X-Admin-Key': 'test-v15-admin-key' } });
     } finally {
-      s2.kill('SIGTERM');
+      await stopChild(s2);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
@@ -281,8 +293,11 @@ describe('v15 #2 & #3: Purchase correction completeness & multi-turn quotation s
       assert.ok(!t3.response.includes('Table Fan'), `Turn 3 should have removed Table Fan:\n${t3.response}`);
       assert.ok(t3.response.includes('₹2,397'), `Turn 3 expected ₹2,397:\n${t3.response}`);
 
-      // Clear history clears quotation state cleanly
-      await fetch(`${base}/api/chat/history/sess_mt?configId=${cfgId}`, { method: 'DELETE' });
+      // Clear history clears quotation state cleanly (requires server-issued sessionToken!)
+      await fetch(`${base}/api/chat/history/sess_mt?configId=${cfgId}`, {
+        method: 'DELETE',
+        headers: t3.sessionToken ? { 'X-Session-Token': t3.sessionToken } : {}
+      });
       const afterClear = await (await fetch(`${base}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -294,7 +309,7 @@ describe('v15 #2 & #3: Purchase correction completeness & multi-turn quotation s
       if (connId) await fetch(`${base}/api/admin/connectors/${connId}`, { method: 'DELETE', headers: { 'X-Admin-Key': 'test-v15-admin-key' } });
       await fetch(`${base}/api/admin/configs/${cfgId}`, { method: 'DELETE', headers: { 'X-Admin-Key': 'test-v15-admin-key' } });
     } finally {
-      child.kill('SIGTERM');
+      await stopChild(child);
     }
   });
 });

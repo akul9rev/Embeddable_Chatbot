@@ -226,6 +226,7 @@ function getOrCreateSession(sessionId, configId) {
     const nowIso = new Date().toISOString();
     session = {
       id: sessionId,
+      sessionToken: crypto.randomBytes(24).toString('base64url'),
       configId: sanitizeConfigId(configId),
       messages: [],
       createdAt: nowIso,
@@ -659,6 +660,7 @@ app.post('/api/chat', chatRateLimit, async (req, res) => {
     response: result.response,
     cards: result.cards || [],
     sessionId,
+    sessionToken: session.sessionToken,
     isAI: result.isAI,
     source: result.source,
     engine: result.engine,
@@ -731,7 +733,7 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
   });
 
   const activeCloud = providerRegistry.getActiveProvider();
-  sendEvent('meta', { sessionId, isAI: Boolean(activeCloud), localProfile: embeddingService.getActiveProfile() });
+  sendEvent('meta', { sessionId, sessionToken: session.sessionToken, isAI: Boolean(activeCloud), localProfile: embeddingService.getActiveProfile() });
 
   let emittedAnyChunk = false;
   const result = await orchestrator.handleMessage({
@@ -803,6 +805,26 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
   return res.end();
 });
 
+function verifySessionHistoryAuth(req, configId, session) {
+  // 1. Scoped admin key / superadmin access
+  const adminKey = (req.get('X-Admin-Key') || '').trim();
+  if (adminKey) {
+    const globalKey = (process.env.ADMIN_API_KEY || '').trim();
+    if (globalKey && safeEqual(globalKey, adminKey)) return true;
+    try {
+      const bizKeys = JSON.parse(process.env.BUSINESS_API_KEYS || '{}');
+      const expected = bizKeys && typeof bizKeys === 'object' ? bizKeys[String(configId).toLowerCase()] : null;
+      if (typeof expected === 'string' && safeEqual(expected, adminKey)) return true;
+    } catch {}
+  }
+  // 2. Server-issued session ownership token
+  const authHeader = req.get('Authorization') || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const provided = (req.get('X-Session-Token') || bearer || '').trim();
+  if (!provided || !session?.sessionToken) return false;
+  return safeEqual(session.sessionToken, provided);
+}
+
 app.get('/api/chat/history/:sessionId', (req, res) => {
   const sessionId = String(req.params.sessionId || '').trim();
   const rawConfigId = req.query.configId === undefined || req.query.configId === '' ? 'default' : String(req.query.configId).trim();
@@ -812,7 +834,12 @@ app.get('/api/chat/history/:sessionId', (req, res) => {
   const configId = sanitizeConfigId(rawConfigId);
   const session = chatSessions.get(sessionMapKey(configId, sessionId));
   if (!session) {
+    const provided = (req.get('X-Session-Token') || req.get('X-Admin-Key') || '').trim();
+    if (!provided) return res.status(401).json({ success: false, error: 'Session token required.' });
     return res.json({ success: true, messages: [], sessionId, configId });
+  }
+  if (!verifySessionHistoryAuth(req, configId, session)) {
+    return res.status(401).json({ success: false, error: 'Valid session ownership token required.' });
   }
   return res.json({
     success: true,
@@ -831,8 +858,17 @@ app.delete('/api/chat/history/:sessionId', (req, res) => {
     return res.status(400).json({ success: false, error: 'Invalid configId.' });
   }
   const configId = sanitizeConfigId(rawConfigId);
-  // Strictly scoped to requested configId (never delete another tenant's session!)
-  const cleared = chatSessions.delete(sessionMapKey(configId, sessionId));
+  const key = sessionMapKey(configId, sessionId);
+  const session = chatSessions.get(key);
+  if (!session) {
+    const provided = (req.get('X-Session-Token') || req.get('X-Admin-Key') || '').trim();
+    if (!provided) return res.status(401).json({ success: false, error: 'Session token required.' });
+    return res.json({ success: true, cleared: false, sessionId, configId });
+  }
+  if (!verifySessionHistoryAuth(req, configId, session)) {
+    return res.status(401).json({ success: false, error: 'Valid session ownership token required.' });
+  }
+  const cleared = chatSessions.delete(key);
   return res.json({ success: true, cleared, sessionId, configId });
 });
 
@@ -1784,13 +1820,26 @@ app.post('/api/admin/storage/migrate', authenticateAdmin, async (req, res) => {
     return res.status(403).json({ success: false, error: 'Only superadmin can run storage migrations.' });
   }
   try {
-    const sourceDir = path.join(__dirname, '..', 'data', 'store');
+    const defaultLegacyDir = process.env.LEGACY_STORE_DIR
+      ? path.resolve(process.env.LEGACY_STORE_DIR)
+      : (process.env.STORE_DIR ? path.resolve(process.env.STORE_DIR) : path.join(__dirname, '..', 'data', 'store'));
+    let sourceDir = defaultLegacyDir;
+    if (req.body?.confirmLegacySource === true && typeof req.body?.sourceDir === 'string' && req.body.sourceDir.trim()) {
+      const candidate = path.resolve(req.body.sourceDir.trim());
+      const allowedRoots = [defaultLegacyDir, path.join(__dirname, '..', 'data', 'store')];
+      if (!allowedRoots.some(root => candidate === root || candidate.startsWith(root + path.sep))) {
+        return res.status(400).json({ success: false, error: 'Migration sourceDir must match configured LEGACY_STORE_DIR / STORE_DIR.' });
+      }
+      sourceDir = candidate;
+    }
     const report = await migrateJsonDirToAdapter({
       sourceDir,
       targetAdapter: storage,
-      dryRun: req.body?.dryRun === true
+      dryRun: req.body?.dryRun === true,
+      overwrite: req.body?.overwrite === true,
+      preserveExpired: req.body?.preserveExpired !== false
     });
-    return res.json({ success: true, report });
+    return res.status(report.verified ? 200 : 400).json({ success: report.verified, report });
   } catch (error) {
     return res.status(400).json({ success: false, error: error.message });
   }

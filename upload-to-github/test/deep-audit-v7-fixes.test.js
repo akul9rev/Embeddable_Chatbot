@@ -284,11 +284,20 @@ describe('Deep Audit v7 — HTTP Security & Tenant Isolation', () => {
       assert.equal(chatRes.status, 200);
       assert.ok('freshnessStatus' in chatJson);
 
-      const delOther = await fetch(`${base}/api/chat/history/sess_v7_iso?configId=other-tenant`, { method: 'DELETE' });
+      const delOther = await fetch(`${base}/api/chat/history/sess_v7_iso?configId=other-tenant`, {
+        method: 'DELETE',
+        headers: { 'X-Session-Token': chatJson.sessionToken }
+      });
       const delOtherJson = await delOther.json();
       assert.equal(delOtherJson.cleared, false);
 
-      const delOwn = await fetch(`${base}/api/chat/history/sess_v7_iso?configId=default`, { method: 'DELETE' });
+      const delUnauth = await fetch(`${base}/api/chat/history/sess_v7_iso?configId=default`, { method: 'DELETE' });
+      assert.equal(delUnauth.status, 401);
+
+      const delOwn = await fetch(`${base}/api/chat/history/sess_v7_iso?configId=default`, {
+        method: 'DELETE',
+        headers: { 'X-Session-Token': chatJson.sessionToken }
+      });
       const delOwnJson = await delOwn.json();
       assert.equal(delOwnJson.cleared, true);
 

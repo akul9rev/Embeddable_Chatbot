@@ -169,7 +169,17 @@ const MIGRATIONS = [
 
       CREATE TABLE IF NOT EXISTS ec_migrated_events (
         event_key TEXT PRIMARY KEY,
+        config_id TEXT NOT NULL DEFAULT '',
         migrated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ec_migration_runs (
+        id TEXT PRIMARY KEY,
+        source_fingerprint TEXT NOT NULL,
+        source_dir TEXT NOT NULL,
+        status TEXT NOT NULL,
+        summary_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
       );
     `
   }
@@ -251,6 +261,13 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
         this.db.prepare('INSERT INTO ec_schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
           .run(mig.version, mig.name, new Date().toISOString());
       });
+    }
+    // Backwards-compatible column upgrade for existing v4.0 SQLite DBs
+    this.db.exec(`CREATE TABLE IF NOT EXISTS ec_migrated_events (event_key TEXT PRIMARY KEY, config_id TEXT NOT NULL DEFAULT '', migrated_at TEXT NOT NULL);`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS ec_migration_runs (id TEXT PRIMARY KEY, source_fingerprint TEXT NOT NULL, source_dir TEXT NOT NULL, status TEXT NOT NULL, summary_json TEXT NOT NULL, created_at TEXT NOT NULL);`);
+    const meCols = this.db.prepare('PRAGMA table_info(ec_migrated_events)').all().map(c => c.name);
+    if (!meCols.includes('config_id')) {
+      this.db.exec("ALTER TABLE ec_migrated_events ADD COLUMN config_id TEXT NOT NULL DEFAULT '';");
     }
   }
 
@@ -585,7 +602,7 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
 
   async saveConversation(session, options = {}) {
     await this.ensureReady();
-    if (options.retentionDays) {
+    if (options.retentionDays && options.skipRetentionPrune !== true) {
       await this.pruneExpiredConversations(options.retentionDays);
     }
     const msgs = (Array.isArray(session.messages) ? session.messages : [])
@@ -1012,28 +1029,34 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
       .map(r => ({ configId: r.configId, version: Number(r.version) || 1, profile: safeJsonParse(r.profileJson, null), updatedAt: r.updatedAt }))
       .filter(byScope);
 
+    const counts = {
+      configs: configs.length,
+      configVersions: configs.reduce((sum, c) => sum + c.versions.length, 0),
+      connectors: connectors.length,
+      businessProfiles: businessProfiles.length,
+      leads: leads.length,
+      conversations: conversations.length,
+      unanswered: unanswered.length,
+      feedback: feedback.length,
+      analyticsEvents: analyticsEvents.length
+    };
+    const payload = { configs, connectors, businessProfiles, leads, conversations, unanswered, feedback, analyticsEvents };
+    const sha256 = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+    const exportedAt = new Date().toISOString();
+
     return {
-      exportedAt: new Date().toISOString(),
-      storageMode: this.mode,
-      counts: {
-        configs: configs.length,
-        configVersions: configs.reduce((sum, c) => sum + c.versions.length, 0),
-        connectors: connectors.length,
-        businessProfiles: businessProfiles.length,
-        leads: leads.length,
-        conversations: conversations.length,
-        unanswered: unanswered.length,
-        feedback: feedback.length,
-        analyticsEvents: analyticsEvents.length
+      manifest: {
+        format: 'embeddable-chatbot-export',
+        schemaVersion: 1,
+        exportedAt,
+        storageMode: this.mode,
+        counts,
+        sha256
       },
-      configs,
-      connectors,
-      businessProfiles,
-      leads,
-      conversations,
-      unanswered,
-      feedback,
-      analyticsEvents
+      exportedAt,
+      storageMode: this.mode,
+      counts,
+      ...payload
     };
   }
 
@@ -1057,7 +1080,7 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
     const status = published ? 'published' : 'draft';
     const isDemo = Boolean(rec.isDemo || published?.isDemo || draft?.isDemo);
 
-    this._withTx(() => {
+    const apply = () => {
       this.db.prepare(`
         INSERT INTO ec_configs (id, is_demo, draft_json, published_json, version, status, updated_at, published_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -1096,7 +1119,9 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
           VALUES (?, ?, ?, ?, ?)
         `).run(id, Number(published.version) || maxVer, JSON.stringify(published), 'Migrated published version', rec.publishedAt || rec.updatedAt || nowIso);
       }
-    });
+    };
+    if (this._inTx) apply();
+    else this._withTx(apply);
   }
 
   async importUnansweredRecord(item = {}) {
@@ -1124,9 +1149,9 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
 
   async importAnalyticsEvent(ev = {}, sourceKey = null) {
     await this.ensureReady();
-    this.db.exec(`CREATE TABLE IF NOT EXISTS ec_migrated_events (event_key TEXT PRIMARY KEY, migrated_at TEXT NOT NULL);`);
+    const cid = sanitizeConfigId(ev.configId || 'default');
     const dedupeKey = sourceKey || crypto.createHash('sha256').update(JSON.stringify({
-      c: sanitizeConfigId(ev.configId || 'default'),
+      c: cid,
       t: String(ev.eventType || ''),
       s: String(ev.sessionId || ''),
       at: String(ev.createdAt || ''),
@@ -1134,49 +1159,123 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
     })).digest('hex');
     const existing = this.db.prepare('SELECT 1 FROM ec_migrated_events WHERE event_key = ?').get(dedupeKey);
     if (existing) return false;
-    this._withTx(() => {
-      this.db.prepare('INSERT INTO ec_migrated_events (event_key, migrated_at) VALUES (?, ?)').run(dedupeKey, new Date().toISOString());
+    const apply = () => {
+      this.db.prepare('INSERT INTO ec_migrated_events (event_key, config_id, migrated_at) VALUES (?, ?, ?)').run(dedupeKey, cid, new Date().toISOString());
       this.db.prepare('INSERT INTO ec_analytics_events (config_id, event_type, session_id, meta_json, created_at) VALUES (?, ?, ?, ?, ?)')
-        .run(sanitizeConfigId(ev.configId || 'default'), String(ev.eventType || 'event'), String(ev.sessionId || '').slice(0, 128), JSON.stringify(ev.meta || {}), ev.createdAt || new Date().toISOString());
-    });
+        .run(cid, String(ev.eventType || 'event'), String(ev.sessionId || '').slice(0, 128), JSON.stringify(ev.meta || {}), ev.createdAt || new Date().toISOString());
+    };
+    if (this._inTx) apply();
+    else this._withTx(apply);
     return true;
+  }
+
+  validateExportSnapshot(snapshot) {
+    const errors = [];
+    if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+      return { ok: false, errors: ['Backup snapshot must be a JSON object.'] };
+    }
+    const REQUIRED_SECTIONS = ['configs', 'connectors', 'businessProfiles', 'leads', 'conversations', 'unanswered', 'feedback', 'analyticsEvents'];
+    if (!snapshot.manifest || typeof snapshot.manifest !== 'object') {
+      errors.push('Missing required backup manifest.');
+    } else {
+      if (snapshot.manifest.format !== 'embeddable-chatbot-export') {
+        errors.push(`Invalid manifest format "${snapshot.manifest.format}".`);
+      }
+      if (snapshot.manifest.schemaVersion !== 1) {
+        errors.push(`Unsupported manifest schemaVersion "${snapshot.manifest.schemaVersion}".`);
+      }
+    }
+    for (const sec of REQUIRED_SECTIONS) {
+      if (!Array.isArray(snapshot[sec])) {
+        errors.push(`Missing or invalid required section "${sec}" (expected array).`);
+      }
+    }
+    if (errors.length === 0 && snapshot.manifest?.sha256) {
+      const payload = {};
+      for (const sec of REQUIRED_SECTIONS) payload[sec] = snapshot[sec];
+      const computed = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+      if (computed !== snapshot.manifest.sha256) {
+        errors.push('Backup checksum mismatch (sha256 integrity verification failed).');
+      }
+    }
+    if (errors.length === 0 && snapshot.manifest?.counts) {
+      for (const sec of REQUIRED_SECTIONS) {
+        if (snapshot.manifest.counts[sec] !== undefined && Number(snapshot.manifest.counts[sec]) !== snapshot[sec].length) {
+          errors.push(`Manifest count mismatch for "${sec}": expected ${snapshot.manifest.counts[sec]}, got ${snapshot[sec].length}.`);
+        }
+      }
+    }
+    return { ok: errors.length === 0, errors };
   }
 
   async restoreFromExport(snapshot) {
     await this.ensureReady();
-    if (!snapshot || typeof snapshot !== 'object') throw new Error('Invalid export snapshot.');
-    for (const c of (Array.isArray(snapshot.configs) ? snapshot.configs : [])) {
-      await this.importConfigRecord(c.id, c);
+    const val = this.validateExportSnapshot(snapshot);
+    if (!val.ok) {
+      throw new Error(`Invalid backup snapshot: ${val.errors.join(' ')}`);
     }
-    for (const conn of (Array.isArray(snapshot.connectors) ? snapshot.connectors : [])) {
-      await this.saveConnectorDef(conn);
+
+    // Run entire restoration atomically inside a single transaction!
+    this.db.exec('BEGIN IMMEDIATE');
+    this._inTx = true;
+    try {
+      for (const c of snapshot.configs) {
+        if (!c || typeof c !== 'object' || !c.id) throw new Error('Invalid config entry in backup snapshot.');
+        await this.importConfigRecord(c.id, c);
+      }
+      for (const conn of snapshot.connectors) {
+        if (!conn || typeof conn !== 'object' || !conn.id) throw new Error('Invalid connector entry in backup snapshot.');
+        await this.saveConnectorDef(conn);
+      }
+      for (const bp of snapshot.businessProfiles) {
+        if (!bp || !bp.configId || !bp.profile) throw new Error('Invalid businessProfile entry in backup snapshot.');
+        await this.saveBusinessProfile(bp.configId, bp.profile);
+      }
+      for (const l of snapshot.leads) {
+        if (!l || typeof l !== 'object' || !l.id) throw new Error('Invalid lead entry in backup snapshot.');
+        await this.saveLead(l);
+      }
+      for (const conv of snapshot.conversations) {
+        if (!conv || typeof conv !== 'object' || !(conv.sessionId || conv.id)) throw new Error('Invalid conversation entry in backup snapshot.');
+        await this.saveConversation({
+          id: conv.sessionId || conv.id,
+          configId: conv.configId || 'default',
+          messages: Array.isArray(conv.messages) ? conv.messages : [],
+          createdAt: conv.createdAt,
+          lastActivity: conv.updatedAt
+        }, { skipRetentionPrune: true });
+        if (conv.resolved) await this.setConversationResolved(conv.sessionId || conv.id, true, null);
+      }
+      for (const u of snapshot.unanswered) {
+        if (!u || typeof u !== 'object' || !u.topicKey) throw new Error('Invalid unanswered entry in backup snapshot.');
+        await this.importUnansweredRecord(u);
+      }
+      for (const fb of snapshot.feedback) {
+        if (!fb || typeof fb !== 'object' || !fb.id) throw new Error('Invalid feedback entry in backup snapshot.');
+        await this.saveFeedback(fb);
+      }
+      for (let i = 0; i < snapshot.analyticsEvents.length; i += 1) {
+        const ev = snapshot.analyticsEvents[i];
+        if (!ev || typeof ev !== 'object' || !ev.eventType) throw new Error('Invalid analyticsEvent entry in backup snapshot.');
+        await this.importAnalyticsEvent(ev, `restore:${ev.configId || 'default'}:${ev.id ?? i}:${ev.createdAt || ''}:${ev.eventType}`);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw err;
+    } finally {
+      this._inTx = false;
     }
-    for (const bp of (Array.isArray(snapshot.businessProfiles) ? snapshot.businessProfiles : [])) {
-      if (bp?.configId && bp?.profile) await this.saveBusinessProfile(bp.configId, bp.profile);
-    }
-    for (const l of (Array.isArray(snapshot.leads) ? snapshot.leads : [])) {
-      await this.saveLead(l);
-    }
-    for (const conv of (Array.isArray(snapshot.conversations) ? snapshot.conversations : [])) {
-      await this.saveConversation({
-        id: conv.sessionId || conv.id,
-        configId: conv.configId || 'default',
-        messages: Array.isArray(conv.messages) ? conv.messages : [],
-        createdAt: conv.createdAt,
-        lastActivity: conv.updatedAt
-      }, { retentionDays: 365 });
-      if (conv.resolved) await this.setConversationResolved(conv.sessionId || conv.id, true, null);
-    }
-    for (const u of (Array.isArray(snapshot.unanswered) ? snapshot.unanswered : [])) {
-      await this.importUnansweredRecord(u);
-    }
-    for (const fb of (Array.isArray(snapshot.feedback) ? snapshot.feedback : [])) {
-      await this.saveFeedback(fb);
-    }
-    for (let i = 0; i < (Array.isArray(snapshot.analyticsEvents) ? snapshot.analyticsEvents.length : 0); i += 1) {
-      await this.importAnalyticsEvent(snapshot.analyticsEvents[i], `restore:${snapshot.analyticsEvents[i].id ?? i}:${snapshot.analyticsEvents[i].createdAt || ''}:${snapshot.analyticsEvents[i].eventType || ''}`);
-    }
-    return { ok: true, summary: await this.getStorageSummary() };
+
+    const summary = await this.getStorageSummary();
+    return { ok: true, restoredCounts: snapshot.manifest.counts, summary };
+  }
+
+  recordMigrationRun({ sourceFingerprint, sourceDir, status, summary }) {
+    const id = 'mig_' + crypto.randomBytes(6).toString('hex');
+    this.db.prepare('INSERT INTO ec_migration_runs (id, source_fingerprint, source_dir, status, summary_json, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, String(sourceFingerprint || ''), String(sourceDir || ''), String(status || 'unknown'), JSON.stringify(summary || {}), new Date().toISOString());
+    return id;
   }
 
   async deleteBusinessData(configId) {
@@ -1191,6 +1290,7 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
         unanswered: this.db.prepare('DELETE FROM ec_unanswered WHERE config_id = ?').run(id).changes,
         feedback: this.db.prepare('DELETE FROM ec_feedback WHERE config_id = ?').run(id).changes,
         analyticsEvents: this.db.prepare('DELETE FROM ec_analytics_events WHERE config_id = ?').run(id).changes,
+        migratedEventKeys: this.db.prepare('DELETE FROM ec_migrated_events WHERE config_id = ?').run(id).changes,
         connectors: this.db.prepare('DELETE FROM ec_connectors WHERE config_id = ?').run(id).changes,
         profiles: this.db.prepare('DELETE FROM ec_business_profiles WHERE config_id = ?').run(id).changes
       };

@@ -1,18 +1,19 @@
 'use strict';
 
 /**
- * Read-Only SQLite Business Data Connector (v4.0) using Node's native `node:sqlite`.
+ * Read-Only SQLite Business Data Connector (v4.1) using Node's native `node:sqlite`.
  *
- * Security & Correctness guarantees:
+ * Security & Financial Correctness guarantees:
  * - Strictly opened with `{ readOnly: true }`.
  * - Path restricted through `resolveSafeLocalPath()` (blocks `data/store/` & symlink escapes).
  * - Allowlisted tables and columns only; identifier validation regex prevents SQL injection.
  * - Parameterized values only (`?`).
- * - Consistent strict numeric parsing (`ec_num` deterministic SQL function) across
- *   filtering, sorting, aggregation, AND output normalization so `"1,499"` NEVER becomes `1`
- *   and ambiguous regional strings like `"1.499,00"` are rejected cleanly instead of misread!
- * - Shared `_buildWhereClause()` used by BOTH `query()` and `aggregate()`, rejecting
- *   unsupported filter constraints loudly instead of silently ignoring them.
+ * - Strict currency-aware numeric parsing (`ec_num` deterministic SQL function):
+ *   - Handles 799, "799", "1,499", "₹1,499.50", "$19.99", "12,34,567" (Indian grouping).
+ *   - Rejects ambiguous regional strings like "1.499,00" to `null` (NEVER silently guesses!).
+ *   - Never compares or aggregates mixed currencies (INR vs USD) without explicit currency filter.
+ *   - Flags `incomplete: true` with `excludedUnparseableCount` whenever any matching row has an
+ *     ambiguous/unparseable price during numeric aggregation.
  */
 
 const fs = require('node:fs');
@@ -36,11 +37,6 @@ function qIdent(name) {
   return `"${String(name).replace(/"/g, '""')}"`;
 }
 
-/**
- * Strict numeric parser for prices/quantities stored as TEXT or numbers.
- * Accepts: 799, "799", "1,499", "₹1,499.50", "$19.99", "12,34,567" (Indian grouping).
- * Rejects (returns null): ambiguous European "1.499,00", negative, Infinity, NaN, formulas.
- */
 function parseStrictNumeric(raw) {
   if (raw === null || raw === undefined || raw === '') return null;
   if (typeof raw === 'number') return Number.isFinite(raw) && raw >= 0 ? raw : null;
@@ -49,18 +45,27 @@ function parseStrictNumeric(raw) {
   const stripped = s
     .replace(/\b(?:rs\.|rs|inr|usd|eur|gbp|aud|cad|aed)(?=\s|\d|$)/gi, '')
     .replace(/[₹$€£\s]/g, '');
-  // Plain non-negative decimal
   if (/^\d+(?:\.\d+)?$/.test(stripped)) {
     const n = Number(stripped);
     return Number.isFinite(n) ? n : null;
   }
-  // Standard Western (1,499 / 1,234,567.50) OR Indian (12,34,567.50) comma grouping ONLY
   if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(stripped) || /^\d{1,2}(?:,\d{2})*,\d{3}(?:\.\d+)?$/.test(stripped)) {
     const n = Number(stripped.replace(/,/g, ''));
     return Number.isFinite(n) ? n : null;
   }
-  // Ambiguous or non-numeric format (e.g. "1.499,00", "approx 500") -> null (do NOT guess!)
   return null;
+}
+
+function detectCurrencyCode(rawPrice, explicitCurrency, defaultCurrency = 'INR') {
+  if (explicitCurrency && String(explicitCurrency).trim()) {
+    return String(explicitCurrency).trim().toUpperCase();
+  }
+  const s = String(rawPrice ?? '');
+  if (/\$|\busd\b/i.test(s)) return 'USD';
+  if (/€|\beur\b/i.test(s)) return 'EUR';
+  if (/£|\bgbp\b/i.test(s)) return 'GBP';
+  if (/₹|\binr\b|\brs\.?\b/i.test(s)) return 'INR';
+  return String(defaultCurrency || 'INR').toUpperCase();
 }
 
 function loadSqlite() {
@@ -78,6 +83,8 @@ class SqliteConnector extends BaseConnector {
     this.table = String(this.settings.table || this.allowedTables[0] || '').trim();
     this.idColumn = String(this.settings.idColumn || this.settings.skuColumn || '').trim();
     this.priceColumn = String(this.settings.priceColumn || '').trim();
+    this.currencyColumn = String(this.settings.currencyColumn || '').trim();
+    this.defaultCurrency = String(this.settings.currency || 'INR').trim().toUpperCase();
     this.stockColumn = String(this.settings.stockColumn || '').trim();
     this.categoryColumn = String(this.settings.categoryColumn || '').trim();
     this.nameColumn = String(this.settings.nameColumn || '').trim();
@@ -92,6 +99,7 @@ class SqliteConnector extends BaseConnector {
       getById: Boolean(this.idColumn),
       aggregate: true,
       filteredAggregate: true,
+      currencyAware: Boolean(this.currencyColumn),
       discoverSchema: true,
       suggestMappings: true,
       pagination: true,
@@ -120,7 +128,6 @@ class SqliteConnector extends BaseConnector {
     if (!fs.existsSync(dbPath)) throw new Error('SQLite database file not found.');
     const { DatabaseSync } = loadSqlite();
     const db = new DatabaseSync(dbPath, { readOnly: true });
-    // Register deterministic numeric normalizer so formatted TEXT like "1,499" works accurately in SQL
     db.function('ec_num', { deterministic: true }, val => parseStrictNumeric(val));
     return db;
   }
@@ -133,9 +140,21 @@ class SqliteConnector extends BaseConnector {
         throw err;
       }
     }
+    if (params.currency && !this.currencyColumn) {
+      const err = new Error('UNSUPPORTED_FILTER: "currency" filtering requires currencyColumn to be configured.');
+      err.code = 'UNSUPPORTED_FILTER';
+      throw err;
+    }
   }
 
-  _buildWhereClause(params = {}, context = {}, cols = []) {
+  _distinctCurrencies(db, table, whereSql, values) {
+    if (!this.currencyColumn) return [];
+    const curCol = qIdent(assertIdent(this.currencyColumn, this.allowedFields, 'currencyColumn'));
+    const rows = db.prepare(`SELECT DISTINCT UPPER(TRIM(CAST(${curCol} AS TEXT))) AS c FROM ${qIdent(table)} ${whereSql}`).all(...values);
+    return rows.map(r => r.c).filter(Boolean);
+  }
+
+  _buildWhereClause(params = {}, context = {}, cols = [], db = null, table = null) {
     this._assertSupportedFilters(params);
     const where = [];
     const values = [];
@@ -158,6 +177,28 @@ class SqliteConnector extends BaseConnector {
       const catCol = assertIdent(this.categoryColumn, this.allowedFields, 'categoryColumn');
       where.push(`LOWER(${qIdent(catCol)}) LIKE LOWER(?)`);
       values.push(`%${String(params.category).trim()}%`);
+    }
+
+    // Explicit currency filter
+    if (params.currency && this.currencyColumn) {
+      const curCol = assertIdent(this.currencyColumn, this.allowedFields, 'currencyColumn');
+      where.push(`UPPER(TRIM(CAST(${curCol} AS TEXT))) = UPPER(?)`.replace(curCol, qIdent(curCol)));
+      values.push(String(params.currency).trim());
+    }
+
+    const hasPriceFilter =
+      (params.maxPrice != null && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice))) ||
+      (params.minPrice != null && params.minPrice !== '' && Number.isFinite(Number(params.minPrice)));
+
+    // Never compare raw numbers across mixed currencies!
+    if (hasPriceFilter && !params.currency && this.currencyColumn && db && table) {
+      const preWhere = where.length ? `WHERE ${where.join(' AND ')}` : '';
+      const distinct = this._distinctCurrencies(db, table, preWhere, values);
+      if (distinct.length > 1) {
+        const curCol = assertIdent(this.currencyColumn, this.allowedFields, 'currencyColumn');
+        where.push(`UPPER(TRIM(CAST(${qIdent(curCol)} AS TEXT))) = UPPER(?)`);
+        values.push(this.defaultCurrency);
+      }
     }
 
     if (params.maxPrice != null && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice))) {
@@ -260,29 +301,30 @@ class SqliteConnector extends BaseConnector {
     const table = assertIdent(this.table, this.allowedTables, 'table');
     if (!this.allowedFields.length) throw new Error('allowedFields allowlist is required.');
     const cols = this.allowedFields.map(c => assertIdent(c, this.allowedFields, 'column'));
-    const { whereSql, values } = this._buildWhereClause(params, context, cols);
-
-    const tieCol = this.idColumn && this.allowedFields.includes(this.idColumn)
-      ? qIdent(assertIdent(this.idColumn, this.allowedFields, 'idColumn'))
-      : (this.nameColumn && this.allowedFields.includes(this.nameColumn) ? qIdent(assertIdent(this.nameColumn, this.allowedFields, 'nameColumn')) : null);
-
-    let orderSql = '';
-    if (params.sortBy === 'price_asc' && this.priceColumn) {
-      const pExpr = `ec_num(${qIdent(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'))})`;
-      orderSql = `ORDER BY ${pExpr} IS NULL ASC, ${pExpr} ASC${tieCol ? `, ${tieCol} ASC` : ''}`;
-    } else if (params.sortBy === 'price_desc' && this.priceColumn) {
-      const pExpr = `ec_num(${qIdent(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'))})`;
-      orderSql = `ORDER BY ${pExpr} IS NULL ASC, ${pExpr} DESC${tieCol ? `, ${tieCol} ASC` : ''}`;
-    } else if (tieCol) {
-      orderSql = `ORDER BY ${tieCol} ASC`;
-    }
-
-    const limit = Math.min(200, Math.max(1, Number(params.limit) || 20));
-    const offset = Math.max(0, Number(params.offset) || 0);
 
     let db = null;
     try {
       db = this._openReadOnly();
+      const { whereSql, values } = this._buildWhereClause(params, context, cols, db, table);
+
+      const tieCol = this.idColumn && this.allowedFields.includes(this.idColumn)
+        ? qIdent(assertIdent(this.idColumn, this.allowedFields, 'idColumn'))
+        : (this.nameColumn && this.allowedFields.includes(this.nameColumn) ? qIdent(assertIdent(this.nameColumn, this.allowedFields, 'nameColumn')) : null);
+
+      let orderSql = '';
+      if (params.sortBy === 'price_asc' && this.priceColumn) {
+        const pExpr = `ec_num(${qIdent(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'))})`;
+        orderSql = `ORDER BY ${pExpr} IS NULL ASC, ${pExpr} ASC${tieCol ? `, ${tieCol} ASC` : ''}`;
+      } else if (params.sortBy === 'price_desc' && this.priceColumn) {
+        const pExpr = `ec_num(${qIdent(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'))})`;
+        orderSql = `ORDER BY ${pExpr} IS NULL ASC, ${pExpr} DESC${tieCol ? `, ${tieCol} ASC` : ''}`;
+      } else if (tieCol) {
+        orderSql = `ORDER BY ${tieCol} ASC`;
+      }
+
+      const limit = Math.min(200, Math.max(1, Number(params.limit) || 20));
+      const offset = Math.max(0, Number(params.offset) || 0);
+
       const totalMatched = Number(db.prepare(`SELECT COUNT(*) AS n FROM ${qIdent(table)} ${whereSql}`).get(...values)?.n || 0);
       const rawRows = db.prepare(
         `SELECT ${cols.map(qIdent).join(', ')} FROM ${qIdent(table)} ${whereSql} ${orderSql} LIMIT ? OFFSET ?`
@@ -292,6 +334,8 @@ class SqliteConnector extends BaseConnector {
         if (this.priceColumn && out[this.priceColumn] !== undefined) {
           const parsed = parseStrictNumeric(out[this.priceColumn]);
           if (parsed !== null && out.price === undefined) out.price = parsed;
+          const cur = detectCurrencyCode(out[this.priceColumn], this.currencyColumn ? out[this.currencyColumn] : null, this.defaultCurrency);
+          if (out.currency === undefined) out.currency = cur;
         }
         return out;
       });
@@ -317,27 +361,55 @@ class SqliteConnector extends BaseConnector {
 
     const table = assertIdent(this.table, this.allowedTables, 'table');
     const cols = this.allowedFields.map(c => assertIdent(c, this.allowedFields, 'column'));
-    const { whereSql, values } = this._buildWhereClause(params, context, cols);
-
     const opUpper = String(params.op || 'count').toUpperCase();
     if (!['COUNT', 'MIN', 'MAX', 'AVG', 'SUM'].includes(opUpper)) {
       throw new Error(`Unsupported aggregation operation "${params.op}".`);
-    }
-    let expr = 'COUNT(*)';
-    if (opUpper !== 'COUNT') {
-      const col = assertIdent(params.field || this.priceColumn, this.allowedFields, 'aggregateField');
-      expr = `${opUpper}(ec_num(${qIdent(col)}))`;
     }
 
     let db = null;
     try {
       db = this._openReadOnly();
-      const row = db.prepare(`SELECT ${expr} AS value FROM ${qIdent(table)} ${whereSql}`).get(...values);
+      const { whereSql, values } = this._buildWhereClause(params, context, cols, db, table);
+
+      if (opUpper === 'COUNT') {
+        const row = db.prepare(`SELECT COUNT(*) AS value FROM ${qIdent(table)} ${whereSql}`).get(...values);
+        return { ok: true, op: 'count', field: '*', value: Number(row?.value || 0), incomplete: false };
+      }
+
+      const colName = assertIdent(params.field || this.priceColumn, this.allowedFields, 'aggregateField');
+      const colSql = qIdent(colName);
+
+      // Refuse mixing distinct currencies in a single sum/avg/min/max without conversion!
+      if (this.currencyColumn && !params.currency) {
+        const distinct = this._distinctCurrencies(db, table, whereSql, values);
+        if (distinct.length > 1) {
+          const err = new Error(`MIXED_CURRENCY_AGGREGATION: Cannot aggregate across multiple currencies (${distinct.join(', ')}) without a currency filter or approved conversion rate.`);
+          err.code = 'MIXED_CURRENCY_AGGREGATION';
+          err.currencies = distinct;
+          throw err;
+        }
+      }
+
+      const row = db.prepare(
+        `SELECT ${opUpper}(ec_num(${colSql})) AS value,
+                SUM(CASE WHEN ${colSql} IS NOT NULL AND TRIM(CAST(${colSql} AS TEXT)) != '' AND ec_num(${colSql}) IS NULL THEN 1 ELSE 0 END) AS badCount
+         FROM ${qIdent(table)} ${whereSql}`
+      ).get(...values);
+
+      const badCount = Number(row?.badCount || 0);
+      const currency = params.currency
+        ? String(params.currency).toUpperCase()
+        : (this.currencyColumn ? (this._distinctCurrencies(db, table, whereSql, values)[0] || this.defaultCurrency) : this.defaultCurrency);
+
       return {
         ok: true,
         op: opUpper.toLowerCase(),
-        field: params.field || (opUpper === 'COUNT' ? '*' : this.priceColumn),
-        value: row?.value ?? null
+        field: colName,
+        currency,
+        value: row?.value ?? null,
+        incomplete: badCount > 0,
+        excludedUnparseableCount: badCount,
+        ...(badCount > 0 ? { warning: `${badCount} record(s) had ambiguous or unparseable numeric values and were excluded from this ${opUpper.toLowerCase()} calculation.` } : {})
       };
     } finally {
       if (db) db.close();
@@ -361,4 +433,4 @@ class SqliteConnector extends BaseConnector {
   }
 }
 
-module.exports = { SqliteConnector, parseStrictNumeric };
+module.exports = { SqliteConnector, parseStrictNumeric, detectCurrencyCode };

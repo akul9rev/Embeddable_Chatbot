@@ -19,6 +19,19 @@
 3. **Security & Privacy Enforcement**
    - Preserves all v18–v21 security fixes: `_`-prefixed internal key stripping, `apiKeyEnv` / `connectionStringEnv` allowlists, `authHeader` validation, `data/store/` & symlink blocking in `resolveSafeLocalPath()`, `superadmin`-only `filePath` / direct `connectionString`, Host header validation + `Vary: Host` on `/embed.js` & `/embed-frame`, per-IP failed admin auth lockout (`429`), webhook/email SSRF checks, strict 2-part HMAC token validation, `sanitizeUrl()` on `privacyPolicyUrl`, and `X-Frame-Options: SAMEORIGIN` outside `/embed-frame`.
 
+## v4.1 Follow-Up Audit Fixes Completed (from `4748178` audit)
+
+- **#1 & #5 Conflict-safe migration & reconciliation (`migration-tool.js`):** Defaults to `overwrite: false`, preserving newer destination configs/leads/notes/connectors/profiles and recording conflicts explicitly; records runs in `ec_migration_runs`; reconciles field-level contents.
+- **#2 & #3 Duplicate ID rejection & atomic migration (`migration-tool.js`):** Validates unique IDs and individual record shapes BEFORE dry-run returns `verified: true` or writes start; wraps SQLite writes in `BEGIN IMMEDIATE ... COMMIT` / `ROLLBACK` (zero partial writes on failure).
+- **#4 Historical conversations (`migration-tool.js`, `sqlite-storage.js`):** Uses `skipRetentionPrune: true` during migration/restore (`preserveExpired: true` default), or reports every excluded conversation in `excludedByPolicy`.
+- **#6 Configurable migration source (`server.js`):** `POST /api/admin/storage/migrate` respects `LEGACY_STORE_DIR` / `STORE_DIR` and requires explicit `confirmLegacySource: true` for allowlisted paths.
+- **#7 PostgreSQL migration parity guard (`migration-tool.js`):** Fails loudly with `UNSUPPORTED_OPERATION` when a target adapter lacks verified transactional import helpers (no silent downgrade).
+- **#8 & #9 Backup manifest & dedupe lifecycle (`sqlite-storage.js`):** `exportAll()` includes versioned `manifest` (`format`, `schemaVersion: 1`, `counts`, `sha256`); `restoreFromExport()` validates manifest, sections, checksum, and record shapes atomically; `ec_migrated_events` tracks `config_id` and cleans up inside `deleteBusinessData()` so repeated restore after delete keeps analytics.
+- **#10 Currency-aware SQLite numerics (`sqlite-connector.js`):** Adds `currencyColumn`, rejects unsupported `currency` filters without column mapping, refuses `MIXED_CURRENCY_AGGREGATION`, and flags ambiguous values (`"1.499,00"`) with `incomplete: true` + `excludedUnparseableCount`.
+- **#11 Dashboard SQLite mapping parity (`demo/dashboard.html`):** Adds `cn-sq-sku`, `cn-sq-search`, and `cn-sq-currency` fields.
+- **#12 Server-issued session ownership token (`server.js`):** Issues `sessionToken` on `POST /api/chat` and `POST /api/chat/stream`; requires matching `X-Session-Token` (or scoped admin key) on `GET/DELETE /api/chat/history/:sessionId` (`401` otherwise).
+- **#13 Flaky test isolation (`integration-reliability-v15.test.js`, `release-candidate-v16.test.js`):** Isolated each test with temp `STORE_DIR` and awaited child process exit.
+
 ## v4.0.1 Audit Fixes Completed (from `d4e4adf` independent audit)
 
 - **P0-1 Fixed (`registry.js`):** `ConnectorRegistry` now uses `_usesDurableStorage()` (`postgres` OR `sqlite`) consistently across hydration, reads, saves, refreshes, and deletes — spreadsheet imports under SQLite are immediately visible to the dashboard and chatbot and survive server restarts.

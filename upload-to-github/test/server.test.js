@@ -244,13 +244,14 @@ describe('HTTP API & End-to-End Admin Workflows', () => {
 
   it('namespaces session state per business config', async () => {
     const sid = 'shared_sid_12345';
-    await req('/api/chat', {
+    const chatRes = await (await req('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ configId: 'noir-vogue', sessionId: sid, message: 'Do you deliver to Delhi?' })
-    });
-    const histNv = await (await req(`/api/chat/history/${sid}?configId=noir-vogue`)).json();
-    const histSg = await (await req(`/api/chat/history/${sid}?configId=spice-garden`)).json();
+    })).json();
+    assert.ok(chatRes.sessionToken);
+    const histNv = await (await req(`/api/chat/history/${sid}?configId=noir-vogue`, { headers: { 'X-Session-Token': chatRes.sessionToken } })).json();
+    const histSg = await (await req(`/api/chat/history/${sid}?configId=spice-garden`, { headers: { 'X-Session-Token': chatRes.sessionToken } })).json();
     assert.equal(histNv.messages.length, 2);
     assert.equal(histSg.messages.length, 0);
   });
