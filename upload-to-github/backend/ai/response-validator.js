@@ -473,8 +473,8 @@ function validateModelResponse(text, context = {}) {
         // 2. Availability / stock contradiction validation (incl. "It is in stock." & negated phrasing!)
         if (activeEntities.length > 0) {
           const negatedOutOfStock = /\b(?:neither|none|not|never)\b.{0,24}\b(?:out\s+of\s+stock|sold\s+out|unavailable)\b/i.test(cLow);
-          const claimsOutOfStock = !negatedOutOfStock && /\b(out\s+of\s+stock|sold\s+out|unavailable|currently\s+unavailable|not\s+in\s+stock|not\s+available)\b/i.test(cLow);
-          const claimsInStock = (!claimsOutOfStock && /\b(in\s+stock|currently\s+available|is\s+available|available\s+now|ready\s+to\s+ship)\b/i.test(cLow)) || negatedOutOfStock;
+          const claimsOutOfStock = !negatedOutOfStock && /\b(out\s+of\s+stock|sold\s+out|unavailable|currently\s+unavailable|not\s+in\s+stock|not\s+available|isn['’]t\s+available|aren['’]t\s+available)\b/i.test(cLow);
+          const claimsInStock = (!claimsOutOfStock && /\b(in\s+stock|currently\s+available|(?:is|are)\s+(?:still\s+|all\s+)?available|available\s+(?:now|right\s+now|today)|ready\s+to\s+ship)\b/i.test(cLow)) || negatedOutOfStock;
 
           for (const ent of activeEntities) {
             if (ent.inStock === false && claimsInStock) {

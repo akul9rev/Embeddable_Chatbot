@@ -86,6 +86,16 @@ describe('v4.4 Deep Self-Audit — Security, Isolation, Validator & Cross-Connec
       defaultCurrency: 'INR'
     });
     assert.equal(collectiveRes.ok, false, 'Validator MUST block "Both watches cost $100." when Beta Watch is INR 500');
+
+    // Plural availability hallucination ("All lamps are available right now.") MUST be blocked!
+    const pluralAvailRes = validateModelResponse('All lamps are available right now.', {
+      evidenceRecords: [
+        { name: 'Nova Lamp', price: 799, currency: 'INR', stock: 0 },
+        { name: 'Orbit Lamp', price: 499, currency: 'INR', stock: 5 }
+      ],
+      defaultCurrency: 'INR'
+    });
+    assert.equal(pluralAvailRes.ok, false, 'Validator MUST block "All lamps are available right now." when Nova Lamp is out of stock');
   });
 
   it('formats CAD/AUD/AED/JPY accurately in quotations and mixed-currency cheapest replies (no ₹ fallback or blank ****)', async () => {
