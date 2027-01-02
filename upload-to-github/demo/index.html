@@ -231,7 +231,61 @@
       .brand { font-size: 13.5px; gap: 7px; }
       .status-pill { font-size: 11px; padding: 3px 8px; }
     }
+  
+    .nav-right{display:flex;gap:10px;align-items:center}
+    .hero{padding:clamp(42px,7vw,88px) 0 38px}
+    .hero h1{max-width:650px;text-wrap:balance}
+    .demo-tabs[hidden]{display:none}
+    #demo .container{max-width:860px}
+    .example-label{font-size:13px;color:var(--ink-soft);margin-right:10px}
+    #sample{width:auto;max-width:100%;font:inherit;font-size:14px;color:var(--ink);background:var(--surface);border:1px solid var(--line);padding:9px 14px;border-radius:10px}
+    .demo-stage{margin-top:14px;grid-template-columns:1fr auto}
+    .demo-facts{border:none;padding:0;background:none}
+    .more{border-block:1px solid var(--line);padding-block:18px}
+    section{scroll-margin-top:76px}
+    @media(max-width:700px){.demo-stage{grid-template-columns:1fr;gap:16px;padding:22px}.brand span:last-child{display:none}.footer-inner{flex-wrap:wrap}.hero h1{font-size:2.4rem}.studio-pane{min-width:0}}
   </style>
+<script>
+  (() => {
+    const root = document.documentElement;
+    const key = 'ec:site-mode';
+    let dark = matchMedia('(prefers-color-scheme: dark)').matches;
+    try { dark = (localStorage.getItem(key) || (dark ? 'dark' : 'light')) === 'dark'; } catch {}
+    function paint() {
+      root.classList.toggle('night', dark);
+      document.querySelectorAll('.mode').forEach(b => b.setAttribute('aria-pressed', String(dark)));
+    }
+    paint();
+    document.addEventListener('DOMContentLoaded', () => {
+      paint();
+      document.querySelectorAll('.mode').forEach(b => b.addEventListener('click', () => {
+        dark = !dark;
+        paint();
+        try { localStorage.setItem(key, dark ? 'dark' : 'light'); } catch {}
+      }));
+    });
+  })();
+</script>
+<style>
+  .night {color-scheme:dark;--bg:#151514;--surface:#1e1e1d;--soft:#2a2a28;--surface-soft:var(--soft);--ink:#faf9f6;--ink-soft:#cccac6;--muted:#aaa8a2;--ink-muted:var(--muted);--line:#383836;--line-strong:#53534e;--shadow:0 8px 32px #0002;--ok:#6ee7b7;--err:#fca5a5;--warn:#fcd38d}
+  .mode {background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:50%;cursor:pointer;width:38px;height:38px;display:inline-grid;place-items:center;flex:none}
+  .sun,.night .moon {display:none}.night .sun{display:inline}
+  .night .nav{background:#151514f5}
+  .night :is(.brand-mark,.btn-dark,.demo-tab.active,.nav-btn.active,.w-step.active,.tab-btn.active,.seg-btn.active){background:var(--ink);color:var(--bg)}
+  .night .btn-dark:hover{background:#dedcd6;color:#151514}
+  .night .code-box{color:#eee;background:#101010}
+  :focus-visible{outline:2px solid #0d9488;outline-offset:3px}
+  summary{cursor:pointer;font-weight:600;font-size:14px}
+  details[open]>summary{margin-bottom:16px}
+  .mode:hover{background:var(--soft)}
+  @keyframes enter{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+  @media(prefers-reduced-motion:no-preference){
+    .hero,.demo-stage,[data-pane]:not(.hidden),details[open]>:not(summary){animation:enter .24s ease-out}
+    .btn,.mode,.nav-btn,.prompt-pill{transition:background .18s,transform .18s,border-color .18s}
+    .btn:hover,.prompt-pill:hover{transform:translateY(-1px)}
+  }
+  @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+</style>
 </head>
 <body>
   <header class="nav">
@@ -243,15 +297,10 @@
         <span>Embeddable Chatbot</span>
       </a>
       <nav class="nav-links" aria-label="Main navigation">
-        <a href="#demo">Live demo</a>
-        <a href="#features">Features</a>
-        <a href="#install">Installation</a>
-        <a href="#faq">FAQ</a>
-        <a href="/dashboard">Dashboard</a>
-        <a href="https://github.com/akul9rev/Embeddable_Chatbot" target="_blank" rel="noopener">GitHub</a>
+        <a href="#demo">Try it</a><a href="#install">Install</a><a href="#faq">Help</a>
       </nav>
-      <div class="nav-right">
-        <span class="status-pill"><span class="dot" id="status-dot"></span><span id="status-text">Checking</span></span>
+      <div class="nav-right"><button type="button" class="mode" aria-label="Dark mode" aria-pressed="false" title="Switch colour theme"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path class="moon" d="M21 14A9 9 0 0110 3a8 8 0 0011 11Z"/><g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g></svg></button><a class="btn btn-sm" href="/dashboard">Dashboard</a>
+        
       </div>
     </div>
   </header>
@@ -259,23 +308,19 @@
   <main>
     <section class="hero">
       <div class="container">
-        <span class="eyebrow">Open source · v3.0 · Self-hostable</span>
-        <h1>Give your website an intelligent assistant.</h1>
-        <p>Answer customer questions, capture enquiries and provide instant support with one line of code.</p>
+        <span class="eyebrow">Open source &middot; Self-hosted</span>
+        <h1>A chatbot that knows your business.</h1>
+        <p>Connect your website, files or product catalogue. Let visitors ask questions and leave enquiries right on your site.</p>
         <div class="hero-actions">
-          <button type="button" class="btn btn-dark" id="hero-try-btn">Try live demo</button>
-          <a href="/dashboard#onboarding" class="btn">Create your chatbot</a>
-          <a href="https://github.com/akul9rev/Embeddable_Chatbot" target="_blank" rel="noopener" class="btn">View on GitHub</a>
+          <a href="/dashboard#onboarding" class="btn btn-dark">Create your chatbot</a>
+          <button type="button" class="btn" id="hero-try-btn">Try the demo</button>
         </div>
       </div>
     </section>
 
     <section id="demo" style="padding-top:16px;">
       <div class="container">
-        <div class="sec-head">
-          <h2>Interactive examples</h2>
-          <p>Switch between six fictional businesses below. Every reply comes strictly from that business's approved knowledge base.</p>
-        </div>
+        <label class="example-label" for="sample">Try a business</label><select id="sample"></select>
 
         <div class="demo-tabs" role="tablist" aria-label="Example businesses" data-ec-keep-open>
           <button type="button" class="demo-tab active" data-preset="noir-vogue">Fashion store</button>
@@ -293,75 +338,8 @@
             <p id="demo-desc">Minimalist clothing boutique answering sizing, outfit pairings, Mumbai &amp; Delhi delivery, and 30-day returns.</p>
             <div class="prompt-row" id="demo-prompts"></div>
           </div>
-          <div class="demo-facts">
-            <div>
-              <div class="demo-fact-label">Try Hinglish or typos</div>
-              <div class="demo-fact-val">"Delivery charges kitne hain?" or "Thanks, what are your opening hours?"</div>
+          <div class="demo-facts"><div><button type="button" class="btn btn-dark btn-sm" id="stage-open-btn" style="align-self:flex-start;">Open this assistant</button>
             </div>
-            <div>
-              <div class="demo-fact-label">Refuses to guess</div>
-              <div class="demo-fact-val">Ask "Do you deliver internationally?" — it admits missing facts instead of inventing them.</div>
-            </div>
-            <div>
-              <button type="button" class="btn btn-dark btn-sm" id="stage-open-btn" style="align-self:flex-start;">Open this assistant</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section>
-      <div class="container">
-        <div class="steps">
-          <div class="step">
-            <div class="step-num">01</div>
-            <h3>Add your website</h3>
-            <p>Enter your URL or start manually. Public pages are checked respectfully (including <code>robots.txt</code>).</p>
-          </div>
-          <div class="step">
-            <div class="step-num">02</div>
-            <h3>Review and customize</h3>
-            <p>Edit extracted FAQs, approve only verified facts, pick your colors, and test before publishing.</p>
-          </div>
-          <div class="step">
-            <div class="step-num">03</div>
-            <h3>Embed and launch</h3>
-            <p>Copy one script tag onto any site and improve answers over time from unanswered questions.</p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="features">
-      <div class="container">
-        <div class="sec-head">
-          <h2>Built for real business websites</h2>
-          <p>Simple to run, careful with customer facts, and lightweight on every visitor's browser.</p>
-        </div>
-        <div class="features-grid">
-          <div class="feat">
-            <h3>Grounded answers</h3>
-            <p>Answers come strictly from approved business facts. Missing details get honest handoff replies instead of invented policies.</p>
-          </div>
-          <div class="feat">
-            <h3>Works without an API key</h3>
-            <p>A deterministic fallback engine handles FAQs, typos, mixed intents, follow-ups, English, Hindi, and Hinglish offline or during outages.</p>
-          </div>
-          <div class="feat">
-            <h3>Owner review &amp; versioning</h3>
-            <p>Draft and published configurations stay separate, with version snapshots and 1-click rollback inside the dashboard.</p>
-          </div>
-          <div class="feat">
-            <h3>Unanswered-question loop</h3>
-            <p>See what visitors asked that wasn't covered yet, redact personal details automatically, and approve an FAQ in one click.</p>
-          </div>
-          <div class="feat">
-            <h3>Shadow DOM widget</h3>
-            <p>Vanilla JavaScript, isolated CSS, light/dark/system themes, stop/retry controls, feedback buttons, and mobile safe-area handling.</p>
-          </div>
-          <div class="feat">
-            <h3>PostgreSQL &amp; webhooks</h3>
-            <p>Use local JSON for quick demos or connect Supabase / PostgreSQL plus webhook &amp; email notifications for persistent enquiries.</p>
           </div>
         </div>
       </div>
@@ -370,7 +348,7 @@
     <section id="install">
       <div class="container">
         <div class="sec-head">
-          <h2>One line to install</h2>
+          <h2>Customize and install</h2>
           <p>Customize the preview and copy the snippet for your platform.</p>
         </div>
 
@@ -391,7 +369,7 @@
               </div>
             </div>
             <div class="field" role="group" aria-labelledby="lbl-theme">
-              <span class="field-label" id="lbl-theme">Theme</span>
+              <span class="field-label" id="lbl-theme">Widget theme</span>
               <div class="seg" id="theme-seg">
                 <button type="button" class="seg-btn active" data-theme="light">Light</button>
                 <button type="button" class="seg-btn" data-theme="dark">Dark</button>
@@ -427,7 +405,7 @@
       </div>
     </section>
 
-    <section id="privacy" style="padding-top:16px;">
+    <details class="container more"><summary>Privacy and hosting</summary><section id="privacy" style="padding-top:16px;">
       <div class="container">
         <div class="sec-head">
           <h2>Privacy &amp; self-hosting</h2>
@@ -450,7 +428,7 @@
       </div>
     </section>
 
-    <section id="faq" style="padding-top:16px;">
+    </details><section id="faq" style="padding-top:16px;">
       <div class="container">
         <div class="sec-head"><h2>FAQ</h2></div>
         <div class="faq-list">
@@ -477,7 +455,7 @@
 
   <footer>
     <div class="container footer-inner">
-      <span>Embeddable Chatbot v3.0 · MIT License</span>
+      <span class="status-pill"><span class="dot" id="status-dot"></span><span id="status-text">Checking</span></span><span>Embeddable Chatbot v3.0 · MIT License</span>
       <div style="display:flex;gap:18px;">
         <a href="/dashboard">Owner Dashboard</a>
         <a href="/api/health" target="_blank" rel="noopener">API Health</a>
@@ -720,5 +698,11 @@
     renderDemoCard('noir-vogue');
     renderSnippet();
   </script>
-</body>
+<script>
+    const sampleMenu = document.getElementById('sample');
+    const examples = Array.from(document.querySelectorAll('.demo-tab[data-preset]'));
+    examples.forEach(b => sampleMenu.add(new Option(b.textContent, b.dataset.preset)));
+    sampleMenu.addEventListener('change', () => examples[sampleMenu.selectedIndex].click());
+    document.querySelector('.demo-tabs').hidden = true;
+  </script></body>
 </html>

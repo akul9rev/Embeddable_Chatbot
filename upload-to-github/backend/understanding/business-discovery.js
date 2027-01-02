@@ -16,7 +16,7 @@ const { validateFieldMappings } = require('./mapping-validator');
 const { compileKnowledgeProfile } = require('./knowledge-compiler');
 const { inferSchemaFromRecords } = require('./schema-discovery');
 
-const { splitCsvLines } = require('../connectors/csv-connector');
+const { splitCsvLines, sanitizeNumericField } = require('../connectors/csv-connector');
 const { parsePriceValue } = require('../connectors/json-connector');
 
 const MAX_SPREADSHEET_BYTES = 2 * 1024 * 1024;
@@ -211,27 +211,6 @@ const ROLE_TO_CANONICAL = {
 };
 
 const PRICE_CANONICAL_FIELDS = new Set(['sellingPrice', 'originalPrice', 'discountedPrice', 'taxInclusivePrice', 'taxExclusivePrice']);
-
-function sanitizeNumericField(value, { allowZero = true, allowNegative = false } = {}) {
-  if (value === null || value === undefined || value === '') return null;
-  if (typeof value === 'string') {
-    const t = value.trim();
-    if (!t || /^(?:=|\+|-?infinity$|nan$)/i.test(t)) return null;
-    if (!/^-?\d+(?:\.\d+)?$/.test(t)) return null;
-    const n = Number(t);
-    if (!Number.isFinite(n)) return null;
-    if (!allowNegative && n < 0) return null;
-    if (!allowZero && n === 0) return null;
-    return n;
-  }
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) return null;
-    if (!allowNegative && value < 0) return null;
-    if (!allowZero && value === 0) return null;
-    return value;
-  }
-  return null;
-}
 
 function normalizeSpreadsheetRecords(records = [], mappings = [], defaultCurrency = 'INR') {
   const fieldLookup = {};
@@ -486,6 +465,7 @@ module.exports = {
   applyBusinessRulesToRecords,
   resolveEffectivePrice,
   buildHumanDiscoverySummary,
+  sanitizeNumericField,
   cleanCellValue,
   dedupeHeaders,
   MAX_SPREADSHEET_BYTES,

@@ -6,6 +6,27 @@ const { BaseConnector } = require('./base-connector');
 const { filterRecords, resolveSafeLocalPath } = require('./json-connector');
 const { CatalogIndex, getCachedCatalog, setCachedCatalog } = require('./catalog-index');
 
+function sanitizeNumericField(value, { allowZero = true, allowNegative = false } = {}) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'string') {
+    const t = value.trim();
+    if (!t || /^(?:=|\+|-?infinity$|nan$)/i.test(t)) return null;
+    if (!/^-?\d+(?:\.\d+)?$/.test(t)) return null;
+    const n = Number(t);
+    if (!Number.isFinite(n)) return null;
+    if (!allowNegative && n < 0) return null;
+    if (!allowZero && n === 0) return null;
+    return n;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    if (!allowNegative && value < 0) return null;
+    if (!allowZero && value === 0) return null;
+    return value;
+  }
+  return null;
+}
+
 function parseCsvRow(line) {
   const cols = [];
   let cur = '';
@@ -78,6 +99,28 @@ function coerceValue(raw) {
   return raw;
 }
 
+function isNumericCsvHeader(header) {
+  const norm = String(header || '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase();
+  return /(?:^|[_-\s])(?:price|mrp|cost|amount|rate|fee|stock|qty|quantity|inventory|rating|stars|discount|tax)(?:$|[_-\s])/.test(norm);
+}
+
+function sanitizeCsvCell(header, raw) {
+  const val = coerceValue(raw);
+  if (!isNumericCsvHeader(header)) return val;
+  if (typeof val === 'number') {
+    return sanitizeNumericField(val, { allowZero: true, allowNegative: false });
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (trimmed && /^(?:=|\+|@|-?\s*infinity$|nan$|-\s*(?:\d|[$₹€£¥]))/i.test(trimmed)) {
+      return sanitizeNumericField(trimmed, { allowZero: true, allowNegative: false });
+    }
+  }
+  return val;
+}
+
 function parseCsvToRecords(csvText) {
   const parsedRows = splitCsvLines(csvText);
   if (parsedRows.length < 2) return [];
@@ -88,7 +131,7 @@ function parseCsvToRecords(csvText) {
     const rec = {};
     for (let j = 0; j < headers.length; j += 1) {
       if (!headers[j]) continue;
-      rec[headers[j]] = coerceValue(vals[j] ?? '');
+      rec[headers[j]] = sanitizeCsvCell(headers[j], vals[j] ?? '');
     }
     rows.push(rec);
   }
@@ -171,4 +214,4 @@ class CsvConnector extends BaseConnector {
   }
 }
 
-module.exports = { CsvConnector, parseCsvToRecords, splitCsvLines };
+module.exports = { CsvConnector, parseCsvToRecords, splitCsvLines, sanitizeNumericField };

@@ -23,7 +23,7 @@ const { fetchWebsiteConfig, extractWebsiteOnboarding } = require('./url-inspecto
 const { importStructuredKnowledge } = require('./knowledge-importer');
 const { StorageAdapter } = require('./storage');
 const { dispatchLeadNotifications } = require('./notifications');
-const { authenticateAdmin, canAccessConfig, requireConfigScope } = require('./auth');
+const { authenticateAdmin, canAccessConfig, requireConfigScope, safeEqual } = require('./auth');
 const { ConnectorRegistry } = require('./connectors/registry');
 const { verifyCustomerToken, signCustomerToken } = require('./agent/customer-auth');
 const { ProviderRegistry } = require('./ai/provider-registry');
@@ -295,17 +295,11 @@ function canPreviewDraft(req, configId) {
   const provided = (req.get('X-Admin-Key') || bearer || '').trim();
   if (!provided) return false;
   const globalKey = (process.env.ADMIN_API_KEY || '').trim();
-  if (globalKey && provided.length === globalKey.length) {
-    try {
-      if (crypto.timingSafeEqual(Buffer.from(globalKey), Buffer.from(provided))) return true;
-    } catch {}
-  }
+  if (globalKey && safeEqual(globalKey, provided)) return true;
   try {
     const bizKeys = JSON.parse(process.env.BUSINESS_API_KEYS || '{}');
     const expected = bizKeys && typeof bizKeys === 'object' ? bizKeys[String(configId).toLowerCase()] : null;
-    if (typeof expected === 'string' && expected.length === provided.length) {
-      if (crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(provided))) return true;
-    }
+    if (typeof expected === 'string' && safeEqual(expected, provided)) return true;
   } catch {}
   return false;
 }
@@ -562,7 +556,11 @@ app.get('/api/widget/configs', async (req, res, next) => {
 
 app.get('/api/widget/config/:configId?', async (req, res, next) => {
   try {
-    const configId = sanitizeConfigId(req.params.configId || 'default');
+    const rawConfigId = req.params.configId === undefined || req.params.configId === '' ? 'default' : String(req.params.configId).trim();
+    if (!isValidConfigId(rawConfigId)) {
+      return res.status(400).json({ success: false, error: 'Invalid configId.' });
+    }
+    const configId = sanitizeConfigId(rawConfigId);
     const config = await storage.getWidgetConfig(configId, { includeDraft: false });
     res.json({
       success: true,
@@ -787,7 +785,11 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
 
 app.get('/api/chat/history/:sessionId', (req, res) => {
   const sessionId = String(req.params.sessionId || '').trim();
-  const configId = sanitizeConfigId(req.query.configId || 'default');
+  const rawConfigId = req.query.configId === undefined || req.query.configId === '' ? 'default' : String(req.query.configId).trim();
+  if (!isValidConfigId(rawConfigId)) {
+    return res.status(400).json({ success: false, error: 'Invalid configId.' });
+  }
+  const configId = sanitizeConfigId(rawConfigId);
   const session = chatSessions.get(sessionMapKey(configId, sessionId));
   if (!session) {
     return res.json({ success: true, messages: [], sessionId, configId });
@@ -804,7 +806,11 @@ app.get('/api/chat/history/:sessionId', (req, res) => {
 
 app.delete('/api/chat/history/:sessionId', (req, res) => {
   const sessionId = String(req.params.sessionId || '').trim();
-  const configId = sanitizeConfigId(req.query.configId || 'default');
+  const rawConfigId = req.query.configId === undefined || req.query.configId === '' ? 'default' : String(req.query.configId).trim();
+  if (!isValidConfigId(rawConfigId)) {
+    return res.status(400).json({ success: false, error: 'Invalid configId.' });
+  }
+  const configId = sanitizeConfigId(rawConfigId);
   // Strictly scoped to requested configId (never delete another tenant's session!)
   const cleared = chatSessions.delete(sessionMapKey(configId, sessionId));
   return res.json({ success: true, cleared, sessionId, configId });
@@ -818,7 +824,11 @@ app.post('/api/leads', rateLimit, async (req, res, next) => {
     const message = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 2000) : '';
     const preferredContact = typeof req.body?.preferredContact === 'string' ? req.body.preferredContact.trim().slice(0, 40) : '';
     const sessionId = sanitizeSessionId(req.body?.sessionId);
-    const configId = sanitizeConfigId(req.body?.configId || 'default');
+    const rawConfigId = req.body?.configId === undefined || req.body?.configId === null || req.body?.configId === '' ? 'default' : String(req.body.configId).trim();
+    if (!isValidConfigId(rawConfigId)) {
+      return res.status(400).json({ success: false, error: 'Invalid configId.' });
+    }
+    const configId = sanitizeConfigId(rawConfigId);
     const leadCfg = await storage.getWidgetConfig(configId, { includeDraft: false }).catch(() => null);
     const pageUrl = sanitizeLeadPageUrl(req.body?.pageUrl, {
       allowedOrigins: leadCfg?.allowedOrigins
@@ -882,8 +892,12 @@ app.post('/api/feedback', rateLimit, async (req, res, next) => {
     if (!rating) {
       return res.status(400).json({ success: false, error: 'Rating must be "up" or "down".' });
     }
+    const rawConfigId = req.body?.configId === undefined || req.body?.configId === null || req.body?.configId === '' ? 'default' : String(req.body.configId).trim();
+    if (!isValidConfigId(rawConfigId)) {
+      return res.status(400).json({ success: false, error: 'Invalid configId.' });
+    }
     const saved = await storage.saveFeedback({
-      configId: sanitizeConfigId(req.body?.configId || 'default'),
+      configId: sanitizeConfigId(rawConfigId),
       sessionId: sanitizeSessionId(req.body?.sessionId),
       messageId: String(req.body?.messageId || '').slice(0, 64),
       rating,
@@ -1171,8 +1185,16 @@ app.get('/api/admin/leads', authenticateAdmin, async (req, res, next) => {
 
 app.get('/api/admin/leads/export.csv', authenticateAdmin, async (req, res, next) => {
   try {
+    const rawConfigId = req.query.configId ? String(req.query.configId).trim() : '';
+    if (rawConfigId && !isValidConfigId(rawConfigId)) {
+      return res.status(400).json({ success: false, error: 'Invalid configId.' });
+    }
+    const configId = rawConfigId ? sanitizeConfigId(rawConfigId) : null;
+    if (configId && !canAccessConfig(req.auth, configId)) {
+      return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
+    }
     const leads = await storage.listLeads({
-      configId: req.query.configId ? sanitizeConfigId(req.query.configId) : null,
+      configId,
       allowedConfigIds: req.auth.allowedConfigIds
     });
     const header = ['ID', 'Business', 'Name', 'Email', 'Phone', 'Status', 'Message', 'Notes', 'Page URL', 'Created At'].map(csvCell).join(',');
@@ -1217,8 +1239,16 @@ app.delete('/api/admin/leads/:leadId', authenticateAdmin, async (req, res, next)
 
 app.get('/api/admin/conversations', authenticateAdmin, async (req, res, next) => {
   try {
+    const rawConfigId = req.query.configId ? String(req.query.configId).trim() : '';
+    if (rawConfigId && !isValidConfigId(rawConfigId)) {
+      return res.status(400).json({ success: false, error: 'Invalid configId.' });
+    }
+    const configId = rawConfigId ? sanitizeConfigId(rawConfigId) : null;
+    if (configId && !canAccessConfig(req.auth, configId)) {
+      return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
+    }
     const conversations = await storage.listConversations({
-      configId: req.query.configId ? sanitizeConfigId(req.query.configId) : null,
+      configId,
       allowedConfigIds: req.auth.allowedConfigIds,
       q: req.query.q ? String(req.query.q) : null
     });
@@ -1250,8 +1280,16 @@ app.delete('/api/admin/conversations/:sessionId', authenticateAdmin, async (req,
 
 app.get('/api/admin/unanswered', authenticateAdmin, async (req, res, next) => {
   try {
+    const rawConfigId = req.query.configId ? String(req.query.configId).trim() : '';
+    if (rawConfigId && !isValidConfigId(rawConfigId)) {
+      return res.status(400).json({ success: false, error: 'Invalid configId.' });
+    }
+    const configId = rawConfigId ? sanitizeConfigId(rawConfigId) : null;
+    if (configId && !canAccessConfig(req.auth, configId)) {
+      return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
+    }
     const items = await storage.listUnanswered({
-      configId: req.query.configId ? sanitizeConfigId(req.query.configId) : null,
+      configId,
       allowedConfigIds: req.auth.allowedConfigIds,
       status: req.query.status ? String(req.query.status) : null
     });
@@ -1685,25 +1723,26 @@ app.get('/api/admin/ai/usage', authenticateAdmin, (req, res) => {
 
 app.get('/api/admin/settings', authenticateAdmin, (req, res) => {
   const aiStatus = providerRegistry.getPublicStatus();
-  const usage = usageTracker.getSummary();
-  res.json({
-    success: true,
-    settings: {
-      role: req.auth.role,
-      storageMode: storage.mode,
-      aiConfigured: Boolean(aiStatus.activeCloudProvider),
-      aiProvider: aiStatus.primaryProvider,
-      model: aiStatus.activeModel,
-      localProfile: embeddingService.getActiveProfile(),
-      dailyAiCap: usage.dailyCap,
-      aiRequestsToday: usage.cloudRequests,
-      localCallsAvoided: usage.localCallsAvoided,
-      allowedOrigins: allowedOriginsList || ['*'],
-      webhookConfigured: Boolean((process.env.LEAD_WEBHOOK_URL || '').trim()),
-      emailNotificationsConfigured: Boolean(process.env.EMAIL_API_KEY && process.env.NOTIFICATION_EMAIL_TO),
-      conversationsStored: STORE_CONVERSATIONS
-    }
-  });
+  const isSuper = req.auth.role === 'superadmin';
+  const settings = {
+    role: req.auth.role,
+    storageMode: storage.mode,
+    aiConfigured: Boolean(aiStatus.activeCloudProvider),
+    aiProvider: aiStatus.primaryProvider,
+    model: aiStatus.activeModel,
+    localProfile: embeddingService.getActiveProfile(),
+    conversationsStored: STORE_CONVERSATIONS
+  };
+  if (isSuper) {
+    const usage = usageTracker.getSummary();
+    settings.dailyAiCap = usage.dailyCap;
+    settings.aiRequestsToday = usage.cloudRequests;
+    settings.localCallsAvoided = usage.localCallsAvoided;
+    settings.allowedOrigins = allowedOriginsList || ['*'];
+    settings.webhookConfigured = Boolean((process.env.LEAD_WEBHOOK_URL || '').trim());
+    settings.emailNotificationsConfigured = Boolean(process.env.EMAIL_API_KEY && process.env.NOTIFICATION_EMAIL_TO);
+  }
+  res.json({ success: true, settings });
 });
 
 app.get('/api/admin/install-check', authenticateAdmin, async (req, res, next) => {
