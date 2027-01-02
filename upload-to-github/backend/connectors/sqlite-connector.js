@@ -85,8 +85,11 @@ class SqliteConnector extends BaseConnector {
     this.ratingColumn = String(this.settings.ratingColumn || '').trim();
     this.categoryColumn = String(this.settings.categoryColumn || '').trim();
     this.nameColumn = String(this.settings.nameColumn || '').trim();
+    this.normalizedNameColumn = String(this.settings.normalizedNameColumn || '').trim();
+    this.normalizedIdColumn = String(this.settings.normalizedIdColumn || '').trim();
     this.aliasColumn = String(this.settings.aliasColumn || '').trim();
     this.searchableColumns = Array.isArray(this.settings.searchableColumns) ? this.settings.searchableColumns.map(String) : [];
+    this._indexMeta = null;
     this._db = null;
   }
 
@@ -217,6 +220,172 @@ class SqliteConnector extends BaseConnector {
     return this.getFieldSemanticType(colName, schemaType) === 'money';
   }
 
+  _inspectIndexMeta(db, table) {
+    if (this._indexMeta && this._indexMeta.table === table) return this._indexMeta;
+    const cols = new Map(); // colLow -> { hasPlainIndex, hasNocaseIndex, hasLowerExprIndex, indexNames: [] }
+    const ensure = name => {
+      const k = String(name || '').toLowerCase();
+      if (!cols.has(k)) cols.set(k, { hasPlainIndex: false, hasNocaseIndex: false, hasLowerExprIndex: false, indexNames: [] });
+      return cols.get(k);
+    };
+    try {
+      const tableSqlRow = db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table);
+      const tSql = String(tableSqlRow?.sql || '');
+      const tInfo = db.prepare(`PRAGMA table_info(${qIdent(table)})`).all();
+      for (const ti of tInfo) {
+        if (ti.pk > 0) {
+          const entry = ensure(ti.name);
+          entry.hasPlainIndex = true;
+          if (new RegExp(`["\`\\[]?${String(ti.name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["\`\\]]?\\s+[^,)]*COLLATE\\s+NOCASE`, 'i').test(tSql)) {
+            entry.hasNocaseIndex = true;
+          }
+        }
+      }
+      const idxList = db.prepare(`PRAGMA index_list(${qIdent(table)})`).all();
+      for (const idx of idxList) {
+        const idxName = String(idx.name || '');
+        const idxMaster = db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?`).get(idxName);
+        const idxSql = String(idxMaster?.sql || '');
+        const xInfo = db.prepare(`PRAGMA index_xinfo(${qIdent(idxName)})`).all();
+        const leadingKey = xInfo.find(x => x.seqno === 0 && x.key === 1);
+        if (leadingKey && leadingKey.name) {
+          const entry = ensure(leadingKey.name);
+          entry.hasPlainIndex = true;
+          entry.indexNames.push(idxName);
+          if (String(leadingKey.coll || '').toUpperCase() === 'NOCASE') {
+            entry.hasNocaseIndex = true;
+          }
+        }
+        // Detect expression indexes like CREATE INDEX ... ON tbl (LOWER(col)) or (LOWER(CAST(col AS TEXT)))
+        const lowerMatch = idxSql.match(/\(\s*LOWER\s*\(\s*["`\[]?([a-zA-Z_][a-zA-Z0-9_]*)["`\]]?\s*\)/i);
+        if (lowerMatch) {
+          const entry = ensure(lowerMatch[1]);
+          entry.hasLowerExprIndex = true;
+          entry.indexNames.push(idxName);
+        }
+      }
+    } catch {}
+    this._indexMeta = { table, cols };
+    return this._indexMeta;
+  }
+
+  _exactStrategyForColumn(db, table, colName, normColName = '') {
+    if (normColName && this.allowedFields.includes(normColName)) {
+      return { mode: 'normalized_col', col: normColName };
+    }
+    const meta = this._inspectIndexMeta(db, table);
+    const info = meta.cols.get(String(colName || '').toLowerCase());
+    if (info?.hasNocaseIndex) return { mode: 'nocase_index', col: colName };
+    if (info?.hasLowerExprIndex) return { mode: 'lower_expr_index', col: colName };
+    if (info?.hasPlainIndex) return { mode: 'plain_index', col: colName };
+    return { mode: 'none', col: colName };
+  }
+
+  getIndexDiagnostics() {
+    let db = null;
+    try {
+      const table = assertIdent(this.table, this.allowedTables, 'table');
+      db = this._openReadOnly();
+      const out = { table, readOnly: true, autoCreateIndexes: false, columns: {} };
+      const checkCol = (role, col, normCol) => {
+        if (!col) return;
+        const strat = this._exactStrategyForColumn(db, table, col, normCol);
+        const indexed = strat.mode === 'normalized_col' || strat.mode === 'nocase_index' || strat.mode === 'lower_expr_index' || (role === 'id' && strat.mode === 'plain_index');
+        out.columns[col] = {
+          role,
+          strategy: strat.mode,
+          indexedExactMatch: indexed,
+          ...(indexed ? {} : {
+            dbaSuggestion: role === 'name'
+              ? `CREATE INDEX IF NOT EXISTS "idx_${table}_${col}_nocase" ON "${table}" ("${col}" COLLATE NOCASE);`
+              : `CREATE INDEX IF NOT EXISTS "idx_${table}_${col}_lower" ON "${table}" (LOWER("${col}"));`
+          })
+        };
+      };
+      checkCol('id', this.idColumn, this.normalizedIdColumn);
+      checkCol('name', this.nameColumn, this.normalizedNameColumn);
+      checkCol('alias', this.aliasColumn, '');
+      return out;
+    } finally {
+      if (db) db.close();
+    }
+  }
+
+  explainQueryPlan(params = {}, context = {}) {
+    let db = null;
+    try {
+      const table = assertIdent(this.table, this.allowedTables, 'table');
+      const cols = this.allowedFields.map(c => assertIdent(c, this.allowedFields, 'column'));
+      db = this._openReadOnly();
+      const { whereSql, values } = this._buildWhereClause(params, context, cols, db, table);
+      const sql = `EXPLAIN QUERY PLAN SELECT ${cols.map(qIdent).join(', ')} FROM ${qIdent(table)} ${whereSql}`;
+      const rows = db.prepare(sql).all(...values);
+      return {
+        sql: `SELECT ... FROM ${qIdent(table)} ${whereSql}`,
+        plan: rows.map(r => r.detail),
+        usesIndex: rows.some(r => /USING\s+(?:COVERING\s+)?INDEX/i.test(String(r.detail || '')))
+      };
+    } finally {
+      if (db) db.close();
+    }
+  }
+
+  _appendExactListClause(where, values, db, table, colName, rawItems, opts = {}) {
+    const clean = [...new Set(rawItems.map(x => String(x || '').trim()).filter(Boolean))];
+    if (clean.length === 0) {
+      where.push('1 = 0');
+      return;
+    }
+    const safeCol = assertIdent(colName, this.allowedFields, opts.label || 'column');
+    const strat = (db && table) ? this._exactStrategyForColumn(db, table, safeCol, opts.normCol || '') : { mode: 'none', col: safeCol };
+    const qCol = qIdent(strat.col);
+    if (strat.mode === 'normalized_col') {
+      where.push(`${qCol} IN (${clean.map(() => 'LOWER(?)').join(', ')})`);
+      values.push(...clean);
+    } else if (strat.mode === 'nocase_index') {
+      if (clean.length === 1) {
+        where.push(`${qCol} = ? COLLATE NOCASE`);
+        values.push(clean[0]);
+      } else {
+        where.push(`${qCol} COLLATE NOCASE IN (${clean.map(() => '?').join(', ')})`);
+        values.push(...clean);
+      }
+    } else if (strat.mode === 'lower_expr_index') {
+      if (clean.length === 1) {
+        where.push(`LOWER(${qCol}) = LOWER(?)`);
+        values.push(clean[0]);
+      } else {
+        where.push(`LOWER(${qCol}) IN (${clean.map(() => 'LOWER(?)').join(', ')})`);
+        values.push(...clean);
+      }
+    } else if (strat.mode === 'plain_index' && opts.isIdentifier) {
+      // Exact + UPPER + LOWER probes hit ordinary PRIMARY KEY / B-tree index in O(log N)!
+      const probes = [];
+      const seen = new Set();
+      for (const item of clean) {
+        for (const variant of [item, item.toUpperCase(), item.toLowerCase()]) {
+          if (!seen.has(variant)) { seen.add(variant); probes.push(variant); }
+        }
+      }
+      if (probes.length === 1) {
+        where.push(`${qCol} = ?`);
+        values.push(probes[0]);
+      } else {
+        where.push(`${qCol} IN (${probes.map(() => '?').join(', ')})`);
+        values.push(...probes);
+      }
+    } else {
+      // Case-insensitive exact match WITHOUT `CAST(...)` so any future expression index can be used
+      if (clean.length === 1) {
+        where.push(`LOWER(${qCol}) = LOWER(?)`);
+        values.push(clean[0]);
+      } else {
+        where.push(`LOWER(${qCol}) IN (${clean.map(() => 'LOWER(?)').join(', ')})`);
+        values.push(...clean);
+      }
+    }
+  }
+
   _buildWhereClause(params = {}, context = {}, cols = [], db = null, table = null, opts = {}) {
     this._assertSupportedFilters(params);
     const currencyField = opts.currencyTargetField || this.priceColumn;
@@ -233,53 +402,23 @@ class SqliteConnector extends BaseConnector {
     // 2. Apply ALL non-monetary filters BEFORE checking currency compatibility!
     if (Array.isArray(params.ids) && params.ids.length > 0) {
       if (!this.idColumn) throw new Error('UNSUPPORTED_FILTER: id/sku column is not configured.');
-      const idCol = assertIdent(this.idColumn, this.allowedFields, 'idColumn');
-      const cleanIds = params.ids.map(x => String(x || '').trim()).filter(Boolean);
-      if (cleanIds.length === 0) {
-        where.push('1 = 0');
-      } else {
-        where.push(`LOWER(CAST(${qIdent(idCol)} AS TEXT)) IN (${cleanIds.map(() => 'LOWER(?)').join(', ')})`);
-        values.push(...cleanIds);
-      }
+      this._appendExactListClause(where, values, db, table, this.idColumn, params.ids, { label: 'idColumn', normCol: this.normalizedIdColumn, isIdentifier: true });
     } else if (Array.isArray(params.skus) && params.skus.length > 0) {
       if (!this.idColumn) throw new Error('UNSUPPORTED_FILTER: sku/id column is not configured.');
-      const idCol = assertIdent(this.idColumn, this.allowedFields, 'idColumn');
-      const cleanSkus = params.skus.map(x => String(x || '').trim()).filter(Boolean);
-      if (cleanSkus.length === 0) {
-        where.push('1 = 0');
-      } else {
-        where.push(`LOWER(CAST(${qIdent(idCol)} AS TEXT)) IN (${cleanSkus.map(() => 'LOWER(?)').join(', ')})`);
-        values.push(...cleanSkus);
-      }
+      this._appendExactListClause(where, values, db, table, this.idColumn, params.skus, { label: 'idColumn', normCol: this.normalizedIdColumn, isIdentifier: true });
     } else if (params.sku || params.id) {
       if (!this.idColumn) throw new Error('UNSUPPORTED_FILTER: sku/id column is not configured.');
-      const idCol = assertIdent(this.idColumn, this.allowedFields, 'idColumn');
-      where.push(`LOWER(CAST(${qIdent(idCol)} AS TEXT)) = LOWER(?)`);
-      values.push(String(params.sku || params.id).trim());
+      this._appendExactListClause(where, values, db, table, this.idColumn, [params.sku || params.id], { label: 'idColumn', normCol: this.normalizedIdColumn, isIdentifier: true });
     }
 
     if (Array.isArray(params.exactNames) && params.exactNames.length > 0) {
       if (!this.nameColumn) throw new Error('UNSUPPORTED_FILTER: name column is not configured.');
-      const nameCol = assertIdent(this.nameColumn, this.allowedFields, 'nameColumn');
-      const cleanNames = params.exactNames.map(x => String(x || '').trim()).filter(Boolean);
-      if (cleanNames.length === 0) {
-        where.push('1 = 0');
-      } else {
-        where.push(`LOWER(CAST(${qIdent(nameCol)} AS TEXT)) IN (${cleanNames.map(() => 'LOWER(?)').join(', ')})`);
-        values.push(...cleanNames);
-      }
+      this._appendExactListClause(where, values, db, table, this.nameColumn, params.exactNames, { label: 'nameColumn', normCol: this.normalizedNameColumn, isIdentifier: false });
     }
 
     if (Array.isArray(params.exactAliases) && params.exactAliases.length > 0) {
       if (!this.aliasColumn) throw new Error('UNSUPPORTED_FILTER: alias column is not configured.');
-      const aliasCol = assertIdent(this.aliasColumn, this.allowedFields, 'aliasColumn');
-      const cleanAliases = params.exactAliases.map(x => String(x || '').trim()).filter(Boolean);
-      if (cleanAliases.length === 0) {
-        where.push('1 = 0');
-      } else {
-        where.push(`LOWER(CAST(${qIdent(aliasCol)} AS TEXT)) IN (${cleanAliases.map(() => 'LOWER(?)').join(', ')})`);
-        values.push(...cleanAliases);
-      }
+      this._appendExactListClause(where, values, db, table, this.aliasColumn, params.exactAliases, { label: 'aliasColumn', isIdentifier: false });
     }
 
     if (params.category) {
@@ -459,9 +598,26 @@ class SqliteConnector extends BaseConnector {
       const offset = Math.max(0, Number(params.offset) || 0);
 
       const totalMatched = Number(db.prepare(`SELECT COUNT(*) AS n FROM ${qIdent(table)} ${whereSql}`).get(...values)?.n || 0);
-      const rawRows = db.prepare(
+      let rawRows = db.prepare(
         `SELECT ${cols.map(qIdent).join(', ')} FROM ${qIdent(table)} ${whereSql} ${orderSql} LIMIT ? OFFSET ?`
       ).all(...values, limit, offset);
+      // Mixed-case identifier safety fallback when a plain case-sensitive PK probe found 0 rows
+      let finalTotalMatched = totalMatched;
+      if (rawRows.length === 0 && (params.sku || params.id) && this.idColumn && this._exactStrategyForColumn(db, table, this.idColumn, this.normalizedIdColumn).mode === 'plain_index') {
+        const fbWhere = [];
+        const fbValues = [];
+        if (this.requiresCustomerAuth) {
+          fbWhere.push(`${qIdent(assertIdent(this.customerIdField, this.allowedFields, 'customerIdField'))} = ?`);
+          fbValues.push(String(context.verifiedCustomerId));
+        }
+        fbWhere.push(`LOWER(${qIdent(assertIdent(this.idColumn, this.allowedFields, 'idColumn'))}) = LOWER(?)`);
+        fbValues.push(String(params.sku || params.id).trim());
+        const fbSql = `WHERE ${fbWhere.join(' AND ')}`;
+        finalTotalMatched = Number(db.prepare(`SELECT COUNT(*) AS n FROM ${qIdent(table)} ${fbSql}`).get(...fbValues)?.n || 0);
+        if (finalTotalMatched > 0) {
+          rawRows = db.prepare(`SELECT ${cols.map(qIdent).join(', ')} FROM ${qIdent(table)} ${fbSql} ${orderSql} LIMIT ? OFFSET ?`).all(...fbValues, limit, offset);
+        }
+      }
       const records = rawRows.map(r => {
         const out = projectRecord(r, this.allowedFields);
         if (this.priceColumn && out[this.priceColumn] !== undefined) {
@@ -487,8 +643,8 @@ class SqliteConnector extends BaseConnector {
         connectorType: this.type,
         capability: this.capability,
         records,
-        totalMatched,
-        pagination: { limit, offset, hasMore: offset + records.length < totalMatched },
+        totalMatched: finalTotalMatched,
+        pagination: { limit, offset, hasMore: offset + records.length < finalTotalMatched },
         sources: [{ label: this.name, type: 'sqlite' }]
       };
     } finally {

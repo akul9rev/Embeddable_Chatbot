@@ -11,6 +11,7 @@
 const { extractPriceBounds, extractDietary, extractCategory, extractExcludeCategories, extractSortAndLimit, extractOrderId, extractDateHint, extractQuotationOps } = require('../intelligence/entity-extractor');
 const { isFollowUpRefinement } = require('../intelligence/intent-classifier');
 const { buildQueryPlan, toConnectorParams } = require('../intelligence/query-planner');
+const { formatBoundLabel } = require('../intelligence/constraint-algebra');
 const {
   resolveEntitiesAcrossQuestion,
   classifyInterpretation,
@@ -2074,29 +2075,25 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         if (aggParams.category) parts.push(resolvedEntities.length ? `in ${aggParams.category}` : aggParams.category);
         const curCode = aggParams.currency || maskedPlan.currency || 'INR';
         const ensurePrefix = () => { if (!parts.length) parts.push('products'); };
-        if (aggParams.minPrice != null && aggParams.maxPrice != null) {
+        if (aggParams.minPrice != null || aggParams.maxPrice != null) {
           ensurePrefix();
-          parts.push(`priced between ${formatMoney(aggParams.minPrice, curCode)} and ${formatMoney(aggParams.maxPrice, curCode)}`);
-        } else if (aggParams.maxPrice != null) {
-          ensurePrefix();
-          parts.push(`${aggParams.maxPriceInclusive === false ? 'under' : 'at or below'} ${formatMoney(aggParams.maxPrice, curCode)}`);
-        } else if (aggParams.minPrice != null) {
-          ensurePrefix();
-          parts.push(`${aggParams.minPriceInclusive === false ? 'over' : 'at or above'} ${formatMoney(aggParams.minPrice, curCode)}`);
+          parts.push(formatBoundLabel('price', {
+            min: aggParams.minPrice,
+            minInclusive: aggParams.minPriceInclusive !== false,
+            max: aggParams.maxPrice,
+            maxInclusive: aggParams.maxPriceInclusive !== false,
+            exact: (aggParams.minPrice != null && aggParams.maxPrice != null && aggParams.minPrice === aggParams.maxPrice && aggParams.minPriceInclusive !== false && aggParams.maxPriceInclusive !== false) ? aggParams.minPrice : null
+          }, { formatValue: v => formatMoney(v, curCode) }));
         }
-        if (aggParams.minStock != null && aggParams.maxStock != null) {
+        if (aggParams.minStock != null || aggParams.maxStock != null) {
           ensurePrefix();
-          if (aggParams.minStock === aggParams.maxStock) {
-            parts.push(`with stock equal to ${aggParams.minStock}`);
-          } else {
-            parts.push(`with stock between ${aggParams.minStock} and ${aggParams.maxStock}`);
-          }
-        } else if (aggParams.minStock != null) {
-          ensurePrefix();
-          parts.push(`with ${aggParams.minStockInclusive === false ? 'more than' : 'at least'} ${formatQuantity(aggParams.minStock, 'unit')} in stock`);
-        } else if (aggParams.maxStock != null) {
-          ensurePrefix();
-          parts.push(`with ${aggParams.maxStockInclusive === false ? 'fewer than' : 'at most'} ${formatQuantity(aggParams.maxStock, 'unit')} in stock`);
+          parts.push(formatBoundLabel('stock', {
+            min: aggParams.minStock,
+            minInclusive: aggParams.minStockInclusive !== false,
+            max: aggParams.maxStock,
+            maxInclusive: aggParams.maxStockInclusive !== false,
+            exact: (aggParams.minStock != null && aggParams.maxStock != null && aggParams.minStock === aggParams.maxStock && aggParams.minStockInclusive !== false && aggParams.maxStockInclusive !== false) ? aggParams.minStock : null
+          }, { formatUnit: (v, s) => formatQuantity(v, s) }));
         }
         return parts.join(' ').trim();
       };

@@ -7,6 +7,7 @@
  */
 
 const { KNOWN_CATEGORY_ALIASES } = require('../connectors/json-connector');
+const { intersectConstraintsByField } = require('./constraint-algebra');
 
 const CATEGORY_PATTERNS = [
   ['jacket', /\b(jackets?|utility\s+jackets?)\b|जैकेट/i],
@@ -593,76 +594,62 @@ function extractPriceBounds(text) {
   }
 
   const NON_PRICE_UNIT_RE = '(?!\\s*(?:gb|tb|mb|mah|hrs?|hours?|days?|nights?|years?|months?|cm|mm|inch(?:es)?|kg|ml|hz|fps|%|percent|units?|items?|pcs|pieces?|left|remaining|in\\s+stock|stars?|rating|people|guests?|persons?|seats?)\\b)';
+  const collected = [];
+  const pushPrice = (op, val, inc = true) => {
+    if (val === null || val === undefined || !Number.isFinite(val)) return;
+    collected.push({ field: 'price', op, value: val, currency: currencyExplicit ? currency : null, minInclusive: inc, maxInclusive: inc });
+  };
+  let pm;
 
-  // Negated & inclusive upper bounds FIRST (so "at or below 199" / "no more than 600" NEVER fall into strict `<`!)
-  if (maxPrice === null) {
-    const negatedMax = s.match(new RegExp(`(?:at\\s+or\\s+below|at\\s+or\\s+under|less\\s+than\\s+or\\s+equal\\s+to|equal\\s+to\\s+or\\s+less\\s+than|no\\s+more\\s+than|not\\s+more\\s+than|not\\s+over|not\\s+above|no\\s+higher\\s+than|doesn'?t\\s+exceed|cannot\\s+exceed)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
-    if (negatedMax) {
-      maxPrice = normalizeNumberToken(negatedMax[1], negatedMax[2]);
-      maxPriceInclusive = true;
-    }
-  }
+  // Negated & inclusive upper bounds ("at or below 199", "no more than 600") — collect ALL!
+  const incMaxRe = new RegExp(`(?:at\\s+or\\s+below|at\\s+or\\s+under|less\\s+than\\s+or\\s+equal\\s+to|equal\\s+to\\s+or\\s+less\\s+than|no\\s+more\\s+than|not\\s+more\\s+than|not\\s+over|not\\s+above|no\\s+higher\\s+than|doesn'?t\\s+exceed|cannot\\s+exceed)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'gi');
+  while ((pm = incMaxRe.exec(s)) !== null) pushPrice('<=', normalizeNumberToken(pm[1], pm[2]), true);
 
-  // Suffix upper bound: "for ₹600 or less", "600 or lower", "cost 600 or less"
-  if (maxPrice === null) {
-    const suffixMax = s.match(new RegExp(`(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\s+or\\s+(?:less|lower|below|cheaper|under)\\b`, 'i'));
-    if (suffixMax) {
-      maxPrice = normalizeNumberToken(suffixMax[1], suffixMax[2]);
-      maxPriceInclusive = true;
-    }
-  }
+  // Suffix upper bound: "for ₹600 or less"
+  const suffixMaxRe = new RegExp(`(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\s+or\\s+(?:less|lower|below|cheaper|under)\\b`, 'gi');
+  while ((pm = suffixMaxRe.exec(s)) !== null) pushPrice('<=', normalizeNumberToken(pm[1], pm[2]), true);
 
-  // Strictly below / under / less than / cheaper than -> exclusive (<)
-  if (maxPrice === null) {
-    const strictUnder = s.match(new RegExp(`(?<!\\bnot\\s+)(?<!\\bno\\s+)(?<!\\bor\\s+)(?:under|below|less\\s+than|cheaper\\s+than|se\\s+kam)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
-    if (strictUnder) {
-      maxPrice = normalizeNumberToken(strictUnder[1], strictUnder[2]);
-      maxPriceInclusive = false;
-    }
-  }
+  // Strictly below / under / less than / cheaper than -> exclusive (<) — collect ALL!
+  const strictUnderRe = new RegExp(`(?<!\\bnot\\s+)(?<!\\bno\\s+)(?<!\\bor\\s+)(?:under|below|less\\s+than|cheaper\\s+than|se\\s+kam)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'gi');
+  while ((pm = strictUnderRe.exec(s)) !== null) pushPrice('<', normalizeNumberToken(pm[1], pm[2]), false);
 
-  // Inclusive up to / at most / max / within / budget of -> inclusive (<=)
-  if (maxPrice === null) {
-    const inclusiveUnder = s.match(new RegExp(`(?:max(?:imum)?|upto|up\\s+to|at\\s+most|within|budget\\s+(?:of|is))\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
-    if (inclusiveUnder) {
-      maxPrice = normalizeNumberToken(inclusiveUnder[1], inclusiveUnder[2]);
-      maxPriceInclusive = true;
-    }
-  }
+  // Inclusive up to / at most / max / within / budget of -> inclusive (<=) — collect ALL!
+  const incUnderRe = new RegExp(`(?:max(?:imum)?|upto|up\\s+to|at\\s+most|within|budget\\s+(?:of|is))\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'gi');
+  while ((pm = incUnderRe.exec(s)) !== null) pushPrice('<=', normalizeNumberToken(pm[1], pm[2]), true);
 
   // Hindi/Hinglish: "3000 ke andar", "2k ke niche", "3000 tak"
-  if (maxPrice === null) {
-    const hindiUnder = s.match(/(?:₹|rs\.?|\$|€|£|inr|usd|eur|gbp)?\s*(\d+(?:\.\d+)?)\s*(k)?\s*(?:ke\s+andar|ke\s+neeche|ke\s+niche|se\s+kam|tak|के\s*अंदर|से\s*कम)\b/i);
-    if (hindiUnder) {
-      maxPrice = normalizeNumberToken(hindiUnder[1], hindiUnder[2]);
-      maxPriceInclusive = !/se\s+kam|से\s*कम/i.test(hindiUnder[0]);
-    }
+  const hindiUnder = s.match(/(?:₹|rs\.?|\$|€|£|inr|usd|eur|gbp)?\s*(\d+(?:\.\d+)?)\s*(k)?\s*(?:ke\s+andar|ke\s+neeche|ke\s+niche|se\s+kam|tak|के\s*अंदर|से\s*कम)\b/i);
+  if (hindiUnder) {
+    const inc = !/se\s+kam|से\s*कम/i.test(hindiUnder[0]);
+    pushPrice(inc ? '<=' : '<', normalizeNumberToken(hindiUnder[1], hindiUnder[2]), inc);
   }
 
-  // Inclusive & negated lower bounds ("at or above 500", "no less than 500", "not under 500") & suffix lower bounds ("500 or more")
-  if (minPrice === null) {
-    const negatedMin = s.match(new RegExp(`(?:at\\s+or\\s+above|at\\s+or\\s+over|more\\s+than\\s+or\\s+equal\\s+to|greater\\s+than\\s+or\\s+equal\\s+to|equal\\s+to\\s+or\\s+(?:more|greater)\\s+than|no\\s+less\\s+than|not\\s+less\\s+than|not\\s+under|not\\s+below)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
-    if (negatedMin) {
-      minPrice = normalizeNumberToken(negatedMin[1], negatedMin[2]);
-      minPriceInclusive = true;
-    }
-  }
-  if (minPrice === null) {
-    const suffixMin = s.match(new RegExp(`(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\s+or\\s+(?:more|higher|above|over)\\b`, 'i'));
-    if (suffixMin) {
-      minPrice = normalizeNumberToken(suffixMin[1], suffixMin[2]);
-      minPriceInclusive = true;
-    }
+  // Inclusive & negated lower bounds ("at or above 500", "no less than 500") — collect ALL!
+  const incMinRe = new RegExp(`(?:at\\s+or\\s+above|at\\s+or\\s+over|more\\s+than\\s+or\\s+equal\\s+to|greater\\s+than\\s+or\\s+equal\\s+to|equal\\s+to\\s+or\\s+(?:more|greater)\\s+than|no\\s+less\\s+than|not\\s+less\\s+than|not\\s+under|not\\s+below)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'gi');
+  while ((pm = incMinRe.exec(s)) !== null) pushPrice('>=', normalizeNumberToken(pm[1], pm[2]), true);
+
+  // Suffix lower bound: "500 or more"
+  const suffixMinRe = new RegExp(`(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\s+or\\s+(?:more|higher|above|over)\\b`, 'gi');
+  while ((pm = suffixMinRe.exec(s)) !== null) pushPrice('>=', normalizeNumberToken(pm[1], pm[2]), true);
+
+  // Strictly above / over / more than / greater than -> exclusive (>) — collect ALL!
+  const aboveRe = new RegExp(`(?<!\\bno\\s+)(?<!\\bnot\\s+)(?<!\\bor\\s+)(?:above|over|more\\s+than|at\\s+least|min(?:imum)?|starting\\s+from|greater\\s+than|se\\s+zyada|se\\s+upar)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'gi');
+  while ((pm = aboveRe.exec(s)) !== null) {
+    const inc = /(?:at\s+least|min(?:imum)?|starting\s+from)/i.test(pm[0]);
+    pushPrice(inc ? '>=' : '>', normalizeNumberToken(pm[1], pm[2]), inc);
   }
 
-  // Strictly above / over / more than / greater than -> exclusive (>)
-  // Inclusive at least / min / minimum / starting from -> inclusive (>=)
-  // Guard with negative lookbehind so "no more than" / "not more than" / "not over" NEVER match here!
-  if (minPrice === null) {
-    const above = s.match(new RegExp(`(?<!\\bno\\s+)(?<!\\bnot\\s+)(?<!\\bor\\s+)(?:above|over|more\\s+than|at\\s+least|min(?:imum)?|starting\\s+from|greater\\s+than|se\\s+zyada|se\\s+upar)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
-    if (above) {
-      minPrice = normalizeNumberToken(above[1], above[2]);
-      minPriceInclusive = /(?:at\\s+least|min(?:imum)?|starting\\s+from)/i.test(above[0]);
+  // Canonical intersection: strongest lower/upper bounds win, exclusive dominates inclusive!
+  if (collected.length > 0) {
+    const symConstraints = [];
+    if (minPrice !== null) symConstraints.push({ field: 'price', op: minPriceInclusive ? '>=' : '>', value: minPrice, minInclusive: minPriceInclusive });
+    if (maxPrice !== null) symConstraints.push({ field: 'price', op: maxPriceInclusive ? '<=' : '<', value: maxPrice, maxInclusive: maxPriceInclusive });
+    const intersected = intersectConstraintsByField([...symConstraints, ...collected]).byField.price;
+    if (intersected) {
+      minPrice = intersected.min;
+      minPriceInclusive = intersected.minInclusive;
+      maxPrice = intersected.max;
+      maxPriceInclusive = intersected.maxInclusive;
     }
   }
 
@@ -939,43 +926,75 @@ function extractTypedFieldConstraints(text) {
     }
   }
 
-  // 3) Field-first stock equality & comparisons: "stock equal to 0", "stock = 0", "stock above 4", "stock greater than 4", "stock below 4"
+  // 3) Field-first stock equality & comparisons WITH coordinated field inheritance:
+  //    "stock above 2 and below 4" -> stock > 2 AND stock < 4
+  //    "stock at least 3 and at most 4" -> stock >= 3 AND stock <= 4
+  //    "stock above 2 and price below 300" -> stock > 2 AND price < 300 (explicit override!)
+  const opClauseSrc = '(?:(equal\\s+to|equals|==|=|exactly)|(greater\\s+than\\s+or\\s+equal\\s+to|more\\s+than\\s+or\\s+equal\\s+to|at\\s+or\\s+above|at\\s+or\\s+over|at\\s+least|no\\s+less\\s+than|>=)|(less\\s+than\\s+or\\s+equal\\s+to|at\\s+or\\s+below|at\\s+or\\s+under|at\\s+most|no\\s+more\\s+than|<=)|(greater\\s+than|more\\s+than|above|over|>)|(less\\s+than|fewer\\s+than|below|under|<))\\s*';
   const curMasked2 = chars.join('');
-  const stockFieldComp = new RegExp(`\\b${stockFieldRe}\\s+(?:is\\s+)?(?:(equal\\s+to|equals|==|=|exactly)|(greater\\s+than\\s+or\\s+equal\\s+to|more\\s+than\\s+or\\s+equal\\s+to|at\\s+or\\s+above|at\\s+or\\s+over|at\\s+least|no\\s+less\\s+than|>=)|(less\\s+than\\s+or\\s+equal\\s+to|at\\s+or\\s+below|at\\s+or\\s+under|at\\s+most|no\\s+more\\s+than|<=)|(greater\\s+than|more\\s+than|above|over|>)|(less\\s+than|fewer\\s+than|below|under|<))\\s*${nonCurrencyAhead}(\\d+(?:,\\d{3})*(?:\\.\\d+)?)\\b`, 'gi');
-  while ((m = stockFieldComp.exec(curMasked2)) !== null) {
-    const val = numVal(m[6]);
-    if (val === null) continue;
+  const stockFieldComp = new RegExp(`\\b${stockFieldRe}\\s+(?:is\\s+|of\\s+)?${opClauseSrc}${nonCurrencyAhead}(\\d+(?:,\\d{3})*(?:\\.\\d+)?)\\b`, 'gi');
+  const pushStockOp = (gm, startIdx, endIdx, rawText) => {
+    const val = numVal(gm[6]);
+    if (val === null) return;
     let op = '=';
-    if (m[1]) {
-      minStock = val; maxStock = val; minStockInclusive = true; maxStockInclusive = true; op = '=';
+    if (gm[1]) {
+      op = '=';
       if (val === 0) zeroStockRequested = true;
-    } else if (m[2]) {
-      minStock = val; minStockInclusive = true; op = '>=';
-    } else if (m[3]) {
-      maxStock = val; maxStockInclusive = true; op = '<=';
-    } else if (m[4]) {
-      minStock = val; minStockInclusive = false; op = '>';
-    } else if (m[5]) {
-      maxStock = val; maxStockInclusive = false; op = '<';
-    }
+    } else if (gm[2]) op = '>=';
+    else if (gm[3]) op = '<=';
+    else if (gm[4]) op = '>';
+    else if (gm[5]) op = '<';
     constraints.push({
       field: 'stock', op, value: val, min: op.startsWith('>') || op === '=' ? val : null,
       max: op.startsWith('<') || op === '=' ? val : null,
       unit: 'units', currency: null,
       minInclusive: op === '>=' || op === '=', maxInclusive: op === '<=' || op === '=',
+      sourceSpan: [startIdx, endIdx], sourceText: rawText,
+      confidence: 1.0, ambiguous: false
+    });
+    maskRange(startIdx, endIdx);
+  };
+  while ((m = stockFieldComp.exec(curMasked2)) !== null) {
+    pushStockOp(m, m.index, m.index + m[0].length, m[0]);
+    let cursor = m.index + m[0].length;
+    const tailRe = new RegExp(`^\\s+(?:and|&|,)\\s+(?:is\\s+)?${opClauseSrc}${nonCurrencyAhead}(\\d+(?:,\\d{3})*(?:\\.\\d+)?)\\b`, 'i');
+    while (cursor < curMasked2.length) {
+      const rest = curMasked2.slice(cursor);
+      const tm = rest.match(tailRe);
+      if (!tm) break;
+      const tStart = cursor;
+      const tEnd = cursor + tm[0].length;
+      pushStockOp(tm, tStart, tEnd, tm[0]);
+      cursor = tEnd;
+    }
+  }
+
+  // 4) Exact quantity forms:
+  //    - "stock of 3", "stock is 3", "inventory of 0"
+  //    - "exactly 3 units (in stock)", "exactly 0 units in stock"
+  //    - "with 3 units in stock" / "having 3 units in stock"
+  const curMasked3 = chars.join('');
+  const stockEqBare = new RegExp(`\\b${stockFieldRe}\\s+(?:is\\s+|of\\s+)(\\d+(?:,\\d{3})*)\\b`, 'gi');
+  while ((m = stockEqBare.exec(curMasked3)) !== null) {
+    const val = numVal(m[1]);
+    if (val === null) continue;
+    if (val === 0) zeroStockRequested = true;
+    constraints.push({
+      field: 'stock', op: '=', value: val, min: val, max: val,
+      unit: 'units', currency: null, minInclusive: true, maxInclusive: true,
       sourceSpan: [m.index, m.index + m[0].length], sourceText: m[0],
       confidence: 1.0, ambiguous: false
     });
     maskRange(m.index, m.index + m[0].length);
   }
-
-  // 4) Field-first bare "stock is 0" / "stock 0" (exact zero only, avoids swallowing unrelated trailing words)
-  const curMasked3 = chars.join('');
-  const stockEqBare = new RegExp(`\\b${stockFieldRe}\\s+(?:is\\s+|of\\s+)?(0)\\b`, 'gi');
-  while ((m = stockEqBare.exec(curMasked3)) !== null) {
-    minStock = 0; maxStock = 0; minStockInclusive = true; maxStockInclusive = true; zeroStockRequested = true;
+  const curMasked3b = chars.join('');
+  const exactUnitsRe = /\b(?:exactly\s+(\d+(?:,\d{3})*)\s+(?:units?|items?|pcs|pieces?)(?:\s+in\s+stock)?|(?:with|having)\s+(\d+(?:,\d{3})*)\s+(?:units?|items?|pcs|pieces?)\s+in\s+stock)\b/gi;
+  while ((m = exactUnitsRe.exec(curMasked3b)) !== null) {
+    const val = numVal(m[1] || m[2]);
+    if (val === null) continue;
+    if (val === 0) zeroStockRequested = true;
     constraints.push({
-      field: 'stock', op: '=', value: 0, min: 0, max: 0,
+      field: 'stock', op: '=', value: val, min: val, max: val,
       unit: 'units', currency: null, minInclusive: true, maxInclusive: true,
       sourceSpan: [m.index, m.index + m[0].length], sourceText: m[0],
       confidence: 1.0, ambiguous: false
@@ -1063,6 +1082,16 @@ function extractTypedFieldConstraints(text) {
       confidence: 1.0, ambiguous: false
     });
     maskRange(m.index, m.index + m[0].length);
+  }
+
+  // Intersect ALL collected stock constraints canonically (commutative, associative, idempotent!)
+  const stockBound = intersectConstraintsByField(constraints.filter(c => c.field === 'stock')).byField.stock;
+  if (stockBound) {
+    minStock = stockBound.min;
+    minStockInclusive = stockBound.minInclusive;
+    maxStock = stockBound.max;
+    maxStockInclusive = stockBound.maxInclusive;
+    if (stockBound.exact === 0) zeroStockRequested = true;
   }
 
   return {
