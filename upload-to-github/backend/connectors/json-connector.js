@@ -16,6 +16,7 @@ const NOISE_WORDS = new Set([
   'stock', 'inventory', 'available', 'availability', 'left', 'out', 'inr', 'usd', 'rs', 'rupees',
   'cheapest', 'cheap', 'lowest', 'affordable', 'expensive', 'priciest', 'highest', 'most', 'least',
   'sort', 'sorted', 'order', 'compare', 'excluding', 'exclude', 'without', 'except', 'not', 'low', 'high', 'first', 'last', 'top', 'best',
+  'make', 'change', 'switch', 'keep', 'put', 'set', 'ones', 'one', 'those', 'these', 'them', 'actually', 'instead', 'fewer', 'units', 'unit', 'pcs', 'pieces',
   'vegan', 'vegetarian', 'veg', 'non', 'gluten', 'free', 'slot', 'slots', 'appointment', 'appointments',
   'jacket', 'jackets', 'coat', 'coats', 'tee', 'tees', 'shirt', 'shirts',
   'color', 'colour', 'colors', 'colours', 'size', 'sizes', 'many', 'count', 'number',

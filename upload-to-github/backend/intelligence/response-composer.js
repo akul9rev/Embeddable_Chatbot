@@ -312,7 +312,10 @@ function composeRecordsReply(records = [], plan, options = {}) {
     const text = isHinglishOrHindi(lang)
       ? `Sabse ${plan.superlative === 'cheapest' ? 'sasta' : 'mehenga'} option **${name}** hai${price ? ` (**${price}**)` : ''}${desc}.`
       : `Our ${subject} is **${name}**${price ? ` at **${price}**` : ''}${desc}.`;
-    return { text, cards: buildProductCards([top]) };
+    const rankNote = plan.rankingIsGlobal === false
+      ? ' (Note: based on the retrieved subset because this data source does not support global ranking on this attribute.)'
+      : '';
+    return { text: `${text}${rankNote}`, cards: buildProductCards([top]) };
   }
 
   // Single exact product / menu item

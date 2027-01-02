@@ -75,11 +75,35 @@ class RestApiConnector extends BaseConnector {
       if (!res.ok) throw new Error(`API returned HTTP ${res.status}.`);
       const contentLen = Number(res.headers?.get?.('content-length') || 0);
       if (contentLen > MAX_RESPONSE_BYTES) {
+        await res.body?.cancel?.().catch(() => {});
         throw new Error(`API response exceeds maximum allowed size (${MAX_RESPONSE_BYTES} bytes).`);
       }
-      const text = await res.text();
-      if (Buffer.byteLength(text, 'utf8') > MAX_RESPONSE_BYTES) {
-        throw new Error(`API response exceeds maximum allowed size (${MAX_RESPONSE_BYTES} bytes).`);
+      let text;
+      if (res.body && typeof res.body.getReader === 'function') {
+        // Stream and enforce MAX_RESPONSE_BYTES BEFORE buffering the full response into memory!
+        const reader = res.body.getReader();
+        const chunks = [];
+        let totalBytes = 0;
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_RESPONSE_BYTES) {
+              await reader.cancel().catch(() => {});
+              throw new Error(`API response exceeds maximum allowed size (${MAX_RESPONSE_BYTES} bytes).`);
+            }
+            chunks.push(value);
+          }
+        } finally {
+          reader.releaseLock?.();
+        }
+        text = Buffer.concat(chunks.map(c => Buffer.from(c))).toString('utf8');
+      } else {
+        text = await res.text();
+        if (Buffer.byteLength(text, 'utf8') > MAX_RESPONSE_BYTES) {
+          throw new Error(`API response exceeds maximum allowed size (${MAX_RESPONSE_BYTES} bytes).`);
+        }
       }
       const parsed = JSON.parse(text);
       const data = extractAtPath(parsed, this.settings.dataPath);

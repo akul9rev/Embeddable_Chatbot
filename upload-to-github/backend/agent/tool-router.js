@@ -188,6 +188,7 @@ async function reconcileAgainstHigherSources(candidates = [], higherAuthorities 
   const shadowedSkus = new Set();
   const batchLookupSources = activeHigher.filter(s => typeof s.lookupByIds === 'function');
   const nonBatchSources = activeHigher.filter(s => typeof s.lookupByIds !== 'function');
+  const failedBatchSkus = new Set();
 
   if (batchLookupSources.length > 0) {
     const allSkus = [...new Set(toCheck.map(r => String(r.sku || '').trim()).filter(Boolean))];
@@ -203,9 +204,11 @@ async function reconcileAgainstHigherSources(candidates = [], higherAuthorities 
             }
           } else {
             uncertain = true;
+            for (const sku of chunk) failedBatchSkus.add(sku.toLowerCase());
           }
         } catch {
           uncertain = true;
+          for (const sku of chunk) failedBatchSkus.add(sku.toLowerCase());
         }
       }
     }
@@ -217,15 +220,20 @@ async function reconcileAgainstHigherSources(candidates = [], higherAuthorities 
     const results = await Promise.all(slice.map(async rec => {
       const skuLow = String(rec.sku || '').trim().toLowerCase();
       if (skuLow && shadowedSkus.has(skuLow)) return { rec, shadowed: true, uncertain: false };
+      // If batched verification against a higher-priority source FAILED for this SKU,
+      // classify it as UNVERIFIED rather than treating it as verified unique!
+      if (skuLow && failedBatchSkus.has(skuLow)) return { rec, shadowed: false, uncertain: true, failedVerify: true };
       if (!nonBatchSources.length && skuLow) return { rec, shadowed: false, uncertain: false };
       const targets = skuLow ? nonBatchSources : activeHigher;
       if (!targets.length) return { rec, shadowed: false, uncertain: false };
       const out = await checkShadowedByHigher(rec, targets, context);
-      return { rec, ...out };
+      return { rec, ...out, failedVerify: Boolean(out.uncertain) };
     }));
     for (const r of results) {
       if (r.uncertain) uncertain = true;
-      if (!r.shadowed) kept.push(r.rec);
+      if (r.shadowed) continue;
+      if (r.failedVerify) unverified.push(r.rec);
+      else kept.push(r.rec);
     }
   }
 
@@ -297,6 +305,7 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
   let maxSingleSourceTotal = 0;
   let sourcesWithOverflow = 0;
   let uncertainOverlap = false;
+  let rankingIsGlobal = true;
   let anyOk = false;
 
   for (let i = 0; i < ordered.length; i++) {
@@ -360,9 +369,11 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
       continue;
     }
     if (!res || !res.ok) {
-      // Distinguish unsupported filter (connector healthy, lacks e.g. priceColumn) from actual outage!
+      // Distinguish unsupported filter (connector healthy, lacks e.g. priceColumn/categoryColumn) from actual outage!
+      // Still register as a higher authority so lower-priority records are verified via lookupByIds()!
       if (res?.error === 'unsupported_filter') {
         uncertainOverlap = true;
+        higherAuthorities.push(conn);
         continue;
       }
       unavailableSources.push({ label: conn.name, type: conn.type, error: res?.error || 'unavailable' });
@@ -382,6 +393,9 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
     }
     if (Number.isFinite(reportedTotal) && reportedTotal > rows.length) {
       sourcesWithOverflow += 1;
+    }
+    if (res.rankingIsGlobal === false) {
+      rankingIsGlobal = false;
     }
     if (rows.length === 0 && (!Number.isFinite(reportedTotal) || reportedTotal === 0) && i + 1 < ordered.length) {
       try {
@@ -450,11 +464,24 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
     : verifiedTotal;
   const countIsExact = !uncertainOverlap && !multiplePartialOverlap && unverifiedRecords.length === 0;
 
-  // For superlative requests on mixed currencies, return enough records so composer can show per-currency winners!
+  // For mixed-currency superlatives (e.g. cheapest/most expensive across INR + USD + EUR),
+  // pick the exact winner per currency across the FULL merged array (no 50-record window cap!).
   const requestedLimit = Math.min(200, Math.max(1, Number(params.limit) || 6));
-  const finalLimit = (mixedCurrencies && (params.sortBy === 'price_asc' || params.sortBy === 'price_desc') && requestedLimit < 20)
-    ? Math.min(50, merged.length)
-    : requestedLimit;
+  let finalRecords;
+  if (mixedCurrencies && (params.sortBy === 'price_asc' || params.sortBy === 'price_desc')) {
+    const perCurrencyWinners = [];
+    for (const cur of distinctCurrencies) {
+      const subset = merged
+        .filter(r => getRecordCurrency(r, context.defaultCurrency || 'INR') === cur && parsePriceValue(r.price) !== null)
+        .sort((a, b) => params.sortBy === 'price_asc'
+          ? parsePriceValue(a.price) - parsePriceValue(b.price)
+          : parsePriceValue(b.price) - parsePriceValue(a.price));
+      if (subset[0]) perCurrencyWinners.push(subset[0]);
+    }
+    finalRecords = perCurrencyWinners.length > 0 ? perCurrencyWinners : merged.slice(0, requestedLimit);
+  } else {
+    finalRecords = merged.slice(0, requestedLimit);
+  }
   const uniqueSources = [];
   const seenSrc = new Set();
   for (const s of sources) {
@@ -464,12 +491,13 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
 
   return {
     ok: true,
-    records: merged.slice(0, finalLimit),
+    records: finalRecords,
     totalMatched: finalTotal,
     verifiedCount: verifiedTotal,
     unverifiedCount: unverifiedRecords.length,
     countIsExact,
     mixedCurrencies,
+    rankingIsGlobal,
     freshnessStatus: unavailableSources.length > 0 ? 'stale_backup' : ((uncertainOverlap || unverifiedRecords.length > 0) ? 'unverified' : 'current'),
     sources: uniqueSources,
     usedIds,
@@ -864,6 +892,99 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     };
   }
 
+  // 1c. Multi-product purchase & subtotal requests ("Can I buy 4 Orbit Lamps and 2 Nova Lamps?")
+  if (Array.isArray(plan.purchaseItems) && plan.purchaseItems.length >= 2) {
+    const asksBuy = /\b(?:can\s+i\s+(?:buy|order|purchase|get)|i\s+(?:want|need)\s+to\s+(?:buy|order)|available|stock)\b/i.test(plan.raw);
+    const lines = [];
+    const matchedRecs = [];
+    const usedSrcs = [];
+    const seenSrc = new Set();
+    let allAvailable = true;
+    let allHaveKnownPrice = true;
+    const currencies = new Set();
+    let grandTotal = 0;
+
+    for (const item of plan.purchaseItems) {
+      const subPlan = { ...plan, normalized: item.phrase, raw: item.phrase, query: item.phrase, sku: null, purchaseItems: [] };
+      const hits = await findMentionedProducts(subPlan, connectors, context);
+      if (hits.length === 0) {
+        allAvailable = false;
+        allHaveKnownPrice = false;
+        lines.push(`- **${item.quantity} × ${item.phrase}** — not found in catalog.`);
+        continue;
+      }
+      if (hits.length > 1) {
+        allAvailable = false;
+        allHaveKnownPrice = false;
+        const opts = hits.slice(0, 3).map(h => h.rec.sku ? `SKU \`${h.rec.sku}\`` : h.rec.name).join(', ');
+        lines.push(`- **${item.quantity} × ${item.phrase}** — multiple matching items (${opts}); please specify the SKU.`);
+        continue;
+      }
+      const { rec, conn } = hits[0];
+      matchedRecs.push(rec);
+      const sk = `${conn.name}:${conn.type}`;
+      if (!seenSrc.has(sk)) { seenSrc.add(sk); usedSrcs.push({ label: conn.name, type: conn.type }); }
+      const name = rec.name || rec.dish || item.phrase;
+      const qty = item.quantity;
+      const stockNum = getNumericStockOrNull(rec);
+      const unitPrice = parsePriceValue(rec.price);
+      const cur = getRecordCurrency(rec, 'INR');
+      if (unitPrice !== null) {
+        const sub = unitPrice * qty;
+        currencies.add(cur);
+        grandTotal += sub;
+        if (stockNum === null) {
+          allAvailable = false;
+          lines.push(`- **${qty} × ${name}** — **${formatMoney(sub, cur)}** (${formatMoney(unitPrice, cur)} each) · quantity availability unconfirmed.`);
+        } else if (stockNum <= 0) {
+          allAvailable = false;
+          lines.push(`- **${qty} × ${name}** — currently **out of stock** (0 available; unit price ${formatMoney(unitPrice, cur)}).`);
+        } else if (qty > stockNum) {
+          allAvailable = false;
+          lines.push(`- **${qty} × ${name}** — only **${stockNum}** left in stock (insufficient for ${qty}; unit price ${formatMoney(unitPrice, cur)}).`);
+        } else {
+          lines.push(`- **${qty} × ${name}** — **${formatMoney(sub, cur)}** (${stockNum} in stock — available).`);
+        }
+      } else {
+        allHaveKnownPrice = false;
+        if (stockNum === null) {
+          allAvailable = false;
+          lines.push(`- **${qty} × ${name}** — price and quantity availability unconfirmed.`);
+        } else if (qty > stockNum) {
+          allAvailable = false;
+          lines.push(`- **${qty} × ${name}** — only **${stockNum}** left in stock (price unconfirmed).`);
+        } else {
+          lines.push(`- **${qty} × ${name}** — ${stockNum} in stock (price unconfirmed).`);
+        }
+      }
+    }
+
+    if (matchedRecs.length > 0) {
+      let summary = '';
+      if (allHaveKnownPrice && currencies.size === 1) {
+        const onlyCur = [...currencies][0];
+        summary = allAvailable
+          ? `\n\nEstimated total for the complete order: **${formatMoney(grandTotal, onlyCur)}**.`
+          : `\n\nI cannot confirm the complete order right now because one or more items are unavailable, short on stock, or unconfirmed.`;
+      } else if (!allAvailable && asksBuy) {
+        summary = '\n\nI cannot confirm the complete order right now.';
+      } else if (currencies.size > 1) {
+        summary = `\n\nItems use different currencies (${[...currencies].join(', ')}), so a combined total cannot be calculated without currency conversion.`;
+      }
+      return {
+        handled: true,
+        answer: `Here is the check for your requested items:\n\n${lines.join('\n')}${summary}`,
+        cards: [],
+        toolUsed: 'multi_purchase',
+        records: matchedRecs,
+        sources: usedSrcs,
+        matched: true,
+        intent: 'purchase_availability',
+        nextQueryState: { ...prevState, lastRecords: matchedRecs, selectedProduct: null }
+      };
+    }
+  }
+
   // 2. Compare products ("Compare X and Y") & comparative arithmetic ("Is X more expensive than Y?")
   if (plan.asksCompare || plan.asksComparative) {
     const mentioned = await findMentionedProducts(plan, connectors, context);
@@ -1106,15 +1227,20 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         const cur = getRecordCurrency(rec, 'INR');
         const asksBuy = /\b(?:can\s+i\s+(?:buy|order|purchase|get)|do\s+you\s+have|available|stock)\b/i.test(plan.raw);
         let qtyText;
-        if (asksBuy && stockNum !== null && qty > stockNum) {
+        if (qty <= 0) {
+          qtyText = `Please specify a quantity of at least **1** for **${rName}**.`;
+        } else if (asksBuy && stockNum !== null && qty > stockNum) {
           qtyText = stockNum <= 0
             ? `Sorry, **${rName}** is currently **out of stock**, so **${qty}** units aren't available.`
             : `Sorry, we only have **${stockNum}** unit${stockNum === 1 ? '' : 's'} of **${rName}** in stock right now, so **${qty}** aren't available. You can order up to **${stockNum}**.`;
+        } else if (stockNum === null) {
+          // NEVER confirm availability for a requested quantity when numeric stock is unknown!
+          qtyText = unitPrice !== null
+            ? `**${qty} × ${rName}** would cost **${formatMoney(unitPrice * qty, cur)}** (${formatMoney(unitPrice, cur)} each). I cannot currently confirm whether **${qty}** unit${qty === 1 ? '' : 's'} ${qty === 1 ? 'is' : 'are'} available.`
+            : `I cannot currently confirm the price or whether **${qty}** unit${qty === 1 ? '' : 's'} of **${rName}** ${qty === 1 ? 'is' : 'are'} available.`;
         } else if (unitPrice !== null) {
           const total = unitPrice * qty;
-          const availNote = stockNum !== null
-            ? (qty <= stockNum ? ` (${stockNum} in stock)` : ` (only ${stockNum} currently in stock)`)
-            : '';
+          const availNote = qty <= stockNum ? ` (${stockNum} in stock)` : ` (only ${stockNum} currently in stock)`;
           qtyText = asksBuy
             ? `Yes, **${qty}** unit${qty === 1 ? '' : 's'} of **${rName}** are available${availNote}. Total: **${formatMoney(total, cur)}** (${qty} × ${formatMoney(unitPrice, cur)}).`
             : `**${qty} × ${rName}** would be **${formatMoney(total, cur)}** (${formatMoney(unitPrice, cur)} each)${availNote}.`;
@@ -1345,7 +1471,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         }
         const composed = plan.asksCount
           ? { text: composeCountReply(res.totalMatched ?? res.records.length, plan, { countIsExact: res.countIsExact }), cards: [] }
-          : composeRecordsReply(res.records, { ...plan, capability: 'products' }, { intentLabel: 'products' });
+          : composeRecordsReply(res.records, { ...plan, capability: 'products', rankingIsGlobal: res.rankingIsGlobal !== false }, { intentLabel: 'products' });
         return {
           handled: true,
           answer: attachFreshnessNotice(composed.text, 'products', res.unavailableSources, res.freshnessStatus === 'unverified'),

@@ -108,8 +108,11 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     ? (entities.sortBy || (isFollowUp && !entities.category ? prevState.sortBy : null))
     : null;
 
-  // Residual search query excludes already-structured category/price/filler tokens
-  const residual = category ? '' : extractProductTypeTokens(entities.normalized).join(' ');
+  // Residual search query excludes already-structured category/price/filler tokens.
+  // On follow-up refinements without an explicit product noun ("actually make it under 1000",
+  // "only the ones above 900"), NEVER treat conversational filler as a product search term!
+  const rawResidual = category ? '' : extractProductTypeTokens(entities.normalized).join(' ');
+  const residual = (isFollowUp && !entities.category && !rawResidual) ? '' : rawResidual;
 
   const filterExpr = entities.filterExpr
     || (isFollowUp && !isCategorySwitch && entities.minPrice === null && entities.maxPrice === null ? (prevState.filterExpr || null) : null);
@@ -158,6 +161,7 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     maxStock: entities.maxStock,
     maxStockInclusive: entities.maxStockInclusive !== false,
     purchaseQuantity: entities.purchaseQuantity,
+    purchaseItems: Array.isArray(entities.purchaseItems) ? entities.purchaseItems : [],
     minRating: entities.minRating,
     minRatingInclusive: entities.minRatingInclusive !== false,
     minDiscountPct: entities.minDiscountPct,

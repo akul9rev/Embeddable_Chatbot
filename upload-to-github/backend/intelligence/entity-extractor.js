@@ -107,6 +107,54 @@ function extractRequestedDisplayCurrency(text) {
   return 'INR';
 }
 
+const WRITTEN_QTY_MAP = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+  eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17,
+  eighteen: 18, nineteen: 19, twenty: 20, thirty: 30, forty: 40, fifty: 50,
+  'a pair of': 2, 'a pair': 2, 'pair of': 2, 'a couple of': 2, 'a couple': 2,
+  'half a dozen': 6, 'half dozen': 6, 'a dozen': 12, dozen: 12
+};
+
+const QTY_TOKEN_SRC = '(?:half\\s+(?:a\\s+)?dozen|a\\s+dozen|dozen|a\\s+pair(?:\\s+of)?|pair\\s+of|a\\s+couple(?:\\s+of)?|couple|\\d{1,4}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty)';
+
+function parseQuantityToken(raw) {
+  const clean = String(raw || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (/^\d+$/.test(clean)) {
+    const n = Number(clean);
+    return Number.isFinite(n) ? n : null;
+  }
+  return clean in WRITTEN_QTY_MAP ? WRITTEN_QTY_MAP[clean] : null;
+}
+
+/**
+ * Extracts one OR MORE `{ quantity, phrase }` purchase items from requests like:
+ *   - "How much for two Orbit Lamps?"
+ *   - "Can I buy half a dozen Orbit Lamps?"
+ *   - "Can I buy 4 Orbit Lamps and 2 Nova Lamps?"
+ */
+function extractPurchaseItems(text) {
+  const s = normalizeText(text).replace(/,/g, '');
+  const isPurchaseAsk = /\b(?:can\s+i\s+(?:buy|order|purchase|get)|i\s+(?:want|need)\s+to\s+(?:buy|order)|how\s+much\s+(?:for|is|are)|price\s+(?:for|of)|total\s+(?:for|of)|cost\s+(?:for|of)|buy|order|purchase)\b/i.test(s);
+  if (!isPurchaseAsk) return [];
+
+  const bodyMatch = s.match(/\b(?:buy|order|purchase|get|need|want|how\s+much\s+(?:for|is|are)|price\s+(?:for|of)|total\s+(?:for|of)|cost\s+(?:for|of))\s+(.+?)(?:[?.!;]|$)/i);
+  if (!bodyMatch) return [];
+  const body = bodyMatch[1].trim();
+  const segments = body.split(/\s+(?:and|\+)\s+|\s*,\s*/i).map(x => x.trim()).filter(Boolean);
+  const items = [];
+  const itemRe = new RegExp(`^(${QTY_TOKEN_SRC})\\s+(?:(?:units?|pieces?|pcs|packs?)\\s+of\\s+)?(?:the\\s+|a\\s+|an\\s+)?([a-z][a-z0-9\\s-]{1,50}?)(?:\\s+(?:in\\s+(?:dollars?|usd|rupees?|inr|euros?|eur|pounds?|gbp)|please|right\\s+now))?$`, 'i');
+  for (const seg of segments) {
+    const m = seg.match(itemRe);
+    if (!m) continue;
+    const qty = parseQuantityToken(m[1]);
+    if (qty === null || qty < 0) continue;
+    const phrase = m[2].trim();
+    if (!phrase || /^(?:unit|units|piece|pieces|pcs|pack|packs|item|items|more|less)$/i.test(phrase)) continue;
+    items.push({ quantity: qty, phrase });
+  }
+  return items;
+}
+
 /**
  * Extracts typed non-price numeric attributes so stock quantities, ratings,
  * discounts, capacity, and delivery days are NEVER misread as prices!
@@ -119,6 +167,7 @@ function extractTypedNumericAttributes(text) {
     maxStock: null,
     maxStockInclusive: true,
     purchaseQuantity: null,
+    purchaseItems: [],
     minRating: null,
     minRatingInclusive: true,
     minDiscountPct: null,
@@ -126,31 +175,31 @@ function extractTypedNumericAttributes(text) {
     deliveryDays: null
   };
 
-  // Stock quantity constraints: "at least 4 units in stock", "more than 3 left", "with 5+ in stock", "at most 10 units"
-  const stockMinMatch = s.match(/(?:at\s+least|min(?:imum)?|>=?)\s*(\d+)\s*(?:units?|items?|pcs|pieces?)?(?:\s+(?:left|remaining|in\s+stock|available))\b|(?:at\s+least|min(?:imum)?)\s*(\d+)\s+(?:units?|items?|pcs|pieces?)\b|\b(\d+)\+\s*(?:units?|items?|pcs|pieces?)?\s*(?:left|in\s+stock|available)\b/i);
+  // Stock quantity constraints (unified comparator table including "fewer than"!)
+  const stockNoun = '(?:units?|items?|pcs|pieces?)';
+  const stockState = '(?:left|remaining|in\\s+stock|available)';
+  const stockMinMatch = s.match(new RegExp(`(?:(more\\s+than|over|greater\\s+than|above|>)|(at\\s+least|min(?:imum)?|>=))\\s*(\\d+)\\s*(?:${stockNoun}(?:\\s+${stockState})?|${stockState})\\b|\\b(\\d+)\\+\\s*(?:${stockNoun}\\s*)?${stockState}\\b`, 'i'));
   if (stockMinMatch) {
-    const val = Number(stockMinMatch[1] || stockMinMatch[2] || stockMinMatch[3]);
+    const val = Number(stockMinMatch[3] || stockMinMatch[4]);
     if (Number.isFinite(val)) {
       out.minStock = val;
-      out.minStockInclusive = !/^>\s*\d/.test(stockMinMatch[0]);
+      out.minStockInclusive = !stockMinMatch[1];
     }
   }
-  const stockGtMatch = s.match(/\b(?:more\s+than|over|greater\s+than)\s*(\d+)\s*(?:units?|items?|pcs|pieces?)\b(?:\s+(?:left|in\s+stock|available))?/i);
-  if (out.minStock === null && stockGtMatch) {
-    out.minStock = Number(stockGtMatch[1]);
-    out.minStockInclusive = false;
-  }
-  const stockMaxMatch = s.match(/\b(?:at\s+most|no\s+more\s+than|max(?:imum)?|under|less\s+than|below)\s*(\d+)\s*(?:units?|items?|pcs|pieces?)\b/i);
+  const stockMaxMatch = s.match(new RegExp(`(?:(fewer\\s+than|less\\s+than|under|below|<)|(at\\s+most|no\\s+more\\s+than|not\\s+more\\s+than|max(?:imum)?|up\\s+to|<=))\\s*(\\d+)\\s*(?:${stockNoun}(?:\\s+${stockState})?|${stockState})\\b`, 'i'));
   if (stockMaxMatch) {
-    out.maxStock = Number(stockMaxMatch[1]);
-    out.maxStockInclusive = !/(?:under|less\s+than|below)/i.test(stockMaxMatch[0]);
+    const val = Number(stockMaxMatch[3]);
+    if (Number.isFinite(val)) {
+      out.maxStock = val;
+      out.maxStockInclusive = !stockMaxMatch[1];
+    }
   }
 
-  // Purchase quantity: "Can I buy 6 Orbit Lamps?", "How much for 3 Orbit Lamps?", "order 5 of ..."
-  const buyMatch = s.match(/\b(?:buy|order|purchase|get|need|want|how\s+much\s+(?:for|is|are)|price\s+(?:for|of)|total\s+(?:for|of)|cost\s+(?:for|of))\s+(\d{1,4})\s+(?:units?\s+of\s+|pieces?\s+of\s+|pcs\s+of\s+)?(?:the\s+)?[a-z]/i);
-  if (buyMatch) {
-    const qty = Number(buyMatch[1]);
-    if (Number.isFinite(qty) && qty >= 1) out.purchaseQuantity = qty;
+  // Purchase quantity & multi-product purchase items (supports digits, words, dozens, pairs!)
+  const purchaseItems = extractPurchaseItems(s);
+  out.purchaseItems = purchaseItems;
+  if (purchaseItems.length >= 1) {
+    out.purchaseQuantity = purchaseItems[0].quantity;
   }
 
   // Ratings: "above 4 stars", "at least 4.5 stars", "4+ stars", "rating above 4"
@@ -277,7 +326,7 @@ function extractPriceBounds(text) {
     minPriceInclusive = symMin[1] === '>=';
   }
 
-  const NON_PRICE_UNIT_RE = '(?!\\s*(?:gb|tb|mb|mah|hrs?|hours?|days?|nights?|years?|months?|cm|mm|inch(?:es)?|kg|ml|hz|fps|%|percent|units?|items?|pcs|pieces?|left|in\\s+stock|stars?|rating|people|guests?|persons?|seats?)\\b)';
+  const NON_PRICE_UNIT_RE = '(?!\\s*(?:gb|tb|mb|mah|hrs?|hours?|days?|nights?|years?|months?|cm|mm|inch(?:es)?|kg|ml|hz|fps|%|percent|units?|items?|pcs|pieces?|left|remaining|in\\s+stock|stars?|rating|people|guests?|persons?|seats?)\\b)';
 
   // Negated upper bounds FIRST (so "no more than 600" / "not over 600" / "600 or less" NEVER flip into minPrice!)
   if (maxPrice === null) {
@@ -609,6 +658,8 @@ module.exports = {
   normalizeText,
   detectCurrencyInfo,
   extractRequestedDisplayCurrency,
+  parseQuantityToken,
+  extractPurchaseItems,
   extractTypedNumericAttributes,
   extractDisjointPriceExpr,
   extractPriceBounds,

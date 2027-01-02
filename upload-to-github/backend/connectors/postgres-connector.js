@@ -46,6 +46,8 @@ class PostgresConnector extends BaseConnector {
     this.orderIdColumn = String(this.settings.orderIdColumn || '').trim();
     this.skuColumn = String(this.settings.skuColumn || '').trim();
     this.nameColumn = String(this.settings.nameColumn || '').trim();
+    this.ratingColumn = String(this.settings.ratingColumn || '').trim();
+    this.batteryColumn = String(this.settings.batteryColumn || '').trim();
     this.defaultCurrency = String(this.settings.currency || 'INR').toUpperCase();
     this.fieldMap = this.settings.fieldMap && typeof this.settings.fieldMap === 'object' ? this.settings.fieldMap : {};
     this.cursorColumn = String(this.settings.cursorColumn || '').trim();
@@ -141,27 +143,48 @@ class PostgresConnector extends BaseConnector {
     }
 
     const compileFilterExpr = expr => {
-      if (!expr || typeof expr !== 'object') return null;
+      if (!expr || typeof expr !== 'object') {
+        throw new Error('UNSUPPORTED_FILTER: invalid_filterExpr');
+      }
       if (expr.operator === 'AND' && Array.isArray(expr.conditions)) {
-        const parts = expr.conditions.map(compileFilterExpr).filter(Boolean);
-        return parts.length ? `(${parts.join(' AND ')})` : null;
+        if (!expr.conditions.length) throw new Error('UNSUPPORTED_FILTER: empty_and_expr');
+        const parts = expr.conditions.map(compileFilterExpr);
+        return `(${parts.join(' AND ')})`;
       }
       if (expr.operator === 'OR' && Array.isArray(expr.conditions)) {
-        const parts = expr.conditions.map(compileFilterExpr).filter(Boolean);
-        return parts.length ? `(${parts.join(' OR ')})` : null;
+        if (!expr.conditions.length) throw new Error('UNSUPPORTED_FILTER: empty_or_expr');
+        const parts = expr.conditions.map(compileFilterExpr);
+        return `(${parts.join(' OR ')})`;
       }
       if (expr.operator === 'NOT' && expr.condition) {
-        const inner = compileFilterExpr(expr.condition);
-        return inner ? `(NOT ${inner})` : null;
+        return `(NOT ${compileFilterExpr(expr.condition)})`;
       }
       const ops = new Set(['<', '<=', '>', '>=', '=', '!=']);
-      if (!ops.has(expr.operator)) return null;
-      const colName = expr.field === 'price' ? this.priceColumn : (expr.field === 'stock' ? this.stockColumn : '');
+      if (!ops.has(expr.operator)) {
+        throw new Error(`UNSUPPORTED_FILTER: operator_${String(expr.operator || 'unknown')}`);
+      }
+      const colName = expr.field === 'price'
+        ? this.priceColumn
+        : (expr.field === 'stock'
+            ? this.stockColumn
+            : (expr.field === 'rating' ? this.ratingColumn : ''));
       if (!colName) throw new Error(`UNSUPPORTED_FILTER: ${expr.field}`);
       const col = assertSafeIdentifier(colName, this.allowedFields, `${expr.field}Column`);
       const numVal = Number(expr.value);
-      if (!Number.isFinite(numVal)) return null;
-      return `${quoteIdent(col)} ${expr.operator} ${pushParam(numVal)}`;
+      if (!Number.isFinite(numVal)) {
+        throw new Error(`UNSUPPORTED_FILTER: non_numeric_${expr.field}`);
+      }
+      const cmp = `${quoteIdent(col)} ${expr.operator} ${pushParam(numVal)}`;
+      if (expr.field === 'price' && expr.currency) {
+        const reqCur = String(expr.currency).toUpperCase();
+        if (this.allowedFields.includes('currency')) {
+          return `(${cmp} AND UPPER(${quoteIdent('currency')}::text) = ${pushParam(reqCur)})`;
+        }
+        if (reqCur !== this.defaultCurrency) {
+          throw new Error('UNSUPPORTED_FILTER: currency');
+        }
+      }
+      return cmp;
     };
 
     // Explicit currency filter when user specifies a currency (e.g. "under $600")
@@ -212,6 +235,13 @@ class PostgresConnector extends BaseConnector {
       where.push(`${quoteIdent(col)} ${op} ${pushParam(Number(params.maxStock))}`);
     }
 
+    if (params.minRating != null && params.minRating !== '' && Number.isFinite(Number(params.minRating))) {
+      if (!this.ratingColumn) throw new Error('UNSUPPORTED_FILTER: minRating');
+      const col = assertSafeIdentifier(this.ratingColumn, this.allowedFields, 'ratingColumn');
+      const op = params.minRatingInclusive === false ? '>' : '>=';
+      where.push(`${quoteIdent(col)} ${op} ${pushParam(Number(params.minRating))}`);
+    }
+
     // Availability status filter ('in_stock' | 'out_of_stock' | 'preorder' | 'any')
     const availStatus = params.availabilityStatus && params.availabilityStatus !== 'any'
       ? String(params.availabilityStatus).toLowerCase()
@@ -251,6 +281,7 @@ class PostgresConnector extends BaseConnector {
     const hasCursor = rawCursor !== undefined && rawCursor !== null && rawCursor !== '' && Boolean(this.cursorColumn);
 
     let orderBySql = '';
+    let rankingIsGlobal = true;
     if (isPriceSort) {
       const pCol = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
       if (hasCursor) {
@@ -269,6 +300,27 @@ class PostgresConnector extends BaseConnector {
           ? ` ORDER BY ${quoteIdent(pCol)} ${sortDir}, ${quoteIdent(assertSafeIdentifier(this.cursorColumn, this.allowedFields, 'cursorColumn'))} ${sortDir}`
           : ` ORDER BY ${quoteIdent(pCol)} ${sortDir}`;
       }
+    } else if (params.sortBy === 'rating_desc') {
+      if (this.ratingColumn) {
+        const rCol = assertSafeIdentifier(this.ratingColumn, this.allowedFields, 'ratingColumn');
+        orderBySql = ` ORDER BY ${quoteIdent(rCol)} DESC NULLS LAST`;
+      } else {
+        rankingIsGlobal = false;
+      }
+    } else if (params.sortBy === 'battery_desc') {
+      if (this.batteryColumn) {
+        const bCol = assertSafeIdentifier(this.batteryColumn, this.allowedFields, 'batteryColumn');
+        orderBySql = ` ORDER BY ${quoteIdent(bCol)} DESC NULLS LAST`;
+      } else {
+        rankingIsGlobal = false;
+      }
+    } else if (params.sortBy === 'stock_desc') {
+      if (this.stockColumn) {
+        const sCol = assertSafeIdentifier(this.stockColumn, this.allowedFields, 'stockColumn');
+        orderBySql = ` ORDER BY ${quoteIdent(sCol)} DESC NULLS LAST`;
+      } else {
+        rankingIsGlobal = false;
+      }
     } else if (hasCursor) {
       const cCol = assertSafeIdentifier(this.cursorColumn, this.allowedFields, 'cursorColumn');
       const scalarVal = typeof rawCursor === 'object' ? rawCursor.tieBreaker ?? rawCursor.value : rawCursor;
@@ -281,7 +333,7 @@ class PostgresConnector extends BaseConnector {
     const includeTotal = params.includeTotalCount !== false;
     const countExpr = includeTotal ? ', COUNT(*) OVER() AS _ec_total_matched' : '';
     const sql = `SELECT ${sqlCols}${countExpr} FROM ${quoteIdent(table)}${where.length ? ' WHERE ' + where.join(' AND ') : ''}${orderBySql} LIMIT ${limitPh}`;
-    return { sql, values, includeTotal };
+    return { sql, values, includeTotal, rankingIsGlobal };
   }
 
   async executeReadOnly(sql, values = []) {
@@ -363,6 +415,8 @@ class PostgresConnector extends BaseConnector {
     mapAlias(this.sizeColumn, 'size', { force: true });
     mapAlias(this.dateColumn, 'date', { force: true });
     mapAlias(this.orderIdColumn, 'orderId', { force: true });
+    mapAlias(this.ratingColumn, 'rating', { force: true });
+    mapAlias(this.batteryColumn, 'batteryHours', { force: true });
 
     // Preserve raw unmapped price/stock under distinct metadata if overwritten by explicit mapping
     if (this.priceColumn && this.priceColumn !== 'price' && Object.prototype.hasOwnProperty.call(row, 'price') && out.originalPrice === undefined) {
@@ -379,7 +433,7 @@ class PostgresConnector extends BaseConnector {
     }
 
     // Coerce node-pg NUMERIC / DECIMAL / BIGINT strings into finite JS numbers
-    for (const numField of ['price', 'sellingPrice', 'originalPrice', 'discountedPrice', 'stock', 'quantity']) {
+    for (const numField of ['price', 'sellingPrice', 'originalPrice', 'discountedPrice', 'stock', 'quantity', 'rating', 'batteryHours']) {
       if (typeof out[numField] === 'string' && out[numField].trim() !== '' && /^-?\d+(?:\.\d+)?$/.test(out[numField].trim())) {
         const parsed = Number(out[numField].trim());
         if (Number.isFinite(parsed)) out[numField] = parsed;
@@ -457,6 +511,7 @@ class PostgresConnector extends BaseConnector {
       records: cleanRows,
       totalMatched,
       totalIsExact: built.includeTotal,
+      rankingIsGlobal: built.rankingIsGlobal !== false,
       sources: [{ label: `${this.name} (${this.table})`, type: this.type }]
     };
   }

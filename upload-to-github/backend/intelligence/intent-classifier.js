@@ -19,7 +19,7 @@ const POLICY_PATTERNS = [
 
 function isFollowUpRefinement(text) {
   const s = String(text || '').trim().toLowerCase();
-  return /^(?:what\s+about|how\s+about|anything\s+cheaper|cheaper\s+option|thoda\s+sasta|aur\s+sasta|and\s+(?:under|below|above|over|only|in|without|excluding|sort|cheaper)|only\s+|just\s+|in\s+stock\s+only|available\s+only|exclude\s+|excluding\s+|without\s+|sort\s+by|cheapest\s+first|compare\s+(?:them|those|these)|do\s+you\s+have\s+(?:it|this|that)\s+in\b|is\s+(?:it|this|that)\s+available|iska\s+|uska\s+)/i.test(s);
+  return /^(?:what\s+about|how\s+about|actually\s+(?:make|keep|change|switch|set|put|show)|make\s+(?:it|that|them)|keep\s+(?:it|that|them)|change\s+(?:it|that|them)|switch\s+(?:it|that)\s+to|only\s+(?:the\s+)?(?:ones?|those|these)|just\s+(?:the\s+)?(?:ones?|those|these)|the\s+ones?\s+(?:above|over|under|below|in\s+stock|out\s+of\s+stock|with)|anything\s+cheaper|cheaper\s+option|thoda\s+sasta|aur\s+sasta|and\s+(?:under|below|above|over|only|in|without|excluding|sort|cheaper)|only\s+|just\s+|in\s+stock\s+only|available\s+only|exclude\s+|excluding\s+|without\s+|sort\s+by|cheapest\s+first|compare\s+(?:them|those|these)|do\s+you\s+have\s+(?:it|this|that)\s+in\b|is\s+(?:it|this|that)\s+available|iska\s+|uska\s+)/i.test(s);
 }
 
 function classifyIntent(message, options = {}) {
