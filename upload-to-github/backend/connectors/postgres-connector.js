@@ -293,24 +293,32 @@ class PostgresConnector extends BaseConnector {
     const out = { ...row };
     delete out._ec_total_matched;
 
-    const mapAlias = (col, canonical) => {
-      if (!col || out[canonical] !== undefined) return;
+    const mapAlias = (col, canonical, { force = false } = {}) => {
+      if (!col) return;
+      if (!force && out[canonical] !== undefined) return;
       if (Object.prototype.hasOwnProperty.call(out, col)) out[canonical] = out[col];
     };
 
-    mapAlias(this.nameColumn, 'name');
-    mapAlias(this.skuColumn, 'sku');
-    mapAlias(this.priceColumn, 'price');
-    mapAlias(this.stockColumn, 'stock');
-    mapAlias(this.categoryColumn, 'category');
-    mapAlias(this.brandColumn, 'brand');
-    mapAlias(this.colorColumn, 'color');
-    mapAlias(this.sizeColumn, 'size');
-    mapAlias(this.dateColumn, 'date');
-    mapAlias(this.orderIdColumn, 'orderId');
+    // Owner's EXPLICIT column mappings ALWAYS take precedence over raw canonical names!
+    // (e.g. priceColumn: 'final_amount' overrides raw row.price; stockColumn: 'qty' overrides row.stock)
+    mapAlias(this.nameColumn, 'name', { force: true });
+    mapAlias(this.skuColumn, 'sku', { force: true });
+    mapAlias(this.priceColumn, 'price', { force: true });
+    mapAlias(this.stockColumn, 'stock', { force: true });
+    mapAlias(this.categoryColumn, 'category', { force: true });
+    mapAlias(this.brandColumn, 'brand', { force: true });
+    mapAlias(this.colorColumn, 'color', { force: true });
+    mapAlias(this.sizeColumn, 'size', { force: true });
+    mapAlias(this.dateColumn, 'date', { force: true });
+    mapAlias(this.orderIdColumn, 'orderId', { force: true });
+
+    // Preserve raw unmapped price/stock under distinct metadata if overwritten by explicit mapping
+    if (this.priceColumn && this.priceColumn !== 'price' && Object.prototype.hasOwnProperty.call(row, 'price') && out.originalPrice === undefined) {
+      out.originalPrice = row.price;
+    }
 
     for (const [srcCol, canonical] of Object.entries(this.fieldMap)) {
-      mapAlias(srcCol, canonical);
+      mapAlias(srcCol, canonical, { force: true });
     }
 
     // Coerce node-pg NUMERIC / DECIMAL / BIGINT strings into finite JS numbers

@@ -118,16 +118,34 @@ function extractPriceBounds(text) {
 
   const NON_PRICE_UNIT_RE = '(?!\\s*(?:gb|tb|mb|mah|hrs?|hours?|days?|nights?|years?|months?|cm|mm|inch(?:es)?|kg|ml|hz|fps|%|percent)\\b)';
 
+  // Negated upper bounds FIRST (so "no more than 600" / "not over 600" / "600 or less" NEVER flip into minPrice!)
+  const negatedMax = s.match(new RegExp(`(?:no\\s+more\\s+than|not\\s+more\\s+than|not\\s+over|not\\s+above|no\\s+higher\\s+than|doesn'?t\\s+exceed|cannot\\s+exceed)\\s*(?:₹|rs\\.?|\\$|usd|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
+  if (negatedMax) {
+    maxPrice = normalizeNumberToken(negatedMax[1], negatedMax[2]);
+    maxPriceInclusive = true;
+  }
+
+  // Suffix upper bound: "for ₹600 or less", "600 or lower", "cost 600 or less"
+  if (maxPrice === null) {
+    const suffixMax = s.match(new RegExp(`(?:₹|rs\\.?|\\$|usd|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\s+or\\s+(?:less|lower|below|cheaper|under)\\b`, 'i'));
+    if (suffixMax) {
+      maxPrice = normalizeNumberToken(suffixMax[1], suffixMax[2]);
+      maxPriceInclusive = true;
+    }
+  }
+
   // Strictly below / under / less than / cheaper than -> exclusive (<)
-  const strictUnder = s.match(new RegExp(`(?:under|below|less\\s+than|cheaper\\s+than|se\\s+kam)\\s*(?:₹|rs\\.?|\\$|usd|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
-  if (strictUnder) {
-    maxPrice = normalizeNumberToken(strictUnder[1], strictUnder[2]);
-    maxPriceInclusive = false;
+  if (maxPrice === null) {
+    const strictUnder = s.match(new RegExp(`(?<!\\bnot\\s+)(?<!\\bno\\s+)(?:under|below|less\\s+than|cheaper\\s+than|se\\s+kam)\\s*(?:₹|rs\\.?|\\$|usd|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
+    if (strictUnder) {
+      maxPrice = normalizeNumberToken(strictUnder[1], strictUnder[2]);
+      maxPriceInclusive = false;
+    }
   }
 
   // Inclusive up to / at most / max / within / budget of -> inclusive (<=)
   if (maxPrice === null) {
-    const inclusiveUnder = s.match(new RegExp(`(?:max|upto|up\\s+to|at\\s+most|within|budget\\s+(?:of|is))\\s*(?:₹|rs\\.?|\\$|usd|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
+    const inclusiveUnder = s.match(new RegExp(`(?:max(?:imum)?|upto|up\\s+to|at\\s+most|within|budget\\s+(?:of|is))\\s*(?:₹|rs\\.?|\\$|usd|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
     if (inclusiveUnder) {
       maxPrice = normalizeNumberToken(inclusiveUnder[1], inclusiveUnder[2]);
       maxPriceInclusive = true;
@@ -143,12 +161,29 @@ function extractPriceBounds(text) {
     }
   }
 
+  // Negated lower bounds ("no less than 500", "not under 500") & suffix lower bounds ("500 or more")
+  const negatedMin = s.match(new RegExp(`(?:no\\s+less\\s+than|not\\s+less\\s+than|not\\s+under|not\\s+below)\\s*(?:₹|rs\\.?|\\$|usd|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
+  if (negatedMin) {
+    minPrice = normalizeNumberToken(negatedMin[1], negatedMin[2]);
+    minPriceInclusive = true;
+  }
+  if (minPrice === null) {
+    const suffixMin = s.match(new RegExp(`(?:₹|rs\\.?|\\$|usd|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\s+or\\s+(?:more|higher|above|over)\\b`, 'i'));
+    if (suffixMin) {
+      minPrice = normalizeNumberToken(suffixMin[1], suffixMin[2]);
+      minPriceInclusive = true;
+    }
+  }
+
   // Strictly above / over / more than / greater than -> exclusive (>)
   // Inclusive at least / min / minimum / starting from -> inclusive (>=)
-  const above = s.match(new RegExp(`(?:above|over|more\\s+than|at\\s+least|min|minimum|starting\\s+from|greater\\s+than|se\\s+zyada|se\\s+upar)\\s*(?:₹|rs\\.?|\\$|usd|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
-  if (above) {
-    minPrice = normalizeNumberToken(above[1], above[2]);
-    minPriceInclusive = /(?:at\s+least|min|minimum|starting\s+from)/i.test(above[0]);
+  // Guard with negative lookbehind so "no more than" / "not more than" / "not over" NEVER match here!
+  if (minPrice === null) {
+    const above = s.match(new RegExp(`(?<!\\bno\\s+)(?<!\\bnot\\s+)(?:above|over|more\\s+than|at\\s+least|min(?:imum)?|starting\\s+from|greater\\s+than|se\\s+zyada|se\\s+upar)\\s*(?:₹|rs\\.?|\\$|usd|inr)?\\s*(\\d+(?:\\.\\d+)?)\\s*(k)?\\b${NON_PRICE_UNIT_RE}`, 'i'));
+    if (above) {
+      minPrice = normalizeNumberToken(above[1], above[2]);
+      minPriceInclusive = /(?:at\s+least|min(?:imum)?|starting\s+from)/i.test(above[0]);
+    }
   }
 
   return { minPrice, maxPrice, minPriceInclusive, maxPriceInclusive, currency };
@@ -191,11 +226,37 @@ function extractExcludeKeywords(text) {
   let m;
   while ((m = regex.exec(normalizeText(text))) !== null) {
     const word = m[1].toLowerCase();
-    if (!KNOWN_CATEGORY_ALIASES[word] && !['credit', 'card', 'delivery', 'extra', 'hidden', 'charge', 'charges'].includes(word)) {
+    if (!KNOWN_CATEGORY_ALIASES[word] && !['credit', 'card', 'delivery', 'extra', 'hidden', 'charge', 'charges', 'the'].includes(word)) {
       out.push(word);
     }
   }
   return out;
+}
+
+/**
+ * Extracts full excluded entity phrases (e.g. "excluding Orbit Lamp and Nova Lamp",
+ * "except the Classic Tote") so exclusion intent overrides exact-name matching.
+ */
+function extractExcludedEntities(text) {
+  const s = normalizeText(text);
+  const out = [];
+  const spans = [];
+  const clauseRe = /\b(?:exclude|excluding|except|not\s+including|other\s+than|apart\s+from|but\s+not|minus)\s+([^?.!;]+?)(?=\s+(?:under|below|above|over|no\s+more|for|with|in\s+stock|out\s+of\s+stock|sorted?)\b|[?.!;]|$)/gi;
+  let m;
+  while ((m = clauseRe.exec(s)) !== null) {
+    spans.push([m.index, m.index + m[0].length]);
+    const parts = m[1].split(/\s*,\s*|\s+\band\b\s+/i);
+    for (const part of parts) {
+      const clean = part.trim().replace(/^(?:the|a|an)\s+/i, '').trim();
+      if (!clean || clean.length < 2) continue;
+      // Skip pure category names handled by excludeCategory
+      if (KNOWN_CATEGORY_ALIASES[clean.toLowerCase()]) continue;
+      if (!out.some(x => x.toLowerCase() === clean.toLowerCase())) {
+        out.push(clean);
+      }
+    }
+  }
+  return { excludeNames: out, excludeSpans: spans };
 }
 
 function extractColor(text) {
@@ -304,6 +365,7 @@ function extractEntities(text) {
     ordinalRef: extractOrdinalRef(normalized),
     excludeCategory: extractExcludeCategories(normalized),
     excludeKeywords: extractExcludeKeywords(normalized),
+    ...extractExcludedEntities(normalized),
     color: extractColor(normalized),
     size: extractSize(normalized),
     sku: extractSku(text),
@@ -338,6 +400,7 @@ module.exports = {
   extractCategory,
   extractExcludeCategories,
   extractExcludeKeywords,
+  extractExcludedEntities,
   extractColor,
   extractSize,
   extractSku,

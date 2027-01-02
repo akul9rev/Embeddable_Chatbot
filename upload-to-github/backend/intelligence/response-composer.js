@@ -135,16 +135,33 @@ function composeEmptyReply(plan, intentLabel = 'items') {
   return `I couldn't find any **${subject}**${suffix}. Would you like to adjust your budget or explore other available options?`;
 }
 
-function composeCountReply(totalCount, plan) {
+function pluralizeLabel(rawLabel, count) {
+  const s = String(rawLabel || 'item').trim();
+  if (count === 1) {
+    return s.replace(/\b(items|products|lamps|chairs|jackets|coats|tees|shirts|trousers|bags|shoes|dishes|options|slots|books|desks|laptops|tablets|courses)\b$/i, m => m.slice(0, -1));
+  }
+  return s;
+}
+
+function composeCountReply(totalCount, plan, options = {}) {
   const statusLbl = plan.availabilityStatus === 'out_of_stock'
     ? 'out-of-stock'
     : (plan.availabilityStatus === 'preorder' ? 'preorder' : (plan.inStockOnly || plan.availabilityStatus === 'in_stock' ? 'in-stock' : ''));
-  const label = [statusLbl, plan.dietary || '', plan.category || 'items'].filter(Boolean).join(' ');
+  const baseLabel = [statusLbl, plan.dietary || '', plan.category || 'items'].filter(Boolean).join(' ');
+  const label = pluralizeLabel(baseLabel, totalCount);
+  const countIsExact = options.countIsExact !== false;
+
   if (isHinglishOrHindi(plan.language)) {
-    return `Abhi **${totalCount}** ${label} available ${totalCount === 1 ? 'hai' : 'hain'}.`;
+    if (!countIsExact) {
+      return `Kam se kam **${totalCount}** ${label} mile hain (multiple connected sources ke beech exact unique count abhi confirm nahi ho saka).`;
+    }
+    return `Abhi **${totalCount}** ${label} ${totalCount === 1 ? 'hai' : 'hain'}.`;
   }
-  if (totalCount === 0) return composeEmptyReply(plan, label);
-  return `We currently have **${totalCount}** ${label}${totalCount === 1 ? '' : ''} matching your request.`;
+  if (totalCount === 0 && countIsExact) return composeEmptyReply(plan, baseLabel);
+  if (!countIsExact) {
+    return `I found at least **${totalCount}** ${label} matching your request (exact unique count across multiple overlapping or partially paginated sources couldn't be confirmed).`;
+  }
+  return `We currently have **${totalCount}** ${label} matching your request.`;
 }
 
 function composeAttributeCheckReply(record, plan) {

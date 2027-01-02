@@ -157,6 +157,9 @@ class AiOrchestrator {
           authRequired: Boolean(toolHit.authRequired),
           sources: [...(toolHit.sources || []), ...supplemented.sources],
           evidence: toolHit.isSensitive ? [] : buildEvidenceRecords(toolHit.records || [], { sourceId: toolHit.toolUsed || 'connector' }),
+          countIsExact: toolHit.countIsExact,
+          freshnessStatus: toolHit.freshnessStatus || 'current',
+          unavailableSources: toolHit.unavailableSources || [],
           offerLead: false,
           avoidedCloudCall: true
         });

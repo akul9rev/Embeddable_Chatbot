@@ -86,20 +86,42 @@ function createIdentityTracker() {
 }
 
 /**
- * Checks whether a lower-priority local record exists in ANY higher-priority
- * remote connector — using targeted identifier lookups (NO fixed 200-row blind cap!).
+ * Checks whether a lower-priority record (local OR remote!) exists in ANY
+ * higher-priority source (local OR remote!) — using targeted identifier lookups
+ * with NO fixed 200-row blind cap and NO 50-row truncation!
  * Returns `{ shadowed: boolean, uncertain: boolean }`.
  */
-async function checkShadowedByRemote(rec, higherRemotes = [], context = {}) {
-  if (!higherRemotes.length) return { shadowed: false, uncertain: false };
+async function checkShadowedByHigher(rec, higherSources = [], context = {}) {
+  if (!higherSources.length) return { shadowed: false, uncertain: false };
   const sku = String(rec.sku || '').trim();
   const name = String(rec.name || rec.dish || '').trim();
 
   let uncertain = false;
-  for (const remote of higherRemotes) {
+  for (const src of higherSources) {
+    if (src.type === 'json' || src.type === 'csv') {
+      const catIdx = typeof src.getIndex === 'function' ? src.getIndex() : null;
+      if (catIdx && sku && catIdx.bySku.has(sku.toLowerCase())) {
+        return { shadowed: true, uncertain: false };
+      }
+      try {
+        const rows = catIdx ? catIdx.records : (typeof src.loadRecords === 'function' ? src.loadRecords() : []);
+        const found = rows.some(r => {
+          const rSku = String(r.sku || '').trim().toLowerCase();
+          const rName = String(r.name || r.dish || '').trim().toLowerCase();
+          if (sku && rSku) return rSku === sku.toLowerCase();
+          if (!sku && name && rName) return rName === name.toLowerCase();
+          return false;
+        });
+        if (found) return { shadowed: true, uncertain: false };
+      } catch {
+        uncertain = true;
+      }
+      continue;
+    }
+
     try {
-      if (typeof remote.lookupByIds === 'function' && sku) {
-        const res = await remote.lookupByIds([sku], context);
+      if (typeof src.lookupByIds === 'function' && sku) {
+        const res = await src.lookupByIds([sku], context);
         if (res && res.ok && Array.isArray(res.records) && res.records.length > 0) {
           return { shadowed: true, uncertain: false };
         }
@@ -110,7 +132,7 @@ async function checkShadowedByRemote(rec, higherRemotes = [], context = {}) {
         ? { sku, limit: 5 }
         : (name ? { query: name, limit: 5 } : null);
       if (!lookupParams) continue;
-      const res = await remote.query(lookupParams, context);
+      const res = await src.query(lookupParams, context);
       if (!res || !res.ok) {
         uncertain = true;
         continue;
@@ -132,14 +154,98 @@ async function checkShadowedByRemote(rec, higherRemotes = [], context = {}) {
 }
 
 /**
+ * Reconciles candidate rows from a lower-priority source (local OR remote!)
+ * against ALL higher-priority sources in paginated batches (100 for lookupByIds,
+ * 10 parallel targeted checks otherwise) — NO 50-row truncation!
+ * Fast-skips probes when a higher-priority source is verified EMPTY (total === 0).
+ */
+async function reconcileAgainstHigherSources(candidates = [], higherAuthorities = [], emptySourceIds = new Set(), context = {}) {
+  const activeHigher = higherAuthorities.filter(h => !emptySourceIds.has(h.id));
+  if (!activeHigher.length || !candidates.length) {
+    return { kept: candidates, uncertain: false };
+  }
+
+  const MAX_RECONCILE_SAFETY = 5000;
+  let uncertain = candidates.length > MAX_RECONCILE_SAFETY;
+  const toCheck = candidates.slice(0, MAX_RECONCILE_SAFETY);
+  const remainder = candidates.slice(MAX_RECONCILE_SAFETY);
+
+  const shadowedSkus = new Set();
+  const batchLookupSources = activeHigher.filter(s => typeof s.lookupByIds === 'function');
+  const nonBatchSources = activeHigher.filter(s => typeof s.lookupByIds !== 'function');
+
+  if (batchLookupSources.length > 0) {
+    const allSkus = [...new Set(toCheck.map(r => String(r.sku || '').trim()).filter(Boolean))];
+    for (let i = 0; i < allSkus.length; i += 100) {
+      const chunk = allSkus.slice(i, i + 100);
+      for (const rem of batchLookupSources) {
+        try {
+          const br = await rem.lookupByIds(chunk, context);
+          if (br && br.ok && Array.isArray(br.records)) {
+            for (const hit of br.records) {
+              const k = String(hit.sku || '').trim().toLowerCase();
+              if (k) shadowedSkus.add(k);
+            }
+          } else {
+            uncertain = true;
+          }
+        } catch {
+          uncertain = true;
+        }
+      }
+    }
+  }
+
+  const kept = [];
+  for (let i = 0; i < toCheck.length; i += 10) {
+    const slice = toCheck.slice(i, i + 10);
+    const results = await Promise.all(slice.map(async rec => {
+      const skuLow = String(rec.sku || '').trim().toLowerCase();
+      if (skuLow && shadowedSkus.has(skuLow)) return { rec, shadowed: true, uncertain: false };
+      if (!nonBatchSources.length && skuLow) return { rec, shadowed: false, uncertain: false };
+      const targets = skuLow ? nonBatchSources : activeHigher;
+      if (!targets.length) return { rec, shadowed: false, uncertain: false };
+      const out = await checkShadowedByHigher(rec, targets, context);
+      return { rec, ...out };
+    }));
+    for (const r of results) {
+      if (r.uncertain) uncertain = true;
+      if (!r.shadowed) kept.push(r.rec);
+    }
+  }
+
+  return { kept: remainder.length ? [...kept, ...remainder] : kept, uncertain };
+}
+
+function attachFreshnessNotice(text, capability, unavailableSources = [], uncertain = false) {
+  if (!unavailableSources.length && !uncertain) return text;
+  if (capability === 'orders' || capability === 'appointments') return text;
+  const note = unavailableSources.length > 0
+    ? '\n\n*Note: Our primary live data source is temporarily unavailable, so this response uses backup records and prices or availability may have changed.*'
+    : '\n\n*Note: I couldn\'t verify every record against all connected sources right now, so please confirm current price and availability.*';
+  return `${text}${note}`;
+}
+
+function tagRecordSource(rec, conn) {
+  if (!rec || typeof rec !== 'object') return rec;
+  if (rec._ecSourceId) return rec;
+  return { ...rec, _ecSourceId: conn.id, _ecSourceLabel: conn.name };
+}
+
+function applyPostExcludeNames(rows = [], excludeNames = []) {
+  if (!Array.isArray(excludeNames) || !excludeNames.length) return rows;
+  const exLow = excludeNames.map(x => String(x || '').trim().toLowerCase()).filter(Boolean);
+  if (!exLow.length) return rows;
+  return rows.filter(r => {
+    const nameLow = String(r.name || r.dish || '').trim().toLowerCase();
+    const skuLow = String(r.sku || '').trim().toLowerCase();
+    return !exLow.some(ex => nameLow === ex || skuLow === ex || (ex.length >= 4 && nameLow.includes(ex)));
+  });
+}
+
+/**
  * Unified authoritative multi-source pipeline (strict priority DESC, updatedAt DESC):
- *   1. Fast path for a single local connector with a CatalogIndex — calls
- *      `catIdx.narrowCandidates(params)` directly before `filterRecords()`.
- *   2. Multi-source path iterates ALL enabled connectors in priority order:
- *      - Uses primary-key-first IdentityTracker (AA-001 & AA-002 stay distinct!).
- *      - Higher-priority remote records win unconditionally — even past 200 rows —
- *        via targeted batched SKU/name checks for matching lower-priority local rows!
- *      - Surfaces `unavailableSources` and `countIsExact` honestly if any check fails.
+ *   Handles ALL combinations identically: Local↔Local, Local↔Remote, Remote↔Remote, 3+ sources!
  */
 async function queryMergedConnectors(conns = [], params = {}, context = {}) {
   const ordered = conns.slice().sort((a, b) =>
@@ -147,7 +253,7 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
     String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
   );
 
-  // Fast indexed single-local-connector path (zero full-table iteration on large CSV/JSON!)
+  // Fast indexed single-local-connector path (zero full-table iteration on large CSV/JSON/snapshot!)
   if (ordered.length === 1 && (ordered[0].type === 'json' || ordered[0].type === 'csv')) {
     const conn = ordered[0];
     const catIdx = typeof conn.getIndex === 'function' ? conn.getIndex() : null;
@@ -159,9 +265,10 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
       const finalLimit = Math.min(200, Math.max(1, Number(params.limit) || 6));
       return {
         ok: true,
-        records: filtered.records.slice(0, finalLimit),
+        records: filtered.records.slice(0, finalLimit).map(r => tagRecordSource(r, conn)),
         totalMatched: filtered.totalMatched,
         countIsExact: true,
+        freshnessStatus: 'current',
         sources: [{ label: conn.name, type: conn.type }],
         usedIds: [conn.id],
         primaryId: conn.id,
@@ -171,13 +278,14 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
   }
 
   const seen = createIdentityTracker();
-  const higherRemotesSeen = [];
-  const localCandidates = [];
-  const remoteMatched = [];
+  const higherAuthorities = [];
+  const emptySourceIds = new Set();
+  const merged = [];
   const sources = [];
   const usedIds = [];
   const unavailableSources = [];
-  let remoteOverflow = 0;
+  let maxSingleSourceTotal = 0;
+  let sourcesWithOverflow = 0;
   let uncertainOverlap = false;
   let anyOk = false;
 
@@ -189,7 +297,7 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
       let rawRows;
       try {
         const catIdx = typeof conn.getIndex === 'function' ? conn.getIndex() : null;
-        if (catIdx && higherRemotesSeen.length === 0) {
+        if (catIdx) {
           const narrowed = catIdx.narrowCandidates(params);
           rawRows = narrowed !== null ? narrowed : catIdx.records;
         } else {
@@ -197,73 +305,29 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
         }
       } catch (err) {
         unavailableSources.push({ label: conn.name, type: conn.type, error: err?.message || 'load_failed' });
+        uncertainOverlap = true;
         continue;
       }
       anyOk = true;
       usedIds.push(conn.id);
       sources.push({ label: conn.name, type: conn.type });
 
-      // Apply local filter FIRST when higher-priority remotes exist so we only
-      // run targeted identity probes for the local rows that actually matter!
-      const candidates = rawRows.filter(rec => !seen.has(rec));
-      if (higherRemotesSeen.length > 0 && candidates.length > 0) {
-        const pseudoConnector = { requiresCustomerAuth: false, allowedFields: [] };
-        const localFiltered = filterRecords(candidates, { ...params, unbounded: true }, pseudoConnector, context).records;
-        // For count checks on moderate local sets when a remote connector exists,
-        // verify every candidate SKU/name against the authoritative remote connector!
-        const toVerify = localFiltered.slice(0, 50);
-        if (localFiltered.length > 50) uncertainOverlap = true;
+      const pseudoConnector = { requiresCustomerAuth: false, allowedFields: [] };
+      const localFiltered = filterRecords(rawRows, { ...params, unbounded: true }, pseudoConnector, context).records
+        .filter(rec => !seen.has(rec));
 
-        // Batched parallel identity lookup (10 at a time — no 200-record blind cap!)
-        const batchMap = new Map();
-        const batchLookupRemotes = higherRemotesSeen.filter(r => typeof r.lookupByIds === 'function');
-        if (batchLookupRemotes.length > 0) {
-          const skus = [...new Set(toVerify.map(r => String(r.sku || '').trim()).filter(Boolean))];
-          if (skus.length > 0) {
-            for (const rem of batchLookupRemotes) {
-              try {
-                const br = await rem.lookupByIds(skus, context);
-                if (br && br.ok && Array.isArray(br.records)) {
-                  for (const hit of br.records) {
-                    const k = String(hit.sku || '').trim().toLowerCase();
-                    if (k) batchMap.set(k, true);
-                  }
-                } else {
-                  uncertainOverlap = true;
-                }
-              } catch {
-                uncertainOverlap = true;
-              }
-            }
-          }
-        }
+      const recCheck = higherAuthorities.length > 0
+        ? await reconcileAgainstHigherSources(localFiltered, higherAuthorities, emptySourceIds, context)
+        : { kept: localFiltered, uncertain: false };
+      if (recCheck.uncertain) uncertainOverlap = true;
 
-        for (let j = 0; j < toVerify.length; j += 10) {
-          const slice = toVerify.slice(j, j + 10);
-          const checks = await Promise.all(slice.map(async rec => {
-            const skuLow = String(rec.sku || '').trim().toLowerCase();
-            if (skuLow && batchMap.has(skuLow)) return { rec, shadowed: true, uncertain: false };
-            const nonBatch = batchLookupRemotes.length === higherRemotesSeen.length && skuLow
-              ? []
-              : higherRemotesSeen;
-            if (!nonBatch.length) return { rec, shadowed: false, uncertain: false };
-            const out = await checkShadowedByRemote(rec, nonBatch, context);
-            return { rec, ...out };
-          }));
-          for (const ch of checks) {
-            if (ch.uncertain) uncertainOverlap = true;
-            if (ch.shadowed || seen.has(ch.rec)) continue;
-            seen.add(ch.rec);
-            localCandidates.push({ ...ch.rec, _ecConn: conn });
-          }
-        }
-      } else {
-        for (const rec of candidates) {
-          if (seen.has(rec)) continue;
-          seen.add(rec);
-          localCandidates.push({ ...rec, _ecConn: conn });
-        }
+      for (const rec of recCheck.kept) {
+        if (seen.has(rec)) continue;
+        seen.add(rec);
+        merged.push(tagRecordSource(rec, conn));
       }
+      if (localFiltered.length === 0 && rawRows.length === 0) emptySourceIds.add(conn.id);
+      higherAuthorities.push(conn);
       continue;
     }
 
@@ -285,35 +349,41 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
 
     anyOk = true;
     usedIds.push(conn.id);
-    higherRemotesSeen.push(conn);
     if (Array.isArray(res.sources) && res.sources.length) sources.push(...res.sources);
     else sources.push({ label: conn.name, type: conn.type });
 
-    const rows = Array.isArray(res.records) ? res.records : [];
-    for (const rec of rows) {
+    const rows = applyPostExcludeNames(Array.isArray(res.records) ? res.records : [], params.excludeNames);
+    const reportedTotal = Number(res.totalMatched);
+    if (Number.isFinite(reportedTotal) && reportedTotal > maxSingleSourceTotal) {
+      maxSingleSourceTotal = reportedTotal;
+    }
+    if (Number.isFinite(reportedTotal) && reportedTotal > rows.length) {
+      sourcesWithOverflow += 1;
+    }
+    if (rows.length === 0 && (!Number.isFinite(reportedTotal) || reportedTotal === 0) && i + 1 < ordered.length) {
+      try {
+        const emptyProbe = await conn.query({ limit: 1 }, context);
+        if (emptyProbe && emptyProbe.ok && Array.isArray(emptyProbe.records) && emptyProbe.records.length === 0 && (Number(emptyProbe.totalMatched) || 0) === 0) {
+          emptySourceIds.add(conn.id);
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    // Reconcile LOWER-PRIORITY remote records against ALL higher-priority sources too (fixes Remote↔Remote!)
+    const unseenRows = rows.filter(rec => !seen.has(rec));
+    const recCheck = higherAuthorities.length > 0
+      ? await reconcileAgainstHigherSources(unseenRows, higherAuthorities, emptySourceIds, context)
+      : { kept: unseenRows, uncertain: false };
+    if (recCheck.uncertain) uncertainOverlap = true;
+
+    for (const rec of recCheck.kept) {
       if (seen.has(rec)) continue;
       seen.add(rec);
-      remoteMatched.push(rec);
+      merged.push(tagRecordSource(rec, conn));
     }
-    const reportedTotal = Number(res.totalMatched);
-    if (Number.isFinite(reportedTotal) && reportedTotal > rows.length) {
-      remoteOverflow += (reportedTotal - rows.length);
-    }
-  }
-
-  let merged = [...remoteMatched];
-  if (localCandidates.length > 0) {
-    const pseudoConnector = { requiresCustomerAuth: false, allowedFields: [] };
-    const filtered = filterRecords(
-      localCandidates,
-      { ...params, unbounded: true },
-      pseudoConnector,
-      context
-    );
-    for (const r of filtered.records) {
-      const { _ecConn, ...clean } = r;
-      merged.push(clean);
-    }
+    higherAuthorities.push(conn);
   }
 
   if (!anyOk) {
@@ -322,6 +392,7 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
       records: [],
       totalMatched: 0,
       countIsExact: false,
+      freshnessStatus: 'unavailable',
       sources: [],
       usedIds: [],
       unavailableSources
@@ -339,7 +410,13 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
     merged.sort((a, b) => (Number(b.batteryHours) || 0) - (Number(a.batteryHours) || 0));
   }
 
-  const finalTotal = merged.length + remoteOverflow;
+  // NEVER sum unverified overflow counts across multiple overlapping sources!
+  const multiplePartialOverlap = usedIds.length > 1 && sourcesWithOverflow > 0;
+  const finalTotal = sourcesWithOverflow > 0
+    ? Math.max(merged.length, maxSingleSourceTotal)
+    : merged.length;
+  const countIsExact = !uncertainOverlap && !multiplePartialOverlap;
+
   const finalLimit = Math.min(200, Math.max(1, Number(params.limit) || 6));
   const uniqueSources = [];
   const seenSrc = new Set();
@@ -352,7 +429,8 @@ async function queryMergedConnectors(conns = [], params = {}, context = {}) {
     ok: true,
     records: merged.slice(0, finalLimit),
     totalMatched: finalTotal,
-    countIsExact: !uncertainOverlap && (remoteOverflow === 0 || localCandidates.length === 0),
+    countIsExact,
+    freshnessStatus: unavailableSources.length > 0 ? 'stale_backup' : (uncertainOverlap ? 'unverified' : 'current'),
     sources: uniqueSources,
     usedIds,
     primaryId: usedIds[0] || ordered[0]?.id,
@@ -452,21 +530,29 @@ async function findMentionedProducts(plan, connectors, context) {
   const candidates = connectors
     .filter(c => c.enabled && (c.capability === 'products' || c.capability === 'menu'))
     .sort((a, b) => ((Number(b.priority) || 0) - (Number(a.priority) || 0)) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
-  const lowerText = plan.normalized.toLowerCase();
   const occupied = []; // [[start, end], ...]
   const isOccupied = (s, e) => occupied.some(([os, oe]) => s < oe && e > os);
   const found = [];
+  const unavailableSources = [];
   const seen = createIdentityTracker();
   const lookupPhrase = extractLookupPhrase(plan);
-  const queryTokens = [...new Set((plan.normalized.match(/[a-z0-9][a-z0-9_-]{1,}/gi) || []).map(t => t.toLowerCase()))];
 
-  // Uses prebuilt CatalogIndex when available (O(1) SKU + rare-token name narrowing!)
+  let searchText = plan.normalized;
+  if (Array.isArray(plan.excludeSpans) && plan.excludeSpans.length > 0) {
+    const chars = searchText.split('');
+    for (const [s, e] of plan.excludeSpans) {
+      for (let i = Math.max(0, s); i < Math.min(chars.length, e); i++) chars[i] = ' ';
+    }
+    searchText = chars.join('');
+  }
+  const lowerText = searchText.toLowerCase();
+  const queryTokens = [...new Set((searchText.match(/[a-z0-9][a-z0-9_-]{1,}/gi) || []).map(t => t.toLowerCase()))];
+
   const allIndexed = [];
   const skuMatches = [];
   for (const conn of candidates) {
     const catIdx = typeof conn.getIndex === 'function' ? conn.getIndex() : null;
     if (catIdx) {
-      // 1. O(1) SKU lookups for extracted plan.sku AND every token in the user message
       const skuKeys = plan.sku ? [plan.sku.toLowerCase(), ...queryTokens] : queryTokens;
       for (const key of skuKeys) {
         if (!isSafeCatalogSku(key)) continue;
@@ -479,30 +565,33 @@ async function findMentionedProducts(plan, connectors, context) {
         if (!hit || isOccupied(hit.start, hit.end)) continue;
         seen.add(rec);
         occupied.push([hit.start, hit.end]);
-        skuMatches.push({ rec, conn, matchLen: 1000 + key.length, start: hit.start });
+        skuMatches.push({ rec: tagRecordSource(rec, conn), conn, matchLen: 1000 + key.length, start: hit.start });
       }
 
-      // 2. Narrow name candidates via inverted rare-token postings (avoids 9,999-row scan!)
-      const narrowedRows = catIdx.findCandidatesForText(plan.normalized);
+      const narrowedRows = catIdx.findCandidatesForText(searchText);
       for (const rec of narrowedRows) {
         if (seen.has(rec)) continue;
         const name = String(rec.name || rec.dish || '').trim();
         if (name.length < 3) continue;
         seen.add(rec);
-        allIndexed.push({ rec, name, nameLow: name.toLowerCase(), len: name.length, conn });
+        allIndexed.push({ rec: tagRecordSource(rec, conn), name, nameLow: name.toLowerCase(), len: name.length, conn });
       }
       continue;
     }
 
-    // Dynamic / live / remote connectors (always read fresh — zero stale cache!)
     let rawRows = [];
     if (conn.type === 'json' || conn.type === 'csv') {
-      try { rawRows = typeof conn.loadRecords === 'function' ? conn.loadRecords() : []; } catch { continue; }
+      try { rawRows = typeof conn.loadRecords === 'function' ? conn.loadRecords() : []; } catch (err) {
+        unavailableSources.push({ label: conn.name, type: conn.type, error: err?.message || 'load_failed' });
+        continue;
+      }
     } else {
       try {
         const res = await conn.query({ query: lookupPhrase, limit: 20 }, context);
         if (res && res.ok) rawRows = res.records || [];
-      } catch {
+        else unavailableSources.push({ label: conn.name, type: conn.type, error: res?.error || 'unavailable' });
+      } catch (err) {
+        unavailableSources.push({ label: conn.name, type: conn.type, error: err?.message || 'query_failed' });
         continue;
       }
     }
@@ -514,7 +603,7 @@ async function findMentionedProducts(plan, connectors, context) {
         const hit = hasStrictSkuBoundary(lowerText, entry.skuLow);
         seen.add(entry.rec);
         if (hit) occupied.push([hit.start, hit.end]);
-        skuMatches.push({ rec: entry.rec, conn, matchLen: 1000 + entry.skuLow.length, start: hit ? hit.start : 0 });
+        skuMatches.push({ rec: tagRecordSource(entry.rec, conn), conn, matchLen: 1000 + entry.skuLow.length, start: hit ? hit.start : 0 });
       }
     }
 
@@ -525,35 +614,41 @@ async function findMentionedProducts(plan, connectors, context) {
       if (seen.has(entry.rec)) continue;
       seen.add(entry.rec);
       occupied.push([hit.start, hit.end]);
-      skuMatches.push({ rec: entry.rec, conn, matchLen: 1000 + entry.skuLow.length, start: hit.start });
+      skuMatches.push({ rec: tagRecordSource(entry.rec, conn), conn, matchLen: 1000 + entry.skuLow.length, start: hit.start });
     }
 
     for (const item of idx.byName) {
       if (seen.has(item.rec)) continue;
       seen.add(item.rec);
-      allIndexed.push({ ...item, conn });
+      allIndexed.push({ ...item, rec: tagRecordSource(item.rec, conn), conn });
     }
   }
 
   found.push(...skuMatches);
 
-  // Match longest names first, claiming non-overlapping character spans!
-  allIndexed.sort((a, b) => b.len - a.len);
+  const groupedByName = new Map();
   for (const item of allIndexed) {
-    const spans = findNonOverlappingSpans(lowerText, item.nameLow);
+    if (!groupedByName.has(item.nameLow)) groupedByName.set(item.nameLow, []);
+    groupedByName.get(item.nameLow).push(item);
+  }
+  const orderedGroups = [...groupedByName.entries()].sort((a, b) => b[0].length - a[0].length);
+  for (const [nameLow, items] of orderedGroups) {
+    const spans = findNonOverlappingSpans(lowerText, nameLow);
     for (const [s, e] of spans) {
       if (isOccupied(s, e)) continue;
-      const trailing = plan.normalized.slice(e);
-      if (VARIANT_MODIFIER_RE.test(trailing)) {
-        continue;
-      }
+      const trailing = searchText.slice(e);
+      if (VARIANT_MODIFIER_RE.test(trailing)) continue;
       occupied.push([s, e]);
-      found.push({ rec: item.rec, conn: item.conn, matchLen: item.len, start: s });
+      for (const item of items) {
+        found.push({ rec: item.rec, conn: item.conn, matchLen: item.len, start: s });
+      }
       break;
     }
   }
 
-  return found.sort((a, b) => a.start - b.start);
+  const sorted = found.sort((a, b) => a.start - b.start);
+  sorted.unavailableSources = unavailableSources;
+  return sorted;
 }
 
 /**
@@ -781,8 +876,10 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
   }
 
   // 4. Exact product/dish mention or SKU lookup (always returns exact price/stock honestly!)
-  if (!plan.isFollowUp) {
+  const hasExclusionOrPluralList = Boolean(plan.excludeNames?.length || plan.excludeKeywords?.length || plan.excludeCategory?.length);
+  if (!plan.isFollowUp && !hasExclusionOrPluralList) {
     const mentioned = await findMentionedProducts(plan, connectors, context);
+    const unavail = mentioned.unavailableSources || [];
     if (mentioned.length === 0) {
       const explicitNamedAsk = plan.raw.match(/(?:how\s+much\s+is|price\s+of|cost\s+of|is)\s+(?:the\s+)?([a-z][a-z0-9\s-]{2,40}?\s+(?:model\s+)?(?:\d+[a-z]?|pro|plus|max|ultra|mini|lite|air|se|deluxe|premium|classic|edition|standard|basic|elite|super|signature|series|v\d+))\s*(?:\?|$|in\s+stock)/i);
       if (explicitNamedAsk && (plan.asksPrice || plan.asksStock)) {
@@ -794,16 +891,55 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           toolUsed: 'exact_lookup',
           records: [],
           sources: [],
+          unavailableSources: unavail,
           matched: true,
           intent: 'product_not_found'
         };
       }
     }
+    if (mentioned.length > 1) {
+      const sameNameSet = new Set(mentioned.map(m => String(m.rec.name || m.rec.dish || '').trim().toLowerCase()));
+      if (sameNameSet.size === 1) {
+        const displayName = mentioned[0].rec.name || mentioned[0].rec.dish || 'item';
+        const lines = mentioned.slice(0, 6).map(m => {
+          const r = m.rec;
+          const skuTag = r.sku ? `SKU \`${r.sku}\`` : 'variant';
+          const priceStr = Number.isFinite(Number(r.price)) ? `₹${Number(r.price).toLocaleString('en-IN')}` : 'price unconfirmed';
+          const stockStr = typeof r.stock === 'number' ? (r.stock > 0 ? `${r.stock} left` : 'out of stock') : '';
+          return `- **${displayName}** (${skuTag}) — ${priceStr}${stockStr ? ` · ${stockStr}` : ''}`;
+        });
+        const answer = attachFreshnessNotice(
+          `We have **${mentioned.length}** **${displayName}** options:\n\n${lines.join('\n')}\n\nWhich SKU would you like details on?`,
+          'products',
+          unavail,
+          false
+        );
+        return {
+          handled: true,
+          answer,
+          cards: [],
+          toolUsed: mentioned[0].conn.id,
+          records: mentioned.map(m => m.rec),
+          sources: [...new Map(mentioned.map(m => [`${m.conn.name}:${m.conn.type}`, { label: m.conn.name, type: m.conn.type }])).values()],
+          unavailableSources: unavail,
+          matched: true,
+          intent: 'clarification',
+          nextQueryState: {
+            ...prevState,
+            capability: mentioned[0].conn.capability,
+            connectorId: mentioned[0].conn.id,
+            lastRecords: mentioned.map(m => m.rec),
+            selectedProduct: null
+          }
+        };
+      }
+    }
     if (mentioned.length === 1) {
       const { rec, conn } = mentioned[0];
-      const text = (plan.color || plan.size)
+      const baseText = (plan.color || plan.size)
         ? composeAttributeCheckReply(rec, plan)
         : composeRecordsReply([rec], { ...plan, capability: conn.capability }).text;
+      const text = attachFreshnessNotice(baseText, conn.capability, unavail, false);
       const cards = composeRecordsReply([rec], { ...plan, capability: conn.capability }).cards;
       return {
         handled: true,
@@ -812,6 +948,8 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         toolUsed: conn.id,
         records: [rec],
         sources: [{ label: conn.name, type: conn.type }],
+        unavailableSources: unavail,
+        freshnessStatus: unavail.length ? 'stale_backup' : 'current',
         matched: true,
         intent: plan.asksStock ? 'inventory' : plan.asksPrice ? 'product_price' : 'product',
         nextQueryState: {
@@ -840,15 +978,18 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
       const res = await queryMergedConnectors(capConns, params, context);
       if (res.ok) {
         const composed = plan.asksCount
-          ? { text: composeCountReply(res.totalMatched ?? res.records.length, plan), cards: [] }
+          ? { text: composeCountReply(res.totalMatched ?? res.records.length, plan, { countIsExact: res.countIsExact }), cards: [] }
           : composeRecordsReply(res.records, { ...plan, capability: prevState.capability });
         return {
           handled: true,
-          answer: composed.text,
+          answer: attachFreshnessNotice(composed.text, prevState.capability, res.unavailableSources, res.freshnessStatus === 'unverified'),
           cards: composed.cards,
           toolUsed: res.primaryId,
           records: res.records,
           totalMatched: res.totalMatched,
+          countIsExact: res.countIsExact,
+          freshnessStatus: res.freshnessStatus,
+          unavailableSources: res.unavailableSources,
           sources: res.sources,
           matched: true,
           intent: `${prevState.capability}_followup`,
@@ -872,15 +1013,18 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
       const res = await queryMergedConnectors(menuConns, params, context);
       if (res.ok) {
         const composed = plan.asksCount
-          ? { text: composeCountReply(res.totalMatched ?? res.records.length, plan), cards: [] }
+          ? { text: composeCountReply(res.totalMatched ?? res.records.length, plan, { countIsExact: res.countIsExact }), cards: [] }
           : composeRecordsReply(res.records, { ...plan, capability: 'menu' }, { intentLabel: 'menu items' });
         return {
           handled: true,
-          answer: composed.text,
+          answer: attachFreshnessNotice(composed.text, 'menu', res.unavailableSources, res.freshnessStatus === 'unverified'),
           cards: composed.cards,
           toolUsed: res.primaryId,
           records: res.records,
           totalMatched: res.totalMatched,
+          countIsExact: res.countIsExact,
+          freshnessStatus: res.freshnessStatus,
+          unavailableSources: res.unavailableSources,
           sources: res.sources,
           matched: true,
           intent: 'menu',
@@ -985,15 +1129,18 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           return null;
         }
         const composed = plan.asksCount
-          ? { text: composeCountReply(res.totalMatched ?? res.records.length, plan), cards: [] }
+          ? { text: composeCountReply(res.totalMatched ?? res.records.length, plan, { countIsExact: res.countIsExact }), cards: [] }
           : composeRecordsReply(res.records, { ...plan, capability: 'products' }, { intentLabel: 'products' });
         return {
           handled: true,
-          answer: composed.text,
+          answer: attachFreshnessNotice(composed.text, 'products', res.unavailableSources, res.freshnessStatus === 'unverified'),
           cards: composed.cards,
           toolUsed: res.primaryId,
           records: res.records,
           totalMatched: res.totalMatched,
+          countIsExact: res.countIsExact,
+          freshnessStatus: res.freshnessStatus,
+          unavailableSources: res.unavailableSources,
           sources: res.sources,
           matched: true,
           intent: plan.asksCount ? 'count' : plan.asksStock ? 'inventory' : 'products',

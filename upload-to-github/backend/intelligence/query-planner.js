@@ -74,6 +74,14 @@ function buildQueryPlan(message, prevState = null, options = {}) {
   const excludeKeywords = entities.excludeKeywords.length
     ? [...new Set([...(isFollowUp ? (prevState.excludeKeywords || []) : []), ...entities.excludeKeywords])]
     : (isFollowUp ? (prevState.excludeKeywords || []) : []);
+  // When user wrote full excluded product names (e.g. "excluding Orbit Lamp"),
+  // do NOT also put the first word "orbit" in excludeKeywords (would over-exclude Orbit Lamp Pro!).
+  const excludeNames = Array.isArray(entities.excludeNames) && entities.excludeNames.length
+    ? [...new Set([...(isFollowUp ? (prevState.excludeNames || []) : []), ...entities.excludeNames])]
+    : (isFollowUp ? (prevState.excludeNames || []) : []);
+  const finalExcludeKeywords = excludeNames.length
+    ? excludeKeywords.filter(kw => !excludeNames.some(en => en.toLowerCase().includes(kw) && en.trim().includes(' ')))
+    : excludeKeywords;
 
   // Distinct availability status semantics: 'in_stock' | 'out_of_stock' | 'preorder' | 'unknown' | 'any'
   // - "Show available lamps" / "How many lamps are in stock?" -> 'in_stock'
@@ -128,7 +136,9 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     asksBattery: entities.asksBattery,
     asksReset: entities.asksReset,
     excludeCategory,
-    excludeKeywords,
+    excludeKeywords: finalExcludeKeywords,
+    excludeNames,
+    excludeSpans: entities.excludeSpans || [],
     dietary,
     color: entities.color || null,
     size: entities.size || null,
@@ -158,6 +168,7 @@ function toConnectorParams(plan) {
     minRamGb: plan.minRamGb != null ? plan.minRamGb : undefined,
     excludeCategory: plan.excludeCategory?.length ? plan.excludeCategory : undefined,
     excludeKeywords: plan.excludeKeywords?.length ? plan.excludeKeywords : undefined,
+    excludeNames: plan.excludeNames?.length ? plan.excludeNames : undefined,
     dietary: plan.dietary || undefined,
     color: plan.color || undefined,
     size: plan.size || undefined,

@@ -786,13 +786,15 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
     }
 
     const prevRecord = await storage.getConfigRecord(configId);
+    const prevProfile = preparedSheet ? await profileStore.getAsync(configId) : null;
+    const prevConnector = preparedSheet?.connectorId ? connectorRegistry.loadAllDefs(configId).find(d => d.id === preparedSheet.connectorId) : null;
     const published = await storage.publishWidgetConfig(configId, candidate, req.body?.note || 'Published from dashboard');
 
     let savedConnector = null;
     if (preparedSheet) {
       try {
         if (preparedSheet.appliedRules.length > 0) {
-          const existingProf = (await profileStore.getAsync(configId)) || profileStore.createDefaultProfile(configId);
+          const existingProf = prevProfile || profileStore.createDefaultProfile(configId);
           await profileStore.saveAsync(configId, { ...existingProf, rules: preparedSheet.appliedRules }, 'Saved spreadsheet rules');
         }
         savedConnector = await connectorRegistry.saveConnectorAsync({
@@ -806,7 +808,7 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
           version: preparedSheet.nextVersion,
           description: `Imported spreadsheet v${preparedSheet.nextVersion} (${preparedSheet.normalizedRows.length} rows, approved public columns only).`,
           allowedFields: preparedSheet.allowedFields,
-          settings: { records: preparedSheet.normalizedRows }
+          settings: { records: preparedSheet.normalizedRows, indexedSnapshot: true }
         });
         hybridRetriever.queryCache.invalidatePrefix(`${configId}::`);
         for (const s of chatSessions.values()) {
@@ -816,6 +818,7 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
           }
         }
       } catch (connErr) {
+        const rollbackErrors = [];
         try {
           if (prevRecord?.published) {
             await storage.rollbackWidgetConfig(configId, prevRecord.version);
@@ -825,8 +828,19 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
           } else {
             await storage.deleteWidgetConfig(configId);
           }
-        } catch {}
-        return res.status(500).json({ success: false, error: `Publish rolled back because data import failed: ${connErr.message}` });
+        } catch (rbErr) { rollbackErrors.push(`config rollback: ${rbErr.message}`); }
+        if (preparedSheet.appliedRules.length > 0 && prevProfile) {
+          try { await profileStore.saveAsync(configId, prevProfile, 'Rollback after failed publish'); }
+          catch (rbErr) { rollbackErrors.push(`profile rollback: ${rbErr.message}`); }
+        }
+        if (prevConnector) {
+          try { await connectorRegistry.saveConnectorAsync(prevConnector); }
+          catch (rbErr) { rollbackErrors.push(`connector rollback: ${rbErr.message}`); }
+        }
+        const statusMsg = rollbackErrors.length
+          ? `Publish failed (${connErr.message}) and rollback encountered errors: ${rollbackErrors.join('; ')}`
+          : `Publish rolled back cleanly because data import failed: ${connErr.message}`;
+        return res.status(500).json({ success: false, rollbackComplete: rollbackErrors.length === 0, error: statusMsg });
       }
     }
 
@@ -1218,7 +1232,7 @@ app.post('/api/understanding/spreadsheet', authenticateAdmin, rateLimit, async (
         version: nextVersion,
         description: `Imported spreadsheet v${nextVersion} (${normalizedRows.length} rows, approved public columns only).`,
         allowedFields,
-        settings: { records: normalizedRows }
+        settings: { records: normalizedRows, indexedSnapshot: true }
       });
 
       // Invalidate retrieval cache & stale query states for this business atomically

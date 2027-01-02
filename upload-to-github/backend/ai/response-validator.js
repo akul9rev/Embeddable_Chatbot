@@ -94,6 +94,7 @@ function buildEntityEvidence(records = []) {
     if (discounted !== null && original !== null && original > 0 && discounted < original) {
       verifiedDiscountPct = Math.round(((original - discounted) / original) * 100);
     }
+    const rating = r.rating != null && String(r.rating).trim() !== '' && Number.isFinite(Number(r.rating)) ? Number(r.rating) : null;
     if (!name && selling === null && original === null && discounted === null && inStock === null && stock === null) continue;
     entities.push({
       name,
@@ -102,6 +103,7 @@ function buildEntityEvidence(records = []) {
       originalPrice: original,
       discountedPrice: discounted,
       verifiedDiscountPct,
+      rating,
       currency,
       stock,
       inStock
@@ -156,6 +158,86 @@ function splitSentenceIntoClauses(sentence) {
     .split(/\s+(?:and|while|whereas|vs\.?|versus)\s+|;\s*|,\s+(?=[A-Z])/i)
     .map(c => c.trim())
     .filter(Boolean);
+}
+
+/**
+ * Shared semantic promise/policy claim validator used for BOTH structured
+ * evidence mode AND KB-only/zero-evidence mode:
+ *   - Discount % AND discount words ("half price", "buy one get one", "bogo", "flash sale")
+ *   - Warranties & guarantees ("two-year warranty", "2-year warranty", "lifetime warranty")
+ *   - Delivery timelines & free shipping ("delivery takes 2 days", "shipping is free")
+ *   - Return / refund windows ("return ... within 30 days", "30-day returns", "full refund")
+ *   - Ratings & review scores ("4.9-star rating", "rated 4.8/5")
+ */
+function validatePolicyAndPromiseClaims(raw, kbTextLow, entities = []) {
+  // 1. Numeric discount percentage ("50% discount", "30% off")
+  const discRe = /\b(\d+(?:\.\d+)?)\s*%\s*(?:off|discount|savings?)\b|\b(?:discount|off)\s+(?:of\s+)?(\d+(?:\.\d+)?)\s*%/gi;
+  let dm;
+  while ((dm = discRe.exec(raw)) !== null) {
+    const pct = Number(dm[1] || dm[2]);
+    if (!Number.isFinite(pct)) continue;
+    const inEvidence = entities.some(e => e.verifiedDiscountPct !== null && Math.abs(e.verifiedDiscountPct - pct) <= 1);
+    const inKb = new RegExp(`\\b${Math.round(pct)}\\s*%`).test(kbTextLow);
+    if (!inEvidence && !inKb) {
+      return { ok: false, reason: 'unverified_discount', offendingValue: `${pct}%`, text: '' };
+    }
+  }
+
+  // 2. Non-numeric discount & promo phrases ("half price", "buy one get one", etc.)
+  const PROMO_CLAIMS = [
+    { re: /\bhalf[\s-]price\b|\b50\s*%\s*off\b/i, label: 'half price' },
+    { re: /\bbuy\s+(?:one|1)\s+get\s+(?:one|1)\b|\bbogo\b/i, label: 'buy one get one' },
+    { re: /\b(?:flash\s+sale|clearance\s+sale|special\s+promo(?:tion)?)\b/i, label: 'unverified promotion' }
+  ];
+  for (const claim of PROMO_CLAIMS) {
+    if (claim.re.test(raw) && !claim.re.test(kbTextLow) && !entities.some(e => e.verifiedDiscountPct === 50 && claim.label === 'half price')) {
+      return { ok: false, reason: 'unverified_discount', offendingClaim: claim.label, text: '' };
+    }
+  }
+
+  // 3. Warranty / guarantee promises ("two-year warranty", "2-year guarantee", "lifetime warranty")
+  const warrantyRe = /\b(?:\d+|one|two|three|four|five|ten)[- ]?(?:year|month|day)s?\s+(?:warranty|guarantee)\b|\blifetime\s+(?:warranty|guarantee)\b|\bmoney[- ]?back\s+guarantee\b/gi;
+  const wm = raw.match(warrantyRe);
+  if (wm && !warrantyRe.test(kbTextLow)) {
+    return { ok: false, reason: 'unverified_warranty', offendingClaim: wm[0], text: '' };
+  }
+
+  // 4. Delivery time promises ("delivery takes 2 days", "delivered within 3 days", "same-day delivery")
+  const deliveryTimeRe = /\bdeliver(?:y|ed|s|ing)?\s+(?:takes?|in|within)\s+(?:\d+|one|two|three|four|five|seven|ten)\s*(?:-\s*\d+\s*)?(?:business\s+)?(?:hours?|days?|weeks?)\b|\bsame[- ]?day\s+delivery\b|\bnext[- ]?day\s+delivery\b/gi;
+  const dtm = raw.match(deliveryTimeRe);
+  if (dtm && !deliveryTimeRe.test(kbTextLow)) {
+    return { ok: false, reason: 'unverified_delivery_claim', offendingClaim: dtm[0], text: '' };
+  }
+
+  // 5. Return / refund window promises ("return Orbit within 30 days", "30-day return policy")
+  const returnWinRe = /\breturn(?:s|ed|able)?\s+(?:[a-z0-9\s]{0,24}\s+)?(?:within|for|up\s+to)\s+(?:\d+|seven|fourteen|thirty)\s*(?:days?|weeks?|months?)\b|\b\d+[- ]day\s+returns?\b/gi;
+  const rwm = raw.match(returnWinRe);
+  if (rwm && !returnWinRe.test(kbTextLow)) {
+    return { ok: false, reason: 'unverified_return_claim', offendingClaim: rwm[0], text: '' };
+  }
+
+  // 6. Ratings & review claims ("4.9-star rating", "rated 4.8/5")
+  const ratingRe = /\b\d(?:\.\d)?[- ]?stars?\b|\brated\s+\d(?:\.\d)?(?:\s*(?:\/|out\s+of)\s*5)?\b/gi;
+  const rtm = raw.match(ratingRe);
+  if (rtm && !ratingRe.test(kbTextLow) && !entities.some(e => e.rating != null)) {
+    return { ok: false, reason: 'unverified_rating', offendingClaim: rtm[0], text: '' };
+  }
+
+  // 7. General unauthorized policy promises
+  const POLICY_CLAIMS = [
+    { re: /\bfree\s+(?:\w+\s+)?shipping\b|\bshipping\s+(?:is|comes|will\s+be)\s+free\b/i, label: 'free shipping' },
+    { re: /\bfree\s+(?:\w+\s+)?delivery\b|\bdelivery\s+(?:is|comes|will\s+be)\s+free\b/i, label: 'free delivery' },
+    { re: /\b24\/7\s+(?:support|availability|service)\b/i, label: '24/7 support' },
+    { re: /\bfull\s+refund\b/i, label: 'full refund' },
+    { re: /\bno\s+questions?\s+asked\b/i, label: 'no questions asked' }
+  ];
+  for (const claim of POLICY_CLAIMS) {
+    if (claim.re.test(raw) && !claim.re.test(kbTextLow)) {
+      return { ok: false, reason: 'unverified_policy_claim', offendingClaim: claim.label, text: '' };
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -273,36 +355,10 @@ function validateModelResponse(text, context = {}) {
       }
     }
 
-    // 4. Discount percentage claims ("50% discount" / "30% off") — must exist in verified evidence or KB!
+    // 4. Shared semantic policy, promo, warranty, delivery, return-window & rating checks
     const kbTextLow = String(context.knowledgeText || '').toLowerCase();
-    const discRe = /\b(\d+(?:\.\d+)?)\s*%\s*(?:off|discount|savings?)\b|\b(?:discount|off)\s+(?:of\s+)?(\d+(?:\.\d+)?)\s*%/gi;
-    let dm;
-    while ((dm = discRe.exec(raw)) !== null) {
-      const pct = Number(dm[1] || dm[2]);
-      if (!Number.isFinite(pct)) continue;
-      const inEvidence = entities.some(e => e.verifiedDiscountPct !== null && Math.abs(e.verifiedDiscountPct - pct) <= 1);
-      const inKb = new RegExp(`\\b${Math.round(pct)}\\s*%`).test(kbTextLow);
-      if (!inEvidence && !inKb) {
-        return { ok: false, reason: 'unverified_discount', offendingValue: `${pct}%`, text: '' };
-      }
-    }
-
-    // 5. Unauthorized policy / guarantee / free-shipping claims
-    const POLICY_CLAIMS = [
-      { re: /\bfree\s+(?:\w+\s+)?shipping\b|\bshipping\s+(?:is|comes|will\s+be)\s+free\b/i, label: 'free shipping' },
-      { re: /\bfree\s+(?:\w+\s+)?delivery\b|\bdelivery\s+(?:is|comes|will\s+be)\s+free\b/i, label: 'free delivery' },
-      { re: /\bsame[- ]?day\s+delivery\b/i, label: 'same-day delivery' },
-      { re: /\bnext[- ]?day\s+delivery\b/i, label: 'next-day delivery' },
-      { re: /\bmoney[- ]?back\s+guarantee\b/i, label: 'money-back guarantee' },
-      { re: /\blifetime\s+warranty\b/i, label: 'lifetime warranty' },
-      { re: /\b24\/7\s+(?:support|availability|service)\b/i, label: '24/7 support' },
-      { re: /\bfull\s+refund\b/i, label: 'full refund' }
-    ];
-    for (const claim of POLICY_CLAIMS) {
-      if (claim.re.test(raw) && !claim.re.test(kbTextLow)) {
-        return { ok: false, reason: 'unverified_policy_claim', offendingClaim: claim.label, text: '' };
-      }
-    }
+    const policyFail = validatePolicyAndPromiseClaims(raw, kbTextLow, entities);
+    if (policyFail) return policyFail;
 
     return { ok: true, text: raw };
   }
@@ -322,29 +378,8 @@ function validateModelResponse(text, context = {}) {
     }
   }
 
-  // Also reject unverified discount % and policy promises without structured records
-  const discRe = /\b(\d+(?:\.\d+)?)\s*%\s*(?:off|discount|savings?)\b|\b(?:discount|off)\s+(?:of\s+)?(\d+(?:\.\d+)?)\s*%/gi;
-  let dm;
-  while ((dm = discRe.exec(raw)) !== null) {
-    const pct = Number(dm[1] || dm[2]);
-    if (Number.isFinite(pct) && !new RegExp(`\\b${Math.round(pct)}\\s*%`).test(kbTextLow)) {
-      return { ok: false, reason: 'unverified_discount', offendingValue: `${pct}%`, text: '' };
-    }
-  }
-
-  const POLICY_CLAIMS = [
-    { re: /\bfree\s+(?:\w+\s+)?shipping\b|\bshipping\s+(?:is|comes|will\s+be)\s+free\b/i, label: 'free shipping' },
-    { re: /\bfree\s+(?:\w+\s+)?delivery\b|\bdelivery\s+(?:is|comes|will\s+be)\s+free\b/i, label: 'free delivery' },
-    { re: /\bmoney[- ]?back\s+guarantee\b/i, label: 'money-back guarantee' },
-    { re: /\blifetime\s+warranty\b/i, label: 'lifetime warranty' },
-    { re: /\b24\/7\s+(?:support|availability|service)\b/i, label: '24/7 support' },
-    { re: /\bfull\s+refund\b/i, label: 'full refund' }
-  ];
-  for (const claim of POLICY_CLAIMS) {
-    if (claim.re.test(raw) && !claim.re.test(kbTextLow)) {
-      return { ok: false, reason: 'unverified_policy_claim', offendingClaim: claim.label, text: '' };
-    }
-  }
+  const policyFail = validatePolicyAndPromiseClaims(raw, kbTextLow, []);
+  if (policyFail) return policyFail;
 
   return { ok: true, text: raw };
 }

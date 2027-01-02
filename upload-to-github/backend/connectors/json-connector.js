@@ -167,7 +167,7 @@ function filterRecords(records, params = {}, connector, context = {}) {
     }
   }
 
-  // Explicit keyword exclude filter (e.g. "vegetarian food excluding paneer")
+  // Explicit keyword exclude filter (e.g. "vegetarian food excluding paneer" or "excluding Orbit Lamp")
   if (params.excludeKeywords) {
     const kwList = Array.isArray(params.excludeKeywords) ? params.excludeKeywords : [params.excludeKeywords];
     for (const kw of kwList) {
@@ -176,6 +176,18 @@ function filterRecords(records, params = {}, connector, context = {}) {
       rows = rows.filter(r => {
         const blob = `${r.name || ''} ${r.dish || ''} ${r.description || ''}`.toLowerCase();
         return !blob.includes(low);
+      });
+    }
+  }
+
+  // Explicit excluded product/entity names or SKUs (e.g. "Show lamps excluding Orbit Lamp")
+  if (Array.isArray(params.excludeNames) && params.excludeNames.length > 0) {
+    const exNames = params.excludeNames.map(n => String(n || '').trim().toLowerCase()).filter(Boolean);
+    if (exNames.length > 0) {
+      rows = rows.filter(r => {
+        const nameLow = String(r.name || r.dish || '').trim().toLowerCase();
+        const skuLow = String(r.sku || '').trim().toLowerCase();
+        return !exNames.some(ex => nameLow === ex || skuLow === ex || (ex.length >= 4 && nameLow.includes(ex)));
       });
     }
   }
@@ -333,9 +345,25 @@ class JsonConnector extends BaseConnector {
     return { fingerprint, ...setCachedCatalog(fingerprint, records, index) };
   }
 
+  _loadSnapshotWithIndex() {
+    const records = this.settings.records;
+    const fp = `snapshot:${this.id}:v${this.version}:${this.updatedAt || ''}:${records.length}`;
+    const cached = getCachedCatalog(fp);
+    if (cached) return { fingerprint: fp, ...cached };
+    const index = records.length >= 20 ? new CatalogIndex(fp).build(records, fp) : null;
+    return { fingerprint: fp, ...setCachedCatalog(fp, records, index) };
+  }
+
   getIndex() {
-    // Never return a cached index for dynamic in-memory `settings.records` arrays!
-    if (Array.isArray(this.settings.records)) return null;
+    // Versioned imported spreadsheets use an explicit snapshot flag so onboarding
+    // gets full CatalogIndex speed while re-imports invalidate cleanly via version/updatedAt.
+    // Unflagged mutable in-memory arrays stay uncached so live price edits remain fresh!
+    if (Array.isArray(this.settings.records)) {
+      if (this.settings.indexedSnapshot === true) {
+        return this._loadSnapshotWithIndex().index;
+      }
+      return null;
+    }
     if (this.settings.filePath) {
       try { return this._loadFileWithIndex().index; } catch { return null; }
     }
@@ -367,7 +395,13 @@ class JsonConnector extends BaseConnector {
 
     let rows;
     if (Array.isArray(this.settings.records)) {
-      rows = this.settings.records;
+      if (this.settings.indexedSnapshot === true) {
+        const loaded = this._loadSnapshotWithIndex();
+        const narrowed = loaded.index ? loaded.index.narrowCandidates(params) : null;
+        rows = narrowed !== null ? narrowed : loaded.records;
+      } else {
+        rows = this.settings.records;
+      }
     } else if (this.settings.filePath) {
       const loaded = this._loadFileWithIndex();
       // Narrow using inverted/sorted-price index on larger file-backed catalogs

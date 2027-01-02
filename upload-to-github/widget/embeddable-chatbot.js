@@ -1422,9 +1422,17 @@
     isWidgetOpen() { return this.isOpen; }
 
     updateConfig(newConfig = {}) {
+      const prevConfigId = this.config.configId;
       this.config = this.normalizeConfig({ ...this.config, ...newConfig });
       this.storagePrefix = `ec_v3_${this.config.configId}`;
       this.applyThemeVariables();
+      if (this.config.configId !== prevConfigId) {
+        this.stopGenerating();
+        this.messages = [];
+        this.messagesEl.innerHTML = '';
+        this.sessionId = this.loadOrCreateSessionId();
+        this.addWelcomeMessage();
+      }
     }
 
     applySettingsFromPanel() {

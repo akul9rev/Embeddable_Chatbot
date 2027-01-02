@@ -31,7 +31,8 @@ function buildEvidenceRecords(records = [], { sourceId = 'unknown', sourceVersio
 
     return {
       entityId: String(r.sku || r.orderId || r.id || r.name || r.dish || 'item'),
-      sourceId: String(r._sourceId || sourceId),
+      sourceId: String(r._ecSourceId || r._sourceId || sourceId),
+      sourceLabel: r._ecSourceLabel ? String(r._ecSourceLabel) : undefined,
       sourceVersion: Number(r._sourceVersion || sourceVersion) || 1,
       name: String(r.name || r.dish || r.title || r.heading || '').trim() || undefined,
       price: selling,
