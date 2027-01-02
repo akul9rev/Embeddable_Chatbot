@@ -29,10 +29,10 @@ function extractCurrencyMentions(text) {
   const markUsed = (start, end) => usedRanges.push([start, end]);
   const isUsed = (start, end) => usedRanges.some(([a, b]) => start < b && end > a);
 
-  const prefixRe = /(au\$|a\$|ca\$|c\$|us\$|sg\$|s\$|hk\$|nz\$|₹|rs\.?|inr|\$|usd|€|eur|£|gbp|aud|cad|aed|dhs\.?|dh\.?|¥|jpy|chf|sgd|hkd|nzd|cny)\s*(\d[\d,]*(?:\.\d+)?)/gi;
+  const prefixRe = /(au\$|a\$|ca\$|c\$|us\$|sg\$|s\$|hk\$|nz\$|₹|rs\.?|inr|\$|usd|€|eur|£|gbp|aud|cad|aed|dhs\.?|dh\.?|¥|jpy|chf|sgd|hkd|nzd|cny)\s*(\d{1,3}(?:[ \u00A0\u202F]\d{3})+(?:\.\d+)?|\d[\d,]*(?:\.\d+)?)/gi;
   let m;
   while ((m = prefixRe.exec(s)) !== null) {
-    const amount = Number(m[2].replace(/,/g, ''));
+    const amount = Number(m[2].replace(/[, \u00A0\u202F]/g, ''));
     const currency = CURRENCY_MAP[m[1].toLowerCase()] || 'INR';
     if (Number.isFinite(amount) && amount >= 0) {
       markUsed(m.index, m.index + m[0].length);
@@ -40,12 +40,12 @@ function extractCurrencyMentions(text) {
     }
   }
 
-  const suffixRe = /\b(\d[\d,]*(?:\.\d+)?)\s*(dollars?|rupees?|euros?|pounds?|yen|usd|inr|eur|gbp|aud|cad|aed|dhs\.?|jpy|chf|sgd|hkd|nzd|cny)\b/gi;
+  const suffixRe = /\b(\d{1,3}(?:[ \u00A0\u202F]\d{3})+(?:\.\d+)?|\d[\d,]*(?:\.\d+)?)\s*(dollars?|rupees?|euros?|pounds?|yen|usd|inr|eur|gbp|aud|cad|aed|dhs\.?|jpy|chf|sgd|hkd|nzd|cny)\b/gi;
   while ((m = suffixRe.exec(s)) !== null) {
     const start = m.index;
     const end = start + m[0].length;
     if (isUsed(start, end)) continue;
-    const amount = Number(m[1].replace(/,/g, ''));
+    const amount = Number(m[1].replace(/[, \u00A0\u202F]/g, ''));
     const currency = CURRENCY_MAP[m[2].toLowerCase()] || 'INR';
     if (Number.isFinite(amount) && amount >= 0) {
       markUsed(start, end);
@@ -53,14 +53,14 @@ function extractCurrencyMentions(text) {
     }
   }
 
-  // Bare prices after explicit pricing phrases ("Nova is priced at 499", "costs around 499", "Nova is 499.", "Nova: 499")
-  const barePriceRe = /\b(?:priced\s+(?:at|around|about)|price\s+(?:is|of)|costs?(?:\s+(?:around|about|approx\.?|approximately|roughly|only|just))?|retails?\s+(?:at|for|around)|selling\s+(?:at|for)|sells?\s+(?:at|for)|goes?\s+for|available\s+for(?:\s+(?:only|just))?|is(?:\s+(?:only|just))?)\s+(\d[\d,]*(?:\.\d+)?)(?!\s*(?:%|percent|days?|weeks?|months?|years?|hours?|hrs?|minutes?|mins?|seconds?|secs?|units?|items?|pieces?|pcs|left|in\s+stock|available|stars?|\/5|gb|tb|mb|mah|cm|mm|kg|ml|hz|fps|inch(?:es)?|sizes?|colou?rs?|ratings?)\b)\b/gi;
+  // Bare prices after explicit pricing phrases ("Nova is priced at 499", "costs around 1 234.50")
+  const barePriceRe = /\b(?:priced\s+(?:at|around|about)|price\s+(?:is|of)|costs?(?:\s+(?:around|about|approx\.?|approximately|roughly|only|just))?|retails?\s+(?:at|for|around)|selling\s+(?:at|for)|sells?\s+(?:at|for)|goes?\s+for|available\s+for(?:\s+(?:only|just))?|is(?:\s+(?:only|just))?)\s+(\d{1,3}(?:[ \u00A0\u202F]\d{3})+(?:\.\d+)?|\d[\d,]*(?:\.\d+)?)(?!\s*(?:%|percent|days?|weeks?|months?|years?|hours?|hrs?|minutes?|mins?|seconds?|secs?|units?|items?|pieces?|pcs|left|in\s+stock|available|stars?|\/5|gb|tb|mb|mah|cm|mm|kg|ml|hz|fps|inch(?:es)?|sizes?|colou?rs?|ratings?)\b)\b/gi;
   while ((m = barePriceRe.exec(s)) !== null) {
     const numStr = m[1];
     const start = m.index + m[0].indexOf(numStr);
     const end = start + numStr.length;
     if (isUsed(start, end)) continue;
-    const amount = Number(numStr.replace(/,/g, ''));
+    const amount = Number(numStr.replace(/[, \u00A0\u202F]/g, ''));
     if (Number.isFinite(amount) && amount >= 0) {
       out.push({ amount, currency: null, hasExplicitCurrency: false, raw: m[0], index: start });
     }
@@ -96,7 +96,9 @@ function buildEntityEvidence(records = [], defaultCurrency = 'INR') {
       ? toFinitePriceOrNull(r.discountedPrice, defaultCurrency)
       : null;
     const currency = String((parsedSelling && parsedSelling.currency) || r.currency || defaultCurrency || 'INR').toUpperCase();
-    const stock = typeof r.stock === 'number' && Number.isFinite(r.stock) ? r.stock : null;
+    const stock = typeof r.stock === 'number' && Number.isFinite(r.stock)
+      ? r.stock
+      : (typeof r.stock === 'string' && /^-?\d+(?:\.\d+)?$/.test(r.stock.trim()) ? Number(r.stock.trim()) : null);
     const inStock = stock !== null
       ? stock > 0
       : (typeof r.available === 'boolean' ? r.available : (typeof r.inStock === 'boolean' ? r.inStock : null));
@@ -516,7 +518,7 @@ function validatePolicyAndPromiseClaims(raw, kbTextLow, entities = []) {
  *   4. Stock / availability contradiction checks (incl. pronoun "It is in stock.")
  */
 const DANGEROUS_URI_RE = /\]\(\s*(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)/i;
-const NEGATIVE_PRICE_OR_NONFINITE_RE = /(?:₹|\$|€|£|rs\.?|inr|usd|eur|gbp)\s*-\s*\d+(?:\.\d+)?|\b(?:infinity|nan)\s+(?:units?|items?|in\s+stock|stock|left|price|cost)\b|(?:₹|\$|€|£)\s*(?:infinity|nan)\b/i;
+const NEGATIVE_PRICE_OR_NONFINITE_RE = /(?:au\$|a\$|ca\$|c\$|us\$|sg\$|s\$|hk\$|nz\$|₹|\$|€|£|¥|rs\.?|inr|usd|eur|gbp|aud|cad|aed|dhs\.?|jpy|chf|sgd|hkd|nzd|cny)\s*-\s*\d+(?:\.\d+)?|\b(?:infinity|nan)\s+(?:units?|items?|in\s+stock|stock|left|price|cost)\b|(?:au\$|a\$|ca\$|c\$|us\$|₹|\$|€|£|¥)\s*(?:infinity|nan)\b/i;
 
 function validateModelResponse(text, context = {}) {
   const raw = String(text || '').trim();

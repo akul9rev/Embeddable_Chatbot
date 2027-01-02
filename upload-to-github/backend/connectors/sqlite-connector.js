@@ -376,7 +376,11 @@ class SqliteConnector extends BaseConnector {
     const clean = String(colName || '').trim();
     if (this.priceColumn && clean === this.priceColumn) return true;
     if (this.stockColumn && clean === this.stockColumn) return false;
-    return /(?:^|_)(?:price|mrp|cost|amount|total|fee|rate|fare|tariff|salary|budget|revenue|subtotal|discount_amount)(?:$|_)/i.test(clean);
+    // Exclude non-monetary *_rate / ratio / percentage fields (tax_rate, exchange_rate, frame_rate, rating, etc.)
+    if (/(?:^|_)(?:tax_rate|exchange_rate|interest_rate|frame_rate|refresh_rate|conversion_rate|success_rate|heart_rate|bit_rate|sample_rate|rating|discount_pct|percent|pct)(?:$|_)/i.test(clean)) {
+      return false;
+    }
+    return /(?:^|_)(?:price|mrp|cost|amount|total|fee|fare|tariff|salary|budget|revenue|subtotal|discount_amount)(?:$|_)/i.test(clean);
   }
 
   async aggregate(params = {}, context = {}) {

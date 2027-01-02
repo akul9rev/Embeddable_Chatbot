@@ -296,4 +296,49 @@ describe('v4.5 Stabilization #3 & #4 — SQLite Completeness & Non-Monetary Aggr
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('sibling fixes: string stock validation, non-monetary *_rate fields, negative CAD/AED blocking, space-grouped prose, and spreadsheet currency preservation', async () => {
+    const { buildEvidenceRecords } = require('../backend/ai/evidence-builder');
+    const { analyzeSpreadsheetCsv } = require('../backend/understanding/business-discovery');
+
+    // 1. String stock ("0", "5") MUST still trigger availability validation!
+    const strStockEv = [{ name: 'Nova Lamp', price: 'INR 799', stock: '0' }, { name: 'Orbit Lamp', price: 'INR 499', stock: '5' }];
+    assert.equal(validateModelResponse('Nova Lamp can be ordered today.', { evidenceRecords: strStockEv }).ok, false);
+    assert.equal(validateModelResponse('Orbit Lamp is sold out.', { evidenceRecords: strStockEv }).ok, false);
+    assert.equal(validateModelResponse('Nova Lamp is cheaper than Orbit Lamp.', { evidenceRecords: strStockEv }).ok, false);
+    assert.equal(validateModelResponse('Nova Lamp costs INR 1 234.50.', { evidenceRecords: [{ name: 'Nova Lamp', price: 'INR 1 234.50', stock: '2' }] }).ok, true);
+
+    // 2. Negative prices in CAD/AUD/AED/A$/C$/JPY MUST be blocked!
+    for (const neg of ['CAD -50', 'AED -100', 'AUD -10', 'A$-10', 'C$-20', 'JPY -500']) {
+      assert.equal(validateModelResponse(`Item costs ${neg}.`, { evidenceRecords: LAMP_EVIDENCE }).ok, false, `Must block "${neg}"`);
+    }
+
+    // 3. evidence-builder parses formatted prices & string stock cleanly
+    const built = buildEvidenceRecords([{ sku: '1', name: 'Desk Lamp', price: 'USD 1 234.50', stock: '0' }]);
+    assert.equal(built[0].price, 1234.5);
+    assert.equal(built[0].currency, 'USD');
+    assert.equal(built[0].stock, 0);
+    assert.equal(built[0].available, false);
+
+    // 4. business-discovery parses valid grouped/currency cells via money.js and rejects malformed "CAD 10 20"
+    const analyzed = analyzeSpreadsheetCsv('sku,name,price,stock\n1,Lamp A,"CAD 1 234.50",5\n2,Lamp B,"CAD 10 20",3\n3,Lamp C,"1,499",2');
+    assert.equal(analyzed.currency, 'CAD');
+    assert.equal(analyzed.previewRows[0].price, 1234.5);
+    assert.equal(analyzed.previewRows[1].price, 'CAD 10 20');
+    assert.equal(analyzed.previewRows[2].price, 1499);
+
+    // 5. SqliteConnector.isMonetaryField excludes tax_rate/exchange_rate/frame_rate/rating/discount_pct
+    const sqConn = new SqliteConnector({
+      id: 'mchk', configId: 't', capability: 'products',
+      allowedFields: ['sku', 'price', 'stock', 'tax_rate', 'rating', 'discount_pct'],
+      settings: { _absolutePathInTest: 'x.sqlite', allowedTables: ['t'], table: 't', priceColumn: 'price', stockColumn: 'stock' }
+    });
+    assert.equal(sqConn.isMonetaryField('price'), true);
+    assert.equal(sqConn.isMonetaryField('stock'), false);
+    assert.equal(sqConn.isMonetaryField('tax_rate'), false);
+    assert.equal(sqConn.isMonetaryField('exchange_rate'), false);
+    assert.equal(sqConn.isMonetaryField('frame_rate'), false);
+    assert.equal(sqConn.isMonetaryField('rating'), false);
+    assert.equal(sqConn.isMonetaryField('discount_pct'), false);
+  });
 });

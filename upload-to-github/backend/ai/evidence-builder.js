@@ -6,11 +6,20 @@
  * and audits can verify price, stock, currency, source ID, and freshness timestamp.
  */
 
-function toFiniteOrNull(val) {
+const { parseMoney } = require('../intelligence/money');
+
+function toFiniteOrNull(val, defaultCurrency = 'INR') {
   if (val === null || val === undefined) return null;
   if (typeof val === 'string' && val.trim() === '') return null;
-  const n = Number(val);
-  return Number.isFinite(n) ? n : null;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  const m = parseMoney(val, { defaultCurrency });
+  return m.ok && m.reliable ? m.amount : null;
+}
+
+function toStockOrNull(val) {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string' && /^-?\d+(?:\.\d+)?$/.test(val.trim())) return Number(val.trim());
+  return null;
 }
 
 function buildEvidenceRecords(records = [], { sourceId = 'unknown', sourceVersion = 1, maxItems = 10, defaultCurrency = 'INR' } = {}) {
@@ -19,12 +28,14 @@ function buildEvidenceRecords(records = [], { sourceId = 'unknown', sourceVersio
 
   return records.slice(0, maxItems).map(r => {
     if (!r || typeof r !== 'object') return null;
-    const selling = r.sellingPrice != null && String(r.sellingPrice).trim() !== ''
-      ? toFiniteOrNull(r.sellingPrice)
-      : toFiniteOrNull(r.price);
-    const original = toFiniteOrNull(r.originalPrice);
-    const discountEligible = Boolean(toFiniteOrNull(r.discountedPrice) !== null && (r.saleActive === true || r.discountActive === true));
-    const stock = typeof r.stock === 'number' && Number.isFinite(r.stock) ? r.stock : null;
+    const rawSelling = r.sellingPrice != null && String(r.sellingPrice).trim() !== '' ? r.sellingPrice : r.price;
+    const parsedSelling = (rawSelling !== null && rawSelling !== undefined && String(rawSelling).trim() !== '')
+      ? parseMoney(rawSelling, { explicitCurrency: r.currency, defaultCurrency })
+      : null;
+    const selling = parsedSelling && parsedSelling.ok && parsedSelling.reliable ? parsedSelling.amount : null;
+    const original = toFiniteOrNull(r.originalPrice, defaultCurrency);
+    const discountEligible = Boolean(toFiniteOrNull(r.discountedPrice, defaultCurrency) !== null && (r.saleActive === true || r.discountActive === true));
+    const stock = toStockOrNull(r.stock);
     const available = stock !== null
       ? stock > 0
       : (typeof r.available === 'boolean' ? r.available : (typeof r.inStock === 'boolean' ? r.inStock : null));
@@ -36,7 +47,7 @@ function buildEvidenceRecords(records = [], { sourceId = 'unknown', sourceVersio
       sourceVersion: Number(r._sourceVersion || sourceVersion) || 1,
       name: String(r.name || r.dish || r.title || r.heading || '').trim() || undefined,
       price: selling,
-      currency: r.currency ? String(r.currency).toUpperCase() : String(defaultCurrency || 'INR').toUpperCase(),
+      currency: String((parsedSelling && parsedSelling.currency) || r.currency || defaultCurrency || 'INR').toUpperCase(),
       originalPrice: original,
       discountEligible,
       stock,

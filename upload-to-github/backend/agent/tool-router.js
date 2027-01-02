@@ -627,7 +627,7 @@ function hasStrictSkuBoundary(textLow, skuLow) {
     if (/^\d+$/.test(skuLow)) {
       if (skuLow.length < 4) continue;
       const before = textLow.slice(Math.max(0, start - 12), start);
-      if (/(?:₹|\$|€|£|rs\.?|inr|usd|eur|gbp|under|below|above|over|max|min|budget)\s*$/i.test(before)) {
+      if (/(?:au\$|a\$|ca\$|c\$|us\$|₹|\$|€|£|¥|rs\.?|inr|usd|eur|gbp|aud|cad|aed|dhs\.?|jpy|chf|sgd|under|below|above|over|max|min|budget)\s*$/i.test(before)) {
         continue;
       }
     }
@@ -1527,8 +1527,9 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           const formatted = formatMoney(r.price, r.currency || plan.currency || 'INR');
           const priceStr = formatted || 'price unconfirmed';
           const status = getRecordAvailabilityStatus(r);
-          const stockStr = typeof r.stock === 'number'
-            ? (r.stock > 0 ? `${r.stock} left` : 'out of stock')
+          const stockNum = getNumericStockOrNull(r);
+          const stockStr = stockNum !== null
+            ? (stockNum > 0 ? `${stockNum} left` : 'out of stock')
             : (status === 'out_of_stock' ? 'out of stock' : (status === 'in_stock' ? 'in stock' : ''));
           return `- **${displayName}** (${skuTag}) — ${priceStr}${stockStr ? ` · ${stockStr}` : ''}`;
         });

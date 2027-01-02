@@ -12,6 +12,7 @@
  */
 
 const { matchesPriceBounds } = require('../connectors/json-connector');
+const { parseMoney } = require('../intelligence/money');
 
 const MAX_RELATION_DEPTH = 2;
 
@@ -76,8 +77,8 @@ function queryRelationalCatalog(dataset = {}, filters = {}) {
     const prodVariants = variantsByProd.get(pid) || [];
     if (!prodVariants.length) {
       // Single-SKU product without variant rows
-      const rawPrice = prod.price;
-      const price = rawPrice === null || rawPrice === undefined || String(rawPrice).trim() === '' ? NaN : Number(rawPrice);
+      const parsedProd = parseMoney(prod.price, { explicitCurrency: prod.currency });
+      const price = parsedProd.ok && parsedProd.reliable ? parsedProd.amount : NaN;
       const stock = typeof prod.stock === 'number' && Number.isFinite(prod.stock)
         ? prod.stock
         : (typeof prod.stock === 'string' && /^-?\d+(?:\.\d+)?$/.test(prod.stock.trim()) ? Number(prod.stock.trim()) : null);
@@ -103,11 +104,15 @@ function queryRelationalCatalog(dataset = {}, filters = {}) {
     const validVariants = [];
     for (const v of prodVariants) {
       const inv = invByVariant.get(String(v.variant_id));
+      const toNumOrNull = v => typeof v === 'number' && Number.isFinite(v)
+        ? v
+        : (typeof v === 'string' && /^-?\d+(?:\.\d+)?$/.test(v.trim()) ? Number(v.trim()) : null);
       const availQty = inv != null
-        ? Number(inv.available_quantity ?? inv.stock ?? 0)
-        : (typeof v.available_quantity === 'number' ? v.available_quantity : (typeof v.stock === 'number' ? v.stock : null));
+        ? toNumOrNull(inv.available_quantity ?? inv.stock)
+        : toNumOrNull(v.available_quantity ?? v.stock);
       const rawVp = v.price !== null && v.price !== undefined && String(v.price).trim() !== '' ? v.price : prod.price;
-      const vPrice = rawVp === null || rawVp === undefined || String(rawVp).trim() === '' ? NaN : Number(rawVp);
+      const parsedVp = parseMoney(rawVp, { explicitCurrency: v.currency || prod.currency });
+      const vPrice = parsedVp.ok && parsedVp.reliable ? parsedVp.amount : NaN;
       const vColor = norm(v.color ?? v.colour);
       const vSize = norm(v.size);
 

@@ -18,6 +18,7 @@ const { inferSchemaFromRecords } = require('./schema-discovery');
 
 const { splitCsvLines, sanitizeNumericField } = require('../connectors/csv-connector');
 const { parsePriceValue } = require('../connectors/json-connector');
+const { parseMoney } = require('../intelligence/money');
 
 const MAX_SPREADSHEET_BYTES = 2 * 1024 * 1024;
 const MAX_SPREADSHEET_ROWS = 10000;
@@ -49,11 +50,15 @@ function cleanCellValue(raw) {
   if (trimmed === 'NO') return 'NO';
   if (/^(true|yes|available|in\s*stock)$/i.test(trimmed)) return true;
   if (/^(false|no|unavailable|sold\s*out|out\s*of\s*stock)$/i.test(trimmed)) return false;
-  // Indian / US currency strings: "₹3,499", "Rs. 1,200.50", "$99", "USD 99", "99 INR"
-  const money = trimmed.match(/^(?:[₹$€£]|(?:rs\.?|inr|usd|eur|gbp)\s+)?(-?\d[\d,]*(?:\.\d+)?)(?:\s*(?:inr|usd|eur|gbp))?$/i);
-  if (money && !/^0\d+$/.test(money[1])) {
-    const num = Number(money[1].replace(/,/g, ''));
-    if (Number.isFinite(num)) return num;
+  // Preserve leading-zero SKUs/postal codes ("001234") as strings
+  if (/^0\d+$/.test(trimmed)) return trimmed;
+  // Parse strictly with unified money parser (handles ₹3,499, $99, CAD 25, 1 234.50;
+  // rejects malformed "INR 10 20", "10.99 20", "1,2,3" cleanly instead of corrupting numbers!)
+  const m = parseMoney(trimmed);
+  if (m.ok && m.reliable && m.amount !== null) return m.amount;
+  if (/^-\d+(?:\.\d+)?$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n)) return n;
   }
   return trimmed;
 }
@@ -129,8 +134,14 @@ function analyzeSpreadsheetCsv(csvText, { sourceName = 'Uploaded Spreadsheet' } 
   });
 
   // Normalize records preserving DISTINCT price fields (never letting originalPrice overwrite sellingPrice!)
-  const hasCurrencyRupee = text.includes('₹') || /\binr\b/i.test(text);
-  const currency = hasCurrencyRupee ? 'INR' : (text.includes('$') || /\busd\b/i.test(text) ? 'USD' : (text.includes('€') || /\beur\b/i.test(text) ? 'EUR' : (text.includes('£') || /\bgbp\b/i.test(text) ? 'GBP' : 'INR')));
+  // Detect spreadsheet currency across all supported currencies (compound symbols checked before '$')
+  const currency = /₹|\binr\b|\brs\.?\b/i.test(text) ? 'INR'
+    : (/\bau\$|\ba\$|\baud\b/i.test(text) ? 'AUD'
+      : (/\bca\$|\bc\$|\bcad\b/i.test(text) ? 'CAD'
+        : (/\baed\b|\bdhs?\.?\b/i.test(text) ? 'AED'
+          : (/\$|\busd\b/i.test(text) ? 'USD'
+            : (/€|\beur\b/i.test(text) ? 'EUR'
+              : (/£|\bgbp\b/i.test(text) ? 'GBP' : 'INR'))))));
   const { normalizedRows: sampleNorm, fieldLookup } = normalizeSpreadsheetRecords(records.slice(0, 5), mappings, currency);
 
   stages.push({ id: 'preparing', label: 'Preparing your preview', done: true });
