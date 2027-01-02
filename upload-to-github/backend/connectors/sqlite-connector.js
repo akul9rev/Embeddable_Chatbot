@@ -85,6 +85,7 @@ class SqliteConnector extends BaseConnector {
     this.ratingColumn = String(this.settings.ratingColumn || '').trim();
     this.categoryColumn = String(this.settings.categoryColumn || '').trim();
     this.nameColumn = String(this.settings.nameColumn || '').trim();
+    this.aliasColumn = String(this.settings.aliasColumn || '').trim();
     this.searchableColumns = Array.isArray(this.settings.searchableColumns) ? this.settings.searchableColumns.map(String) : [];
     this._db = null;
   }
@@ -94,6 +95,7 @@ class SqliteConnector extends BaseConnector {
       readOnly: true,
       search: true,
       getById: Boolean(this.idColumn),
+      exactMatch: Boolean(this.idColumn || this.nameColumn),
       aggregate: true,
       filteredAggregate: true,
       currencyAware: Boolean(this.currencyColumn),
@@ -265,6 +267,18 @@ class SqliteConnector extends BaseConnector {
       } else {
         where.push(`LOWER(CAST(${qIdent(nameCol)} AS TEXT)) IN (${cleanNames.map(() => 'LOWER(?)').join(', ')})`);
         values.push(...cleanNames);
+      }
+    }
+
+    if (Array.isArray(params.exactAliases) && params.exactAliases.length > 0) {
+      if (!this.aliasColumn) throw new Error('UNSUPPORTED_FILTER: alias column is not configured.');
+      const aliasCol = assertIdent(this.aliasColumn, this.allowedFields, 'aliasColumn');
+      const cleanAliases = params.exactAliases.map(x => String(x || '').trim()).filter(Boolean);
+      if (cleanAliases.length === 0) {
+        where.push('1 = 0');
+      } else {
+        where.push(`LOWER(CAST(${qIdent(aliasCol)} AS TEXT)) IN (${cleanAliases.map(() => 'LOWER(?)').join(', ')})`);
+        values.push(...cleanAliases);
       }
     }
 

@@ -5,7 +5,7 @@
  * both local intelligence and cloud AI tool routing.
  */
 
-const { extractEntities } = require('./entity-extractor');
+const { extractEntities, detectContradictoryConstraints } = require('./entity-extractor');
 const { classifyIntent } = require('./intent-classifier');
 const { extractProductTypeTokens } = require('../connectors/json-connector');
 const { extractAggregateOperation, stripRecognizedFilterSpans } = require('./scope-resolver');
@@ -139,7 +139,7 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     aggregateValuationAmbiguous
   } = extractAggregationIntent(message, entities);
 
-  return {
+  const planBase = {
     intent: classified.intent,
     intentConfidence: classified.confidence,
     language: classified.language,
@@ -187,6 +187,8 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     minStockInclusive: entities.minStockInclusive !== false,
     maxStock: entities.maxStock,
     maxStockInclusive: entities.maxStockInclusive !== false,
+    zeroStockRequested: Boolean(entities.zeroStockRequested),
+    typedConstraints: Array.isArray(entities.typedConstraints) ? entities.typedConstraints : [],
     purchaseQuantity: entities.purchaseQuantity,
     purchaseItems: Array.isArray(entities.purchaseItems) ? entities.purchaseItems : [],
     purchaseOps: Array.isArray(entities.purchaseOps) ? entities.purchaseOps : [],
@@ -207,6 +209,8 @@ function buildQueryPlan(message, prevState = null, options = {}) {
     raw: String(message || '').trim(),
     normalized: entities.normalized
   };
+  planBase.contradiction = detectContradictoryConstraints(planBase);
+  return planBase;
 }
 
 function toConnectorParams(plan) {

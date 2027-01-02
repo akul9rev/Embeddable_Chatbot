@@ -11,6 +11,13 @@
 const { extractProductTypeTokens, getRecordCurrency, getDistinctCurrencies, parsePriceValue } = require('../connectors/json-connector');
 const { parseMoney } = require('./money');
 
+function formatQuantity(value, singular = 'unit', plural = `${singular}s`) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return String(value ?? '');
+  const abs = Math.abs(num);
+  return `${num} ${abs === 1 ? singular : plural}`;
+}
+
 function formatMoney(value, currency = undefined) {
   if (value === null || value === undefined || value === '') return '';
   const explicitCur = currency !== undefined && currency !== null && String(currency).trim() !== ''
@@ -156,7 +163,13 @@ function composeEmptyReply(plan, intentLabel = 'items') {
   } else if (plan.minPrice != null && plan.maxPrice != null) constraints.push(`between ${formatMoney(plan.minPrice, cur)} and ${formatMoney(plan.maxPrice, cur)}`);
   else if (plan.maxPrice != null) constraints.push(`${plan.maxPriceInclusive === false ? 'under' : 'at or below'} ${formatMoney(plan.maxPrice, cur)}`);
   else if (plan.minPrice != null) constraints.push(`${plan.minPriceInclusive === false ? 'above' : 'at or above'} ${formatMoney(plan.minPrice, cur)}`);
-  if (plan.minStock != null) constraints.push(`with at least ${plan.minStock} unit${plan.minStock === 1 ? '' : 's'} in stock`);
+  if (plan.minStock != null && plan.maxStock != null) {
+    constraints.push(plan.minStock === plan.maxStock ? `with stock equal to ${plan.minStock}` : `with stock between ${plan.minStock} and ${plan.maxStock}`);
+  } else if (plan.minStock != null) {
+    constraints.push(`with ${plan.minStockInclusive === false ? 'more than' : 'at least'} ${formatQuantity(plan.minStock, 'unit')} in stock`);
+  } else if (plan.maxStock != null) {
+    constraints.push(`with ${plan.maxStockInclusive === false ? 'fewer than' : 'at most'} ${formatQuantity(plan.maxStock, 'unit')} in stock`);
+  }
   if (plan.availabilityStatus === 'out_of_stock') constraints.push('currently out of stock');
   else if (plan.availabilityStatus === 'preorder') constraints.push('on preorder');
   else if (plan.inStockOnly || plan.availabilityStatus === 'in_stock') constraints.push('currently in stock');
@@ -396,8 +409,10 @@ function composeAggregationReply(agg, options = {}) {
     }
     return `I couldn't find any matching records to calculate the ${opLabel} for **${field}**${scopeSuffix}.${warnings}`;
   }
-  const formattedVal = isMonetary ? formatMoney(agg.value, agg.currency) : String(agg.value);
-  const unitSuffix = !isMonetary && options.unit ? ` ${options.unit}` : '';
+  const formattedVal = isMonetary
+    ? formatMoney(agg.value, agg.currency)
+    : (options.unit ? formatQuantity(agg.value, options.unit === 'units' ? 'unit' : options.unit) : String(agg.value));
+  const unitSuffix = '';
   const heading = op === 'sum_product'
     ? `**${opLabel}**`
     : (scopeSuffix ? `${opLabel} **${field}**` : `${opLabel} for **${field}**`);
@@ -413,6 +428,7 @@ function composeAggregationReply(agg, options = {}) {
 
 module.exports = {
   formatMoney,
+  formatQuantity,
   buildProductCards,
   describeSingleProductNatural,
   composeEmptyReply,

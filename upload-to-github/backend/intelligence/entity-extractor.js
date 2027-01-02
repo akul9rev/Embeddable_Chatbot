@@ -865,9 +865,286 @@ function extractOrdinalRef(text) {
   return null;
 }
 
+/**
+ * Unified typed numerical constraint extractor (v4.9).
+ *
+ * Extracts EXPLICIT field-scoped constraints (`stock`, `inventory`, `units`,
+ * `qty`, `quantity`, `rating`, `discount`) in BOTH field-first AND operator-first
+ * forms BEFORE generic price parsing runs, returning:
+ *   { constraints: [...], maskedText, minStock, maxStock, minStockInclusive, maxStockInclusive,
+ *     minRating, minRatingInclusive, minDiscountPct, zeroStockRequested }
+ */
+function extractTypedFieldConstraints(text) {
+  const original = normalizeText(text);
+  const chars = original.split('');
+  const constraints = [];
+  let minStock = null;
+  let maxStock = null;
+  let minStockInclusive = true;
+  let maxStockInclusive = true;
+  let minRating = null;
+  let minRatingInclusive = true;
+  let minDiscountPct = null;
+  let zeroStockRequested = false;
+
+  const maskRange = (start, end) => {
+    for (let i = Math.max(0, start); i < Math.min(chars.length, end); i += 1) chars[i] = ' ';
+  };
+  const numVal = raw => {
+    const n = Number(String(raw || '').replace(/,/g, ''));
+    return Number.isFinite(n) ? n : null;
+  };
+  const stockFieldRe = '(?:(?<!\\b(?:total|sum|combined|average|avg|mean|minimum|min|maximum|max)\\s+)(?:stock(?:\\s+(?:level|count|quantity|qty))?|inventory(?:\\s+(?:level|count|quantity|qty))?|qty|quantity|units?(?:\\s+in\\s+stock)?))';
+  const nonCurrencyAhead = '(?!\\s*(?:inr|usd|eur|gbp|aud|cad|aed|rs\\.?|₹|\\$|€|£)\\b)';
+
+  // 1) Stock range (field-first): "stock between 1 and 4", "inventory between 100 and 300"
+  const stockRangeFieldFirst = new RegExp(`\\b${stockFieldRe}\\s+(?:is\\s+)?between\\s+${nonCurrencyAhead}(\\d+(?:,\\d{3})*(?:\\.\\d+)?)\\s+(?:and|to|-|–)\\s+${nonCurrencyAhead}(\\d+(?:,\\d{3})*(?:\\.\\d+)?)\\b`, 'gi');
+  let m;
+  while ((m = stockRangeFieldFirst.exec(original)) !== null) {
+    const a = numVal(m[1]);
+    const b = numVal(m[2]);
+    if (a !== null && b !== null) {
+      minStock = Math.min(a, b);
+      maxStock = Math.max(a, b);
+      minStockInclusive = true;
+      maxStockInclusive = true;
+      constraints.push({
+        field: 'stock', op: 'between', min: minStock, max: maxStock, value: null,
+        unit: 'units', currency: null, minInclusive: true, maxInclusive: true,
+        sourceSpan: [m.index, m.index + m[0].length], sourceText: m[0],
+        confidence: 1.0, ambiguous: false
+      });
+      maskRange(m.index, m.index + m[0].length);
+    }
+  }
+
+  // 2) Stock range (operator-first): "between 1 and 4 units in stock"
+  const curMasked1 = chars.join('');
+  const stockRangeOpFirst = /\bbetween\s+(\d+(?:,\d{3})*(?:\.\d+)?)\s+(?:and|to|-|–)\s+(\d+(?:,\d{3})*(?:\.\d+)?)\s+(?:units?|items?|pcs|pieces?)\s+(?:in\s+stock|left|remaining|available)\b/gi;
+  while ((m = stockRangeOpFirst.exec(curMasked1)) !== null) {
+    const a = numVal(m[1]);
+    const b = numVal(m[2]);
+    if (a !== null && b !== null) {
+      minStock = Math.min(a, b);
+      maxStock = Math.max(a, b);
+      minStockInclusive = true;
+      maxStockInclusive = true;
+      constraints.push({
+        field: 'stock', op: 'between', min: minStock, max: maxStock, value: null,
+        unit: 'units', currency: null, minInclusive: true, maxInclusive: true,
+        sourceSpan: [m.index, m.index + m[0].length], sourceText: m[0],
+        confidence: 1.0, ambiguous: false
+      });
+      maskRange(m.index, m.index + m[0].length);
+    }
+  }
+
+  // 3) Field-first stock equality & comparisons: "stock equal to 0", "stock = 0", "stock above 4", "stock greater than 4", "stock below 4"
+  const curMasked2 = chars.join('');
+  const stockFieldComp = new RegExp(`\\b${stockFieldRe}\\s+(?:is\\s+)?(?:(equal\\s+to|equals|==|=|exactly)|(greater\\s+than\\s+or\\s+equal\\s+to|more\\s+than\\s+or\\s+equal\\s+to|at\\s+or\\s+above|at\\s+or\\s+over|at\\s+least|no\\s+less\\s+than|>=)|(less\\s+than\\s+or\\s+equal\\s+to|at\\s+or\\s+below|at\\s+or\\s+under|at\\s+most|no\\s+more\\s+than|<=)|(greater\\s+than|more\\s+than|above|over|>)|(less\\s+than|fewer\\s+than|below|under|<))\\s*${nonCurrencyAhead}(\\d+(?:,\\d{3})*(?:\\.\\d+)?)\\b`, 'gi');
+  while ((m = stockFieldComp.exec(curMasked2)) !== null) {
+    const val = numVal(m[6]);
+    if (val === null) continue;
+    let op = '=';
+    if (m[1]) {
+      minStock = val; maxStock = val; minStockInclusive = true; maxStockInclusive = true; op = '=';
+      if (val === 0) zeroStockRequested = true;
+    } else if (m[2]) {
+      minStock = val; minStockInclusive = true; op = '>=';
+    } else if (m[3]) {
+      maxStock = val; maxStockInclusive = true; op = '<=';
+    } else if (m[4]) {
+      minStock = val; minStockInclusive = false; op = '>';
+    } else if (m[5]) {
+      maxStock = val; maxStockInclusive = false; op = '<';
+    }
+    constraints.push({
+      field: 'stock', op, value: val, min: op.startsWith('>') || op === '=' ? val : null,
+      max: op.startsWith('<') || op === '=' ? val : null,
+      unit: 'units', currency: null,
+      minInclusive: op === '>=' || op === '=', maxInclusive: op === '<=' || op === '=',
+      sourceSpan: [m.index, m.index + m[0].length], sourceText: m[0],
+      confidence: 1.0, ambiguous: false
+    });
+    maskRange(m.index, m.index + m[0].length);
+  }
+
+  // 4) Field-first bare "stock is 0" / "stock 0" (exact zero only, avoids swallowing unrelated trailing words)
+  const curMasked3 = chars.join('');
+  const stockEqBare = new RegExp(`\\b${stockFieldRe}\\s+(?:is\\s+|of\\s+)?(0)\\b`, 'gi');
+  while ((m = stockEqBare.exec(curMasked3)) !== null) {
+    minStock = 0; maxStock = 0; minStockInclusive = true; maxStockInclusive = true; zeroStockRequested = true;
+    constraints.push({
+      field: 'stock', op: '=', value: 0, min: 0, max: 0,
+      unit: 'units', currency: null, minInclusive: true, maxInclusive: true,
+      sourceSpan: [m.index, m.index + m[0].length], sourceText: m[0],
+      confidence: 1.0, ambiguous: false
+    });
+    maskRange(m.index, m.index + m[0].length);
+  }
+
+  // 5) "no stock" / "zero stock" (explicit zero/unavailable stock state)
+  const curMasked4 = chars.join('');
+  const noStockRe = /\b(?:no|zero)\s+stock\b/gi;
+  while ((m = noStockRe.exec(curMasked4)) !== null) {
+    zeroStockRequested = true;
+    constraints.push({
+      field: 'stock', op: '<=', value: 0, min: null, max: 0,
+      unit: 'units', currency: null, minInclusive: true, maxInclusive: true,
+      sourceSpan: [m.index, m.index + m[0].length], sourceText: m[0],
+      confidence: 1.0, ambiguous: false
+    });
+    maskRange(m.index, m.index + m[0].length);
+  }
+
+  // 6) Operator-first stock constraints ("at least 4 units in stock", "fewer than 5 units left", "4+ units in stock")
+  const curMasked5 = chars.join('');
+  const stockNoun = '(?:units?|items?|pcs|pieces?)';
+  const stockState = '(?:left|remaining|in\\s+stock|available)';
+  const opFirstMinRe = new RegExp(`(?:(more\\s+than|over|greater\\s+than|above|>)|(at\\s+least|at\\s+or\\s+above|at\\s+or\\s+over|more\\s+than\\s+or\\s+equal\\s+to|greater\\s+than\\s+or\\s+equal\\s+to|no\\s+less\\s+than|not\\s+less\\s+than|min(?:imum)?|>=))\\s*(\\d+(?:,\\d{3})*)\\s*(?:${stockNoun}(?:\\s+${stockState})?|${stockState})\\b|\\b(\\d+(?:,\\d{3})*)\\+\\s*(?:${stockNoun}\\s*)?${stockState}\\b|\\b(\\d+(?:,\\d{3})*)\\s+or\\s+(?:more|higher|above|over)\\s+${stockNoun}(?:\\s+${stockState})?\\b`, 'gi');
+  while ((m = opFirstMinRe.exec(curMasked5)) !== null) {
+    const val = numVal(m[3] || m[4] || m[5]);
+    if (val === null) continue;
+    const inclusive = !m[1];
+    minStock = val; minStockInclusive = inclusive;
+    constraints.push({
+      field: 'stock', op: inclusive ? '>=' : '>', value: val, min: val, max: null,
+      unit: 'units', currency: null, minInclusive: inclusive, maxInclusive: true,
+      sourceSpan: [m.index, m.index + m[0].length], sourceText: m[0],
+      confidence: 1.0, ambiguous: false
+    });
+    maskRange(m.index, m.index + m[0].length);
+  }
+
+  const curMasked6 = chars.join('');
+  const opFirstMaxRe = new RegExp(`(?:(fewer\\s+than|less\\s+than|under|below|<)|(at\\s+most|at\\s+or\\s+below|at\\s+or\\s+under|less\\s+than\\s+or\\s+equal\\s+to|no\\s+more\\s+than|not\\s+more\\s+than|max(?:imum)?|up\\s+to|<=))\\s*(\\d+(?:,\\d{3})*)\\s*(?:${stockNoun}(?:\\s+${stockState})?|${stockState})\\b|\\b(\\d+(?:,\\d{3})*)\\s+or\\s+(?:fewer|less|lower|below|under)\\s+${stockNoun}(?:\\s+${stockState})?\\b`, 'gi');
+  while ((m = opFirstMaxRe.exec(curMasked6)) !== null) {
+    const val = numVal(m[3] || m[4]);
+    if (val === null) continue;
+    const inclusive = !m[1];
+    maxStock = val; maxStockInclusive = inclusive;
+    constraints.push({
+      field: 'stock', op: inclusive ? '<=' : '<', value: val, min: null, max: val,
+      unit: 'units', currency: null, minInclusive: true, maxInclusive: inclusive,
+      sourceSpan: [m.index, m.index + m[0].length], sourceText: m[0],
+      confidence: 1.0, ambiguous: false
+    });
+    maskRange(m.index, m.index + m[0].length);
+  }
+
+  // 7) Rating constraints ("above 4 stars", "rating >= 4.5")
+  const curMasked7 = chars.join('');
+  const ratingRe = /\b(?:(above|over|more\s+than|greater\s+than)|(at\s+least|min(?:imum)?))?\s*(\d(?:\.\d)?)\s*\+?\s*(?:stars?|rating|\/5)\b|\brating\s*(above|over|>=?|>)\s*(\d(?:\.\d)?)\b/gi;
+  while ((m = ratingRe.exec(curMasked7)) !== null) {
+    const val = Number(m[3] || m[5]);
+    if (Number.isFinite(val) && val <= 5) {
+      const inclusive = !m[1] && m[4] !== '>' && m[4] !== 'above' && m[4] !== 'over';
+      minRating = val; minRatingInclusive = inclusive;
+      constraints.push({
+        field: 'rating', op: inclusive ? '>=' : '>', value: val, min: val, max: null,
+        unit: 'stars', currency: null, minInclusive: inclusive, maxInclusive: true,
+        sourceSpan: [m.index, m.index + m[0].length], sourceText: m[0],
+        confidence: 1.0, ambiguous: false
+      });
+      maskRange(m.index, m.index + m[0].length);
+    }
+  }
+
+  // 8) Discount constraints ("20% discount", "at least 20% off")
+  const curMasked8 = chars.join('');
+  const discRe = /\b(\d{1,2})\s*%\s*(?:off|discount)\b/gi;
+  while ((m = discRe.exec(curMasked8)) !== null) {
+    const val = Number(m[1]);
+    minDiscountPct = val;
+    constraints.push({
+      field: 'discount', op: '>=', value: val, min: val, max: null,
+      unit: '%', currency: null, minInclusive: true, maxInclusive: true,
+      sourceSpan: [m.index, m.index + m[0].length], sourceText: m[0],
+      confidence: 1.0, ambiguous: false
+    });
+    maskRange(m.index, m.index + m[0].length);
+  }
+
+  return {
+    constraints,
+    maskedText: chars.join(''),
+    minStock,
+    maxStock,
+    minStockInclusive,
+    maxStockInclusive,
+    minRating,
+    minRatingInclusive,
+    minDiscountPct,
+    zeroStockRequested
+  };
+}
+
+/**
+ * Detects contradictory constraints BEFORE database execution so queries like
+ * "Products under INR 300 and over INR 500" return a clear, friendly clarification
+ * instead of silently running an impossible SQL predicate or mislabeling the range.
+ */
+function detectContradictoryConstraints(plan = {}) {
+  const cur = plan.currency || 'INR';
+  if (plan.minPrice != null && plan.maxPrice != null) {
+    if (plan.minPrice > plan.maxPrice) {
+      return {
+        contradictory: true,
+        field: 'price',
+        message: `Those price filters contradict each other: a product can't be ${plan.maxPriceInclusive === false ? 'under' : 'at or below'} **${plan.maxPrice}** and ${plan.minPriceInclusive === false ? 'over' : 'at or above'} **${plan.minPrice}** (${cur}) at the same time. Did you mean products under ${cur} ${plan.maxPrice} **or** over ${cur} ${plan.minPrice}, or priced between ${cur} ${plan.maxPrice} and ${cur} ${plan.minPrice}?`
+      };
+    }
+    if (plan.minPrice === plan.maxPrice && (!plan.minPriceInclusive || !plan.maxPriceInclusive)) {
+      return {
+        contradictory: true,
+        field: 'price',
+        message: `Those price filters contradict each other: a product can't be strictly above and below **${cur} ${plan.minPrice}** at the same time.`
+      };
+    }
+  }
+  if (plan.minStock != null && plan.maxStock != null) {
+    if (plan.minStock > plan.maxStock) {
+      return {
+        contradictory: true,
+        field: 'stock',
+        message: `Those stock filters contradict each other: a product can't have ${plan.maxStockInclusive === false ? 'fewer than' : 'at most'} **${plan.maxStock}** units and ${plan.minStockInclusive === false ? 'more than' : 'at least'} **${plan.minStock}** units at the same time.`
+      };
+    }
+    if (plan.minStock === plan.maxStock && (!plan.minStockInclusive || !plan.maxStockInclusive)) {
+      return {
+        contradictory: true,
+        field: 'stock',
+        message: `Those stock filters contradict each other: stock can't be both strictly above and below **${plan.minStock}**.`
+      };
+    }
+  }
+  if (plan.availabilityStatus === 'in_stock' && plan.maxStock != null) {
+    if (plan.maxStock < 0 || (plan.maxStock === 0 && plan.maxStockInclusive !== false) || (plan.maxStock <= 1 && plan.maxStockInclusive === false)) {
+      return {
+        contradictory: true,
+        field: 'stock',
+        message: 'Those availability filters contradict each other: a product can\'t be both **in stock** and have **0 units** available.'
+      };
+    }
+  }
+  if (plan.availabilityStatus === 'out_of_stock' && plan.minStock != null) {
+    if (plan.minStock > 0 || (plan.minStock === 0 && plan.minStockInclusive === false)) {
+      return {
+        contradictory: true,
+        field: 'stock',
+        message: 'Those availability filters contradict each other: a product can\'t be both **out of stock** and have positive units in stock.'
+      };
+    }
+  }
+  return null;
+}
+
 function extractEntities(text) {
   const normalized = normalizeText(text);
-  const price = extractPriceBounds(normalized);
+  // Extract explicit field-scoped numeric constraints FIRST (stock, inventory, units, rating, discount)
+  // and mask their spans so generic price parsing can NEVER hijack stock quantities!
+  const fieldConstraints = extractTypedFieldConstraints(normalized);
+  const price = extractPriceBounds(fieldConstraints.maskedText);
   const typed = extractTypedNumericAttributes(normalized);
   const sort = extractSortAndLimit(normalized);
   const asksBattery = /\b(best\s+battery|longest\s+battery|battery\s+life)\b/i.test(normalized);
@@ -875,10 +1152,48 @@ function extractEntities(text) {
   const asksComparative = /\b(?:is|are)\s+.+?\s+(?:more\s+expensive|pricier|costlier|cheaper|less\s+expensive)\s+than\s+.+/i.test(normalized)
     || /\bwhich\s+(?:is|costs)\s+(?:cheaper|less|more|pricier|more\s+expensive)[,:]?\s+.+\s+or\s+.+/i.test(normalized)
     || /\bprice\s+difference\s+between\s+.+\s+and\s+.+/i.test(normalized);
+
+  // Merge unified price constraint entries for full structured representation
+  const typedConstraints = [...fieldConstraints.constraints];
+  if (price.minPrice != null && price.maxPrice != null) {
+    typedConstraints.push({
+      field: 'price', op: 'between', min: price.minPrice, max: price.maxPrice, value: null,
+      unit: null, currency: price.currencyExplicit ? price.currency : null,
+      minInclusive: price.minPriceInclusive, maxInclusive: price.maxPriceInclusive,
+      sourceSpan: null, sourceText: '', confidence: 0.95, ambiguous: false
+    });
+  } else {
+    if (price.minPrice != null) {
+      typedConstraints.push({
+        field: 'price', op: price.minPriceInclusive ? '>=' : '>', value: price.minPrice, min: price.minPrice, max: null,
+        unit: null, currency: price.currencyExplicit ? price.currency : null,
+        minInclusive: price.minPriceInclusive, maxInclusive: true,
+        sourceSpan: null, sourceText: '', confidence: 0.95, ambiguous: false
+      });
+    }
+    if (price.maxPrice != null) {
+      typedConstraints.push({
+        field: 'price', op: price.maxPriceInclusive ? '<=' : '<', value: price.maxPrice, min: null, max: price.maxPrice,
+        unit: null, currency: price.currencyExplicit ? price.currency : null,
+        minInclusive: true, maxInclusive: price.maxPriceInclusive,
+        sourceSpan: null, sourceText: '', confidence: 0.95, ambiguous: false
+      });
+    }
+  }
+
   return {
     normalized,
     ...price,
     ...typed,
+    minStock: fieldConstraints.minStock != null ? fieldConstraints.minStock : typed.minStock,
+    minStockInclusive: fieldConstraints.minStock != null ? fieldConstraints.minStockInclusive : typed.minStockInclusive,
+    maxStock: fieldConstraints.maxStock != null ? fieldConstraints.maxStock : typed.maxStock,
+    maxStockInclusive: fieldConstraints.maxStock != null ? fieldConstraints.maxStockInclusive : typed.maxStockInclusive,
+    minRating: fieldConstraints.minRating != null ? fieldConstraints.minRating : typed.minRating,
+    minRatingInclusive: fieldConstraints.minRating != null ? fieldConstraints.minRatingInclusive : typed.minRatingInclusive,
+    minDiscountPct: fieldConstraints.minDiscountPct != null ? fieldConstraints.minDiscountPct : typed.minDiscountPct,
+    zeroStockRequested: fieldConstraints.zeroStockRequested,
+    typedConstraints,
     requestedCurrency: extractRequestedDisplayCurrency(normalized),
     dietary: extractDietary(normalized),
     category: extractCategory(normalized),
@@ -906,10 +1221,11 @@ function extractEntities(text) {
       || /\b(?:in\s+stock\s+only|only\s+in\s+stock|only\s+available|available\s+only|available\s+products?\s+only|available\s+now|currently\s+available|ready\s+to\s+ship|exclude\s+sold\s+out|sirf\s+available|cheapest\s+in\s+stock|most\s+expensive\s+in\s+stock|show\s+(?:me\s+)?(?:only\s+)?(?:in\s+stock|available))\b/i.test(normalized)
       || (/\b(?:in\s+stock|available)\s+(?:jackets?|coats?|tees?|trousers?|knits?|bags?|shoes?|items?|products?|lamps?|dishes?|books?|desks?|chairs?|monitors?|laptops?)\b/i.test(normalized) && !/^(?:is|are)\s+/i.test(normalized))
       || (/\b(?:show|find|list|get)\b.+\b(?:in\s+stock|available)\b/i.test(normalized) && !/\b(?:includ(?:e|ing)|even|also\s+show)\s+(?:the\s+)?(?:out\s+of\s+stock|sold\s+out|unavailable)\b/i.test(normalized)),
-    asksOutOfStockOnly: (!negatedOutOfStock
-      && /\b(?:out\s+of\s+stock|sold\s+out|unavailable|zero\s+stock|not\s+in\s+stock|not\s+available|stock\s+khatam)\b/i.test(normalized)
-      && !/^(?:is|are)\s+/i.test(normalized)
-      && !/\b(?:includ(?:e|ing)|even|also\s+show|with)\s+(?:the\s+)?(?:out\s+of\s+stock|sold\s+out|unavailable)\b/i.test(normalized)),
+    asksOutOfStockOnly: fieldConstraints.zeroStockRequested
+      || (!negatedOutOfStock
+        && /\b(?:out\s+of\s+stock|sold\s+out|unavailable|zero\s+stock|no\s+stock|not\s+in\s+stock|not\s+available|stock\s+khatam)\b/i.test(normalized)
+        && !/^(?:is|are)\s+/i.test(normalized)
+        && !/\b(?:includ(?:e|ing)|even|also\s+show)\s+(?:the\s+)?(?:out\s+of\s+stock|sold\s+out|unavailable)\b/i.test(normalized)),
     asksPreorderOnly: /\bpre[- ]?order(?:able|s)?\b/i.test(normalized) && !/^(?:is|are)\s+/i.test(normalized),
     asksStock: /\b(in\s+stock|out\s+of\s+stock|sold\s+out|stock|inventory|available|availability|stock\s+mein|milega|mil\s+jayega|उपलब्ध)\b/i.test(normalized),
     asksPrice: /\b(how\s+much|price|cost|pricing|rate|kitn[aei]\s+ka|kya\s+price|daam|kimat|कीमत|कितने)\b/i.test(normalized),
@@ -929,6 +1245,8 @@ module.exports = {
   parseQuantityToken,
   extractPurchaseItems,
   extractQuotationOps,
+  extractTypedFieldConstraints,
+  detectContradictoryConstraints,
   extractTypedNumericAttributes,
   extractDisjointPriceExpr,
   extractPriceBounds,

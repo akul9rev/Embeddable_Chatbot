@@ -33,6 +33,7 @@ const { resolveAuthoritativeSources } = require('../understanding/source-priorit
 const { queryRelationalCatalog } = require('../understanding/relationship-resolver');
 const {
   formatMoney,
+  formatQuantity,
   composeRecordsReply,
   composeCountReply,
   composeAttributeCheckReply,
@@ -860,6 +861,24 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         quotationCleared: isClearQuotePhrase,
         lastRecords: []
       }
+    };
+  }
+
+  // Handle contradictory filters BEFORE any database execution
+  // (e.g. "Products under INR 300 and over INR 500" -> friendly clarification!)
+  if (plan.contradiction && plan.contradiction.contradictory) {
+    return {
+      handled: true,
+      answer: plan.contradiction.message,
+      cards: [],
+      toolUsed: 'constraint_validator',
+      records: [],
+      sources: [],
+      interpretationState: 'unsupported_constraint',
+      scopeStatus: 'clarification',
+      contradiction: plan.contradiction,
+      matched: true,
+      intent: 'clarification'
     };
   }
 
@@ -1819,6 +1838,24 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
 
       // STEP 2: Extract ALL typed attributes & constraints strictly on ENTITY-MASKED text!
       const maskedPlan = buildQueryPlan(entityRes.maskedText, prevState);
+      if (maskedPlan.contradiction && maskedPlan.contradiction.contradictory) {
+        return {
+          handled: true,
+          answer: maskedPlan.contradiction.message,
+          cards: [],
+          toolUsed: aggConn.id,
+          records: [],
+          sources: [{ label: aggConn.name, type: aggConn.type }],
+          interpretationState: 'unsupported_constraint',
+          scopeStatus: 'clarification',
+          resolvedEntities,
+          unresolvedText: '',
+          appliedFilters: {},
+          contradiction: maskedPlan.contradiction,
+          matched: true,
+          intent: 'clarification'
+        };
+      }
       const baseParams = toConnectorParams(maskedPlan);
       delete baseParams.query;
       delete baseParams.sku;
@@ -2047,13 +2084,19 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
           ensurePrefix();
           parts.push(`${aggParams.minPriceInclusive === false ? 'over' : 'at or above'} ${formatMoney(aggParams.minPrice, curCode)}`);
         }
-        if (aggParams.minStock != null) {
+        if (aggParams.minStock != null && aggParams.maxStock != null) {
           ensurePrefix();
-          parts.push(`with ${aggParams.minStockInclusive === false ? 'more than' : 'at least'} ${aggParams.minStock} units in stock`);
-        }
-        if (aggParams.maxStock != null) {
+          if (aggParams.minStock === aggParams.maxStock) {
+            parts.push(`with stock equal to ${aggParams.minStock}`);
+          } else {
+            parts.push(`with stock between ${aggParams.minStock} and ${aggParams.maxStock}`);
+          }
+        } else if (aggParams.minStock != null) {
           ensurePrefix();
-          parts.push(`with ${aggParams.maxStockInclusive === false ? 'fewer than' : 'at most'} ${aggParams.maxStock} units in stock`);
+          parts.push(`with ${aggParams.minStockInclusive === false ? 'more than' : 'at least'} ${formatQuantity(aggParams.minStock, 'unit')} in stock`);
+        } else if (aggParams.maxStock != null) {
+          ensurePrefix();
+          parts.push(`with ${aggParams.maxStockInclusive === false ? 'fewer than' : 'at most'} ${formatQuantity(aggParams.maxStock, 'unit')} in stock`);
         }
         return parts.join(' ').trim();
       };

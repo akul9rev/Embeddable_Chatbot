@@ -161,7 +161,8 @@ function extractAggregateOperation(rawText, entities = {}) {
   }
 
   // Operation + optional single adjective modifier + target field ANYWHERE in sentence
-  const opFieldRe = /\b(?:(total|sum|combined|average|avg|mean|minimum|min|maximum|max)\s+(?:of\s+)?(?:(?:selling|product|item|unit|available|in[- ]stock|out[- ]of[- ]stock|unavailable|current)\s+)?(total_units|prices?|costs?|inventory|stocks?|qty|quantity|units?|pieces?|ratings?|stars?)|(how\s+many)\s+(units?|total_units|pieces?|stock)\s+(?:do\s+you\s+have\s+)?in\s+total)\b/i;
+  // Also supports "How many units of Bolt Pack in total" (field & "in total" separated by entity!)
+  const opFieldRe = /\b(?:(total|sum|combined|average|avg|mean|minimum|min|maximum|max)\s+(?:of\s+)?(?:(?:selling|product|item|unit|available|in[- ]stock|out[- ]of[- ]stock|unavailable|current)\s+)?(total_units|prices?|costs?|inventory|stocks?|qty|quantity|units?|pieces?|ratings?|stars?)|(how\s+many)\s+(units?|total_units|pieces?|stock)(?:\s+(?:of|for)\s+[^?.!]+?)?\s+in\s+total)\b/i;
   const m = s.match(opFieldRe);
   if (!m) return empty;
 
@@ -239,6 +240,18 @@ function buildCandidateQueries(normalizedText) {
   }
 
   for (const seg of rawSegments) {
+    // Also preserve the leading-stripped-only phrase so literal product names ending in
+    // words like "Item", "Product", "Unit", or "Stock" (e.g. "One Unit Item") match EXACTLY!
+    const leadStripped = seg.replace(/^(?:what(?:'s|\s+is|\s+are)|calculate|compute|show(?:\s+me)?|give(?:\s+me)?|tell(?:\s+me)?|find|get|check|do\s+you\s+have|the|a|an|total|sum|combined|average|avg|mean|minimum|min|maximum|max|selling|product|retail|acquisition|inventory|value|stock|stocks|price|prices|cost|costs|rating|ratings|units?|qty|quantity|of|for|in|by|on|at|sku|id|code)\s+/i, '').trim();
+    if (leadStripped && leadStripped !== seg) {
+      let ls = seg;
+      let prevLs = '';
+      while (ls !== prevLs) {
+        prevLs = ls;
+        ls = ls.replace(/^(?:what(?:'s|\s+is|\s+are)|calculate|compute|show(?:\s+me)?|give(?:\s+me)?|tell(?:\s+me)?|find|get|check|do\s+you\s+have|the|a|an|total|sum|combined|average|avg|mean|minimum|min|maximum|max|selling|product|retail|acquisition|inventory|value|stock|stocks|price|prices|cost|costs|rating|ratings|units?|qty|quantity|of|for|in|by|on|at|sku|id|code)\s+/i, '').trim();
+      }
+      if (ls) pushPhrase(ls);
+    }
     const trimmed = trimWrappers(seg);
     // 1) Intact phrase FIRST (preserves "Salt and Pepper", "Bolt Pack XL", "Steel Bolt Pack")
     if (trimmed) {
@@ -298,8 +311,15 @@ function findExactSpans(textLow, candidateLow) {
 }
 
 /**
- * Resolves longest valid non-overlapping catalogue entity spans across the FULL
- * normalized question using bounded connector queries (NO full-table loads!).
+ * Resolves catalogue entities using a strict scalability-safe hierarchy (v4.9):
+ *   1. Exact authorized SKU lookup (`LOWER(idCol) = LOWER(?)`)
+ *   2. Exact normalized full-name lookup (`LOWER(nameCol) IN (...)`) — complete
+ *      authorized dataset, independent of approximate LIKE pagination!
+ *   3. Exact duplicate-name detection (per-name exact check when needed so
+ *      `totalMatched >= 2` can NEVER be hidden by `LIMIT 25` truncation!)
+ *   4. Optional alias lookup (when `conn.aliasColumn` is configured)
+ *   5. Bounded approximate search ONLY as fallback when no exact match succeeded
+ *   6. Clarification / honest refusal when unresolved or ambiguous
  */
 async function resolveEntitiesAcrossQuestion(normalizedText, conn, context = {}) {
   const text = String(normalizedText || '');
@@ -319,6 +339,7 @@ async function resolveEntitiesAcrossQuestion(normalizedText, conn, context = {})
 
   const candidateRows = [];
   const seenRowKeys = new Set();
+  const exactTotalByName = new Map();
   const addRow = row => {
     if (!row || typeof row !== 'object') return;
     const idVal = getId(row);
@@ -340,7 +361,7 @@ async function resolveEntitiesAcrossQuestion(normalizedText, conn, context = {})
     }
     for (const r of catIdx.findCandidatesForText(text)) addRow(r);
   } else {
-    // Bounded remote/SQLite lookup — zero full-table loads!
+    // STAGE 1: Exact authorized SKU lookup across FULL dataset
     for (const sk of skuTokens) {
       if (!conn.idColumn) break;
       try {
@@ -354,25 +375,100 @@ async function resolveEntitiesAcrossQuestion(normalizedText, conn, context = {})
       }
     }
 
-    const queried = new Set();
-    for (const phrase of phrases) {
-      const pLow = phrase.toLowerCase();
-      if (queried.has(pLow)) continue;
-      queried.add(pLow);
-      try {
-        let res = await conn.query({ query: phrase, limit: 25 }, context);
-        if (res && !res.ok) return { error: res.error || 'lookup_failed' };
-        if ((!res?.records || res.records.length === 0)) {
-          const sing = phrase.replace(/\S+$/, w => singularize(w));
-          if (sing && sing.toLowerCase() !== pLow && !queried.has(sing.toLowerCase())) {
-            queried.add(sing.toLowerCase());
-            const retry = await conn.query({ query: sing, limit: 25 }, context);
-            if (retry && retry.ok) res = retry;
-          }
+    // STAGE 2: Exact normalized FULL-NAME lookup (batch `WHERE LOWER(name) IN (...)` — ZERO LIKE truncation!)
+    const exactNameCandidates = [];
+    const exactSeen = new Set();
+    for (const p of phrases) {
+      for (const variant of [p, p.replace(/\S+$/, w => singularize(w))]) {
+        const vClean = String(variant || '').trim();
+        const vLow = vClean.toLowerCase();
+        if (vClean.length >= 2 && !exactSeen.has(vLow)) {
+          exactSeen.add(vLow);
+          exactNameCandidates.push(vClean);
         }
-        for (const r of res?.records || []) addRow(r);
+      }
+    }
+
+    let exactNameMatchedAny = false;
+    let exactLookupSupported = Boolean(conn.nameColumn);
+    if (exactLookupSupported && exactNameCandidates.length > 0) {
+      try {
+        const batchRes = await conn.query({ exactNames: exactNameCandidates.slice(0, 24), limit: 25 }, context);
+        if (batchRes && !batchRes.ok) return { error: batchRes.error || 'lookup_failed' };
+        const matchedNameSet = new Set();
+        for (const r of batchRes?.records || []) {
+          addRow(r);
+          const nm = getName(r);
+          if (nm) matchedNameSet.add(nm.toLowerCase());
+        }
+        exactNameMatchedAny = matchedNameSet.size > 0;
+
+        // STAGE 3: Truncation-proof duplicate-name detection!
+        // Always confirm exact totalMatched per matched name when the batch could be truncated
+        // OR when multiple candidates share the same exact batch query!
+        if (exactNameMatchedAny && (batchRes.totalMatched > (batchRes.records?.length || 0) || matchedNameSet.size > 1)) {
+          for (const nLow of matchedNameSet) {
+            const perNameRes = await conn.query({ exactNames: [nLow], limit: 5 }, context);
+            if (perNameRes && perNameRes.ok) {
+              for (const r of perNameRes.records || []) addRow(r);
+              exactTotalByName.set(nLow, Number(perNameRes.totalMatched ?? perNameRes.records?.length ?? 0));
+            }
+          }
+        } else if (exactNameMatchedAny && matchedNameSet.size === 1) {
+          const onlyName = [...matchedNameSet][0];
+          exactTotalByName.set(onlyName, Number(batchRes.totalMatched ?? batchRes.records?.length ?? 0));
+        }
       } catch (err) {
-        return { error: err?.message || 'lookup_failed' };
+        if (err && (err.code === 'UNSUPPORTED_FILTER' || String(err.message || '').startsWith('UNSUPPORTED_FILTER:'))) {
+          exactLookupSupported = false;
+        } else {
+          return { error: err?.message || 'lookup_failed' };
+        }
+      }
+    }
+
+    // STAGE 4: Optional exact alias lookup (when configured on the connector)
+    if (conn.aliasColumn && exactNameCandidates.length > 0) {
+      try {
+        const aliasRes = await conn.query({ exactAliases: exactNameCandidates.slice(0, 24), limit: 10 }, context);
+        if (aliasRes && aliasRes.ok) {
+          for (const r of aliasRes.records || []) addRow(r);
+        }
+      } catch (err) {
+        if (!err || (err.code !== 'UNSUPPORTED_FILTER' && !String(err.message || '').startsWith('UNSUPPORTED_FILTER:'))) {
+          return { error: err?.message || 'lookup_failed' };
+        }
+      }
+    }
+
+    // STAGE 5: Bounded approximate candidate search ONLY when exact SKU/name lookups
+    // found NO exact match (avoids wasteful LIKE scans on 100k-row tables and NEVER
+    // shadows exact matches!)
+    const hasExactSkuMatch = candidateRows.some(r => {
+      const idVal = getId(r);
+      return idVal !== null && idVal !== undefined && skuTokens.some(s => s.toLowerCase() === String(idVal).trim().toLowerCase());
+    });
+    if (!exactNameMatchedAny && !hasExactSkuMatch && !exactLookupSupported) {
+      const queried = new Set();
+      for (const phrase of phrases) {
+        const pLow = phrase.toLowerCase();
+        if (queried.has(pLow)) continue;
+        queried.add(pLow);
+        try {
+          let res = await conn.query({ query: phrase, limit: 25 }, context);
+          if (res && !res.ok) return { error: res.error || 'lookup_failed' };
+          if (!res?.records || res.records.length === 0) {
+            const sing = phrase.replace(/\S+$/, w => singularize(w));
+            if (sing && sing.toLowerCase() !== pLow && !queried.has(sing.toLowerCase())) {
+              queried.add(sing.toLowerCase());
+              const retry = await conn.query({ query: sing, limit: 25 }, context);
+              if (retry && retry.ok) res = retry;
+            }
+          }
+          for (const r of res?.records || []) addRow(r);
+        } catch (err) {
+          return { error: err?.message || 'lookup_failed' };
+        }
       }
     }
   }
@@ -427,7 +523,6 @@ async function resolveEntitiesAcrossQuestion(normalizedText, conn, context = {})
     const spans = findExactSpans(textLow, entry.matchLow);
     for (const [s, e] of spans) {
       if (isOccupied(s, e)) continue;
-      // Avoid matching a pure number immediately preceded by currency/filter comparator
       if (/^\d+$/.test(entry.matchLow)) {
         const before = textLow.slice(Math.max(0, s - 16), s);
         if (/(?:₹|\$|€|£|inr|usd|eur|gbp|under|below|above|over|between|at\s+least|at\s+most|more\s+than|less\s+than)\s*$/i.test(before)) continue;
@@ -444,18 +539,18 @@ async function resolveEntitiesAcrossQuestion(normalizedText, conn, context = {})
       spans = findExactSpans(textLow, `${nLow}s`);
     }
     if (!spans.length) {
-      // Singularized query word matching singular catalog entry or vice-versa (e.g. "Bolt Packs" -> "Bolt Pack")
       const nSing = nLow.replace(/\S+$/, w => singularize(w));
       if (nSing !== nLow) spans = findExactSpans(textLow, nSing);
     }
+    const exactTotal = exactTotalByName.has(nLow) ? exactTotalByName.get(nLow) : rowsForName.length;
     for (const [s, e] of spans) {
       if (isOccupied(s, e)) continue;
-      if (rowsForName.length > 1) {
-        // Distinct SKUs share the exact same display name -> genuine ambiguity!
+      if (rowsForName.length > 1 || exactTotal > 1) {
         matchedSpans.push([s, e]);
         occupied.push([s, e]);
         ambiguousGroups.push({
           phrase: text.slice(s, e).trim(),
+          totalMatches: Math.max(rowsForName.length, exactTotal),
           candidates: rowsForName.map(r => ({
             id: getId(r) !== null && getId(r) !== undefined ? String(getId(r)) : null,
             name: getName(r),
@@ -468,7 +563,6 @@ async function resolveEntitiesAcrossQuestion(normalizedText, conn, context = {})
     }
   }
 
-  // Sort resolved entities in the order they appear or by name for determinism
   return {
     resolved,
     ambiguousGroups,
@@ -484,6 +578,14 @@ async function resolveEntitiesAcrossQuestion(normalizedText, conn, context = {})
  */
 function stripRecognizedFilterSpans(maskedText) {
   let out = String(maskedText || '');
+  // Field-first stock/inventory/qty ranges and comparisons ("stock between 1 and 4", "stock above 4", "stock equal to 0")
+  // Never swallow aggregate-head "Total stock under 300" (that's a price filter!).
+  out = out.replace(/\b(?:with\s+)?(?:(?<!\b(?:total|sum|combined|average|avg|mean|minimum|min|maximum|max)\s+)(?:stock(?:\s+(?:level|count|quantity|qty))?|inventory(?:\s+(?:level|count|quantity|qty))?|qty|quantity|units?(?:\s+in\s+stock)?))\s+(?:is\s+)?between\s+(?!\s*(?:inr|usd|eur|gbp|aud|cad|aed|rs\.?|₹|\$|€|£)\b)\d+(?:,\d{3})*(?:\.\d+)?\s+(?:and|to|-|–)\s+\d+(?:,\d{3})*(?:\.\d+)?\b/gi, ' ');
+  out = out.replace(/\b(?:with\s+)?(?:(?<!\b(?:total|sum|combined|average|avg|mean|minimum|min|maximum|max)\s+)(?:stock(?:\s+(?:level|count|quantity|qty))?|inventory(?:\s+(?:level|count|quantity|qty))?|qty|quantity|units?(?:\s+in\s+stock)?))\s+(?:is\s+)?(?:equal\s+to|equals|==|=|exactly|greater\s+than\s+or\s+equal\s+to|more\s+than\s+or\s+equal\s+to|less\s+than\s+or\s+equal\s+to|at\s+or\s+above|at\s+or\s+over|at\s+or\s+below|at\s+or\s+under|at\s+least|at\s+most|no\s+more\s+than|no\s+less\s+than|greater\s+than|more\s+than|less\s+than|fewer\s+than|above|over|below|under|>=|<=|>|<)\s*(?!\s*(?:inr|usd|eur|gbp|aud|cad|aed|rs\.?|₹|\$|€|£)\b)\d+(?:,\d{3})*(?:\.\d+)?\b/gi, ' ');
+  out = out.replace(/\b(?:with\s+)?(?:stock(?:\s+(?:level|count|quantity|qty))?|inventory(?:\s+(?:level|count|quantity|qty))?)\s+(?:is\s+|of\s+)?0\b/gi, ' ');
+  out = out.replace(/\b(?:with\s+)?(?:no|zero)\s+stock\b/gi, ' ');
+  // Operator-first stock range ("between 1 and 4 units in stock")
+  out = out.replace(/\b(?:with\s+)?between\s+\d+(?:,\d{3})*(?:\.\d+)?\s+(?:and|to|-|–)\s+\d+(?:,\d{3})*(?:\.\d+)?\s+(?:units?|items?|pcs|pieces?)\s+(?:in\s+stock|left|remaining|available)\b/gi, ' ');
   // Price between / range spans
   out = out.replace(/\b(?:priced?\s+)?between\s+(?:₹|rs\.?|\$|€|£|inr|usd|eur|gbp|aud|cad|aed)?\s*\d+(?:,\d{3})*(?:\.\d+)?k?\s+(?:and|to|-|–)\s+(?:₹|rs\.?|\$|€|£|inr|usd|eur|gbp|aud|cad|aed)?\s*\d+(?:,\d{3})*(?:\.\d+)?k?\b/gi, ' ');
   // Stock quantity constraints
