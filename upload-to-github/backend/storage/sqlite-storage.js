@@ -24,6 +24,17 @@ const {
   sanitizeConfigId,
   isValidConfigId
 } = require('../config-store');
+const {
+  diffConfigRecords,
+  configContentEqual,
+  leadEqual,
+  feedbackEqual,
+  conversationEqual,
+  unansweredEqual,
+  connectorEqual,
+  profileEqual,
+  assignAnalyticsEventKeys
+} = require('./record-identity');
 
 function loadNodeSqlite() {
   try {
@@ -141,6 +152,7 @@ const MIGRATIONS = [
 
       CREATE TABLE IF NOT EXISTS ec_analytics_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_uid TEXT,
         config_id TEXT NOT NULL,
         event_type TEXT NOT NULL,
         session_id TEXT NOT NULL DEFAULT '',
@@ -262,12 +274,35 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
           .run(mig.version, mig.name, new Date().toISOString());
       });
     }
-    // Backwards-compatible column upgrade for existing v4.0 SQLite DBs
+    // Backwards-compatible column upgrade for existing v4.0–v4.2 SQLite DBs
     this.db.exec(`CREATE TABLE IF NOT EXISTS ec_migrated_events (event_key TEXT PRIMARY KEY, config_id TEXT NOT NULL DEFAULT '', migrated_at TEXT NOT NULL);`);
     this.db.exec(`CREATE TABLE IF NOT EXISTS ec_migration_runs (id TEXT PRIMARY KEY, source_fingerprint TEXT NOT NULL, source_dir TEXT NOT NULL, status TEXT NOT NULL, summary_json TEXT NOT NULL, created_at TEXT NOT NULL);`);
     const meCols = this.db.prepare('PRAGMA table_info(ec_migrated_events)').all().map(c => c.name);
     if (!meCols.includes('config_id')) {
       this.db.exec("ALTER TABLE ec_migrated_events ADD COLUMN config_id TEXT NOT NULL DEFAULT '';");
+    }
+    const evCols = this.db.prepare('PRAGMA table_info(ec_analytics_events)').all().map(c => c.name);
+    if (!evCols.includes('event_uid')) {
+      this.db.exec('ALTER TABLE ec_analytics_events ADD COLUMN event_uid TEXT;');
+    }
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_sq_ev_uid ON ec_analytics_events (event_uid) WHERE event_uid IS NOT NULL;');
+    const nullUidRows = this.db.prepare(
+      'SELECT id, config_id AS configId, event_type AS eventType, session_id AS sessionId, meta_json AS metaJson, created_at AS createdAt FROM ec_analytics_events WHERE event_uid IS NULL ORDER BY id ASC'
+    ).all();
+    if (nullUidRows.length > 0) {
+      const mapped = assignAnalyticsEventKeys(nullUidRows.map(r => ({
+        configId: r.configId,
+        eventType: r.eventType,
+        sessionId: r.sessionId,
+        meta: safeJsonParse(r.metaJson, {}),
+        createdAt: r.createdAt
+      })));
+      const upd = this.db.prepare('UPDATE ec_analytics_events SET event_uid = ? WHERE id = ?');
+      this._withTx(() => {
+        for (let i = 0; i < nullUidRows.length; i += 1) {
+          upd.run(mapped[i].eventUid, nullUidRows[i].id);
+        }
+      });
     }
   }
 
@@ -801,8 +836,10 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
 
   async recordEvent(configId, eventType, sessionId = '', meta = {}) {
     await this.ensureReady();
-    this.db.prepare('INSERT INTO ec_analytics_events (config_id, event_type, session_id, meta_json, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(sanitizeConfigId(configId), String(eventType), String(sessionId || '').slice(0, 128), JSON.stringify(meta || {}), new Date().toISOString());
+    const eventUid = 'ev_' + crypto.randomUUID();
+    this.db.prepare('INSERT INTO ec_analytics_events (event_uid, config_id, event_type, session_id, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(eventUid, sanitizeConfigId(configId), String(eventType), String(sessionId || '').slice(0, 128), JSON.stringify(meta || {}), new Date().toISOString());
+    return { eventUid };
   }
 
   async getOverviewMetrics({ configId = null, allowedConfigIds = null, days = 30 } = {}) {
@@ -1021,8 +1058,8 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
       .filter(byScope);
     const feedback = this.db.prepare('SELECT id, config_id AS configId, session_id AS sessionId, message_id AS messageId, rating, comment, created_at AS createdAt FROM ec_feedback ORDER BY created_at DESC').all()
       .filter(byScope);
-    const analyticsEvents = this.db.prepare('SELECT id, config_id AS configId, event_type AS eventType, session_id AS sessionId, meta_json AS metaJson, created_at AS createdAt FROM ec_analytics_events ORDER BY id ASC').all()
-      .map(r => ({ id: r.id, configId: r.configId, eventType: r.eventType, sessionId: r.sessionId, meta: safeJsonParse(r.metaJson, {}), createdAt: r.createdAt }))
+    const analyticsEvents = this.db.prepare('SELECT id, event_uid AS eventUid, config_id AS configId, event_type AS eventType, session_id AS sessionId, meta_json AS metaJson, created_at AS createdAt FROM ec_analytics_events ORDER BY id ASC').all()
+      .map(r => ({ id: r.id, eventUid: r.eventUid || null, configId: r.configId, eventType: r.eventType, sessionId: r.sessionId, meta: safeJsonParse(r.metaJson, {}), createdAt: r.createdAt }))
       .filter(byScope);
     const connectors = (await this.listConnectorDefs()).filter(byScope);
     const businessProfiles = this.db.prepare('SELECT config_id AS configId, version, profile_json AS profileJson, updated_at AS updatedAt FROM ec_business_profiles ORDER BY config_id ASC').all()
@@ -1113,7 +1150,7 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
           VALUES (?, ?, ?, ?, ?)
         `).run(id, vNum, JSON.stringify(vCfg), String(v.note || '').slice(0, 200), v.publishedAt || nowIso);
       }
-      if (published && versions.length === 0) {
+      if (published && !Array.isArray(rec.versions)) {
         this.db.prepare(`
           INSERT OR IGNORE INTO ec_config_versions (config_id, version, config_json, note, published_at)
           VALUES (?, ?, ?, ?, ?)
@@ -1150,19 +1187,17 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
   async importAnalyticsEvent(ev = {}, sourceKey = null) {
     await this.ensureReady();
     const cid = sanitizeConfigId(ev.configId || 'default');
-    const dedupeKey = sourceKey || crypto.createHash('sha256').update(JSON.stringify({
-      c: cid,
-      t: String(ev.eventType || ''),
-      s: String(ev.sessionId || ''),
-      at: String(ev.createdAt || ''),
-      m: ev.meta || {}
-    })).digest('hex');
-    const existing = this.db.prepare('SELECT 1 FROM ec_migrated_events WHERE event_key = ?').get(dedupeKey);
-    if (existing) return false;
+    const dedupeKey = (typeof sourceKey === 'string' && sourceKey.trim())
+      ? sourceKey.trim()
+      : assignAnalyticsEventKeys([ev])[0].eventUid;
+    const existingRow = this.db.prepare('SELECT 1 FROM ec_analytics_events WHERE event_uid = ?').get(dedupeKey);
+    if (existingRow) return false;
+    const existingMig = this.db.prepare('SELECT 1 FROM ec_migrated_events WHERE event_key = ?').get(dedupeKey);
+    if (existingMig) return false;
     const apply = () => {
       this.db.prepare('INSERT INTO ec_migrated_events (event_key, config_id, migrated_at) VALUES (?, ?, ?)').run(dedupeKey, cid, new Date().toISOString());
-      this.db.prepare('INSERT INTO ec_analytics_events (config_id, event_type, session_id, meta_json, created_at) VALUES (?, ?, ?, ?, ?)')
-        .run(cid, String(ev.eventType || 'event'), String(ev.sessionId || '').slice(0, 128), JSON.stringify(ev.meta || {}), ev.createdAt || new Date().toISOString());
+      this.db.prepare('INSERT INTO ec_analytics_events (event_uid, config_id, event_type, session_id, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(dedupeKey, cid, String(ev.eventType || 'event'), String(ev.sessionId || '').slice(0, 128), JSON.stringify(ev.meta || {}), ev.createdAt || new Date().toISOString());
     };
     if (this._inTx) apply();
     else this._withTx(apply);
@@ -1229,66 +1264,388 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
     return { ok: errors.length === 0, errors };
   }
 
-  async restoreFromExport(snapshot) {
+  _reconcileScopedSnapshot(scoped, actualAll, targetSet, preservedSet = new Set()) {
+    const mismatches = [];
+    const inScope = row => targetSet.has(sanitizeConfigId(row?.configId || row?.id || 'default'));
+
+    const dCfgs = new Map((actualAll.configs || []).filter(inScope).map(c => [c.id, c]));
+    const sCfgs = new Map(scoped.configs.map(c => [sanitizeConfigId(c.id), c]));
+    for (const [id, sc] of sCfgs) {
+      const dc = dCfgs.get(id);
+      if (!dc) { mismatches.push(`Missing config "${id}".`); continue; }
+      if (!preservedSet.has(`config:${id}`)) {
+        const diff = diffConfigRecords(sc, dc);
+        if (!diff.equal) mismatches.push(`Config "${id}" mismatch (${diff.diffs.map(d => d.field).join(', ')}).`);
+      }
+    }
+    if (preservedSet.size === 0 && dCfgs.size !== sCfgs.size) {
+      mismatches.push(`Config count mismatch: expected ${sCfgs.size}, got ${dCfgs.size}.`);
+    }
+
+    const checkMap = (sec, label, keyFn, eqFn) => {
+      const dMap = new Map((actualAll[sec] || []).filter(inScope).map(x => [keyFn(x), x]));
+      const sMap = new Map(scoped[sec].map(x => [keyFn(x), x]));
+      for (const [k, sItem] of sMap) {
+        const dItem = dMap.get(k);
+        if (!dItem) { mismatches.push(`Missing ${label} "${k}".`); continue; }
+        if (!preservedSet.has(`${label}:${k}`) && !eqFn(sItem, dItem)) {
+          mismatches.push(`${label} "${k}" content mismatch.`);
+        }
+      }
+      if (preservedSet.size === 0 && dMap.size !== sMap.size) {
+        mismatches.push(`${label} count mismatch: expected ${sMap.size}, got ${dMap.size}.`);
+      }
+    };
+
+    checkMap('connectors', 'connector', x => String(x.id), connectorEqual);
+    checkMap('businessProfiles', 'businessProfile', x => sanitizeConfigId(x.configId), (a, b) => profileEqual(a.profile, b.profile));
+    checkMap('leads', 'lead', x => String(x.id), leadEqual);
+    checkMap('conversations', 'conversation', x => String(x.sessionId || x.id), conversationEqual);
+    checkMap('unanswered', 'unanswered', x => `${sanitizeConfigId(x.configId || 'default')}::${x.topicKey}`, unansweredEqual);
+    checkMap('feedback', 'feedback', x => String(x.id), feedbackEqual);
+
+    const destEvCount = new Map();
+    for (const ev of (actualAll.analyticsEvents || []).filter(inScope)) {
+      if (ev.eventUid) destEvCount.set(ev.eventUid, (destEvCount.get(ev.eventUid) || 0) + 1);
+    }
+    for (const ee of scoped.eventEntries) {
+      const c = destEvCount.get(ee.eventUid) || 0;
+      if (c !== 1) mismatches.push(`analyticsEvent "${ee.eventUid}" count mismatch: expected 1, got ${c}.`);
+    }
+    if (preservedSet.size === 0) {
+      const totalActualEv = (actualAll.analyticsEvents || []).filter(inScope).length;
+      if (totalActualEv !== scoped.eventEntries.length) {
+        mismatches.push(`analyticsEvent total mismatch: expected ${scoped.eventEntries.length}, got ${totalActualEv}.`);
+      }
+    }
+
+    return mismatches;
+  }
+
+  /**
+   * Restores a validated export snapshot with two explicit modes:
+   * - `mode: 'exact'`: Replaces ONLY the targeted business(es) with exact snapshot state
+   *   (preserving unrelated businesses). Requires `confirmReplace: true` when destination
+   *   already contains data for those businesses. Verifies exact normalized equality before COMMIT.
+   * - `mode: 'merge'` (default): Preserves conflicting destination records by default
+   *   (`conflictStrategy: 'preserve_destination'`), reports every conflict/unchanged/imported
+   *   record, and prevents analytics duplication via stable `eventUid`.
+   */
+  async restoreFromExport(snapshot, options = {}) {
     await this.ensureReady();
     const val = this.validateExportSnapshot(snapshot);
     if (!val.ok) {
       throw new Error(`Invalid backup snapshot: ${val.errors.join(' ')}`);
     }
 
-    // Run entire restoration + post-restore reconciliation atomically inside a single transaction!
+    const mode = options.mode || 'merge';
+    if (mode !== 'exact' && mode !== 'merge') {
+      throw new Error(`Invalid restore mode "${mode}". Use "exact" or "merge".`);
+    }
+    const conflictStrategy = options.conflictStrategy || 'preserve_destination';
+    if (conflictStrategy !== 'preserve_destination' && conflictStrategy !== 'prefer_backup') {
+      throw new Error(`Invalid conflictStrategy "${conflictStrategy}". Use "preserve_destination" or "prefer_backup".`);
+    }
+    const confirmReplace = options.confirmReplace === true;
+    const dryRun = options.dryRun === true;
+
+    const allCfgIds = new Set();
+    if (Array.isArray(options.configIds)) {
+      for (const cid of options.configIds) allCfgIds.add(sanitizeConfigId(cid));
+    } else {
+      for (const c of snapshot.configs) if (c?.id) allCfgIds.add(sanitizeConfigId(c.id));
+      for (const sec of ['connectors', 'businessProfiles', 'leads', 'conversations', 'unanswered', 'feedback', 'analyticsEvents']) {
+        for (const item of snapshot[sec]) if (item?.configId) allCfgIds.add(sanitizeConfigId(item.configId));
+      }
+    }
+    const targetConfigIds = [...allCfgIds].sort();
+    const targetSet = new Set(targetConfigIds);
+    const inTarget = row => targetSet.has(sanitizeConfigId(row?.configId || row?.id || 'default'));
+
+    const scoped = {
+      configs: snapshot.configs.filter(c => targetSet.has(sanitizeConfigId(c?.id))),
+      connectors: snapshot.connectors.filter(inTarget),
+      businessProfiles: snapshot.businessProfiles.filter(inTarget),
+      leads: snapshot.leads.filter(inTarget),
+      conversations: snapshot.conversations.filter(inTarget),
+      unanswered: snapshot.unanswered.filter(inTarget),
+      feedback: snapshot.feedback.filter(inTarget),
+      eventEntries: assignAnalyticsEventKeys(snapshot.analyticsEvents.filter(inTarget))
+    };
+
+    const existingAll = await this.exportAll();
+    const existingScoped = {
+      configs: (existingAll.configs || []).filter(c => targetSet.has(sanitizeConfigId(c.id))),
+      connectors: (existingAll.connectors || []).filter(inTarget),
+      businessProfiles: (existingAll.businessProfiles || []).filter(inTarget),
+      leads: (existingAll.leads || []).filter(inTarget),
+      conversations: (existingAll.conversations || []).filter(inTarget),
+      unanswered: (existingAll.unanswered || []).filter(inTarget),
+      feedback: (existingAll.feedback || []).filter(inTarget),
+      analyticsEvents: (existingAll.analyticsEvents || []).filter(inTarget)
+    };
+    const existingRowTotal =
+      existingScoped.configs.length +
+      existingScoped.connectors.length +
+      existingScoped.businessProfiles.length +
+      existingScoped.leads.length +
+      existingScoped.conversations.length +
+      existingScoped.unanswered.length +
+      existingScoped.feedback.length +
+      existingScoped.analyticsEvents.length;
+
+    const restoredCounts = {
+      configs: scoped.configs.length,
+      configVersions: scoped.configs.reduce((s, c) => s + (Array.isArray(c?.versions) ? c.versions.length : 0), 0),
+      connectors: scoped.connectors.length,
+      businessProfiles: scoped.businessProfiles.length,
+      leads: scoped.leads.length,
+      conversations: scoped.conversations.length,
+      unanswered: scoped.unanswered.length,
+      feedback: scoped.feedback.length,
+      analyticsEvents: scoped.eventEntries.length
+    };
+
+    // ----- EXACT RESTORATION MODE -----
+    if (mode === 'exact') {
+      if (existingRowTotal > 0 && !confirmReplace && !dryRun) {
+        const err = new Error(
+          `RESTORE_CONFIRMATION_REQUIRED: Exact restoration replaces existing destination data for [${targetConfigIds.join(', ')}] (${existingRowTotal} row(s)). Pass confirmReplace: true to proceed.`
+        );
+        err.code = 'RESTORE_CONFIRMATION_REQUIRED';
+        err.affectedConfigIds = targetConfigIds;
+        throw err;
+      }
+
+      const stats = {
+        imported: restoredCounts.configs + restoredCounts.connectors + restoredCounts.businessProfiles + restoredCounts.leads + restoredCounts.conversations + restoredCounts.unanswered + restoredCounts.feedback + restoredCounts.analyticsEvents,
+        updated: 0,
+        unchanged: 0,
+        preserved: 0,
+        conflicted: 0,
+        removed: existingRowTotal,
+        excluded: 0
+      };
+      if (dryRun) {
+        return { ok: true, mode: 'exact', dryRun: true, verified: true, wouldReplaceExisting: existingRowTotal > 0, restoredConfigIds: targetConfigIds, stats, restoredCounts };
+      }
+
+      this.db.exec('BEGIN IMMEDIATE');
+      this._inTx = true;
+      try {
+        // Delete ONLY targeted businesses; unrelated businesses stay untouched!
+        for (const cid of targetConfigIds) {
+          this.db.prepare('DELETE FROM ec_configs WHERE id = ?').run(cid);
+          this.db.prepare('DELETE FROM ec_leads WHERE config_id = ?').run(cid);
+          this.db.prepare('DELETE FROM ec_conversations WHERE config_id = ?').run(cid);
+          this.db.prepare('DELETE FROM ec_unanswered WHERE config_id = ?').run(cid);
+          this.db.prepare('DELETE FROM ec_feedback WHERE config_id = ?').run(cid);
+          this.db.prepare('DELETE FROM ec_analytics_events WHERE config_id = ?').run(cid);
+          this.db.prepare('DELETE FROM ec_migrated_events WHERE config_id = ?').run(cid);
+          this.db.prepare('DELETE FROM ec_connectors WHERE config_id = ?').run(cid);
+          this.db.prepare('DELETE FROM ec_business_profiles WHERE config_id = ?').run(cid);
+        }
+
+        for (const c of scoped.configs) {
+          if (!c || typeof c !== 'object' || !c.id) throw new Error('Invalid config entry in backup snapshot.');
+          await this.importConfigRecord(c.id, c);
+        }
+        for (const conn of scoped.connectors) {
+          if (!conn || typeof conn !== 'object' || !conn.id) throw new Error('Invalid connector entry in backup snapshot.');
+          await this.saveConnectorDef(conn);
+        }
+        for (const bp of scoped.businessProfiles) {
+          if (!bp || !bp.configId || !bp.profile) throw new Error('Invalid businessProfile entry in backup snapshot.');
+          await this.saveBusinessProfile(bp.configId, bp.profile);
+        }
+        for (const l of scoped.leads) {
+          if (!l || typeof l !== 'object' || !l.id) throw new Error('Invalid lead entry in backup snapshot.');
+          await this.saveLead(l);
+        }
+        for (const conv of scoped.conversations) {
+          const sid = conv?.sessionId || conv?.id;
+          if (!conv || typeof conv !== 'object' || !sid) throw new Error('Invalid conversation entry in backup snapshot.');
+          await this.saveConversation({
+            id: sid,
+            configId: conv.configId || 'default',
+            messages: Array.isArray(conv.messages) ? conv.messages : [],
+            createdAt: conv.createdAt,
+            lastActivity: conv.updatedAt
+          }, { skipRetentionPrune: true });
+          this.db.prepare('UPDATE ec_conversations SET resolved = ?, updated_at = ? WHERE session_id = ?')
+            .run(conv.resolved ? 1 : 0, conv.updatedAt || new Date().toISOString(), String(sid));
+        }
+        for (const u of scoped.unanswered) {
+          if (!u || typeof u !== 'object' || !u.topicKey) throw new Error('Invalid unanswered entry in backup snapshot.');
+          await this.importUnansweredRecord(u);
+        }
+        for (const fb of scoped.feedback) {
+          if (!fb || typeof fb !== 'object' || !fb.id) throw new Error('Invalid feedback entry in backup snapshot.');
+          await this.saveFeedback(fb);
+        }
+        for (const ee of scoped.eventEntries) {
+          if (!ee.event || typeof ee.event !== 'object' || !ee.event.eventType) throw new Error('Invalid analyticsEvent entry in backup snapshot.');
+          await this.importAnalyticsEvent(ee.event, ee.eventUid);
+        }
+
+        const after = await this.exportAll();
+        const mismatches = this._reconcileScopedSnapshot(scoped, after, targetSet);
+        if (mismatches.length > 0) {
+          throw new Error(`Exact restore reconciliation failed: ${mismatches.join(' | ')}`);
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        try { this.db.exec('ROLLBACK'); } catch {}
+        throw err;
+      } finally {
+        this._inTx = false;
+      }
+
+      const summary = await this.getStorageSummary();
+      return { ok: true, mode: 'exact', dryRun: false, verified: true, restoredConfigIds: targetConfigIds, stats, restoredCounts, summary };
+    }
+
+    // ----- MERGE RESTORATION MODE (default) -----
+    const destConfigs = new Map(existingScoped.configs.map(c => [c.id, c]));
+    const destConns = new Map(existingScoped.connectors.map(c => [c.id, c]));
+    const destProfs = new Map(existingScoped.businessProfiles.map(p => [sanitizeConfigId(p.configId), p]));
+    const destLeads = new Map(existingScoped.leads.map(l => [l.id, l]));
+    const destConvs = new Map(existingScoped.conversations.map(c => [c.sessionId, c]));
+    const destUq = new Map(existingScoped.unanswered.map(u => [`${sanitizeConfigId(u.configId)}::${u.topicKey}`, u]));
+    const destFb = new Map(existingScoped.feedback.map(f => [f.id, f]));
+    const destEventUids = new Set(existingScoped.analyticsEvents.map(e => e.eventUid).filter(Boolean));
+
+    const stats = { imported: 0, updated: 0, unchanged: 0, preserved: 0, conflicted: 0, removed: 0, excluded: 0 };
+    const conflicts = [];
+    const preservedDestination = [];
+    const actionMap = new Map();
+
+    const planOne = (label, id, existing, isEqual, diffs = null) => {
+      let act = 'import';
+      if (existing) {
+        if (isEqual) act = 'unchanged';
+        else act = conflictStrategy === 'prefer_backup' ? 'update' : 'preserve_conflict';
+      }
+      actionMap.set(`${label}:${id}`, act);
+      if (act === 'import') stats.imported += 1;
+      else if (act === 'update') stats.updated += 1;
+      else if (act === 'unchanged') stats.unchanged += 1;
+      else if (act === 'preserve_conflict') {
+        stats.preserved += 1;
+        stats.conflicted += 1;
+        const entry = { type: label, id, reason: 'Destination record differs from backup; preserved destination.' };
+        if (Array.isArray(diffs) && diffs.length) entry.diffs = diffs;
+        conflicts.push(entry);
+        preservedDestination.push(`${label}:${id}`);
+      }
+    };
+
+    for (const c of scoped.configs) {
+      const id = sanitizeConfigId(c.id);
+      const ex = destConfigs.get(id);
+      const diff = ex ? diffConfigRecords(c, ex) : { equal: false, diffs: [] };
+      planOne('config', id, ex, diff.equal, diff.diffs);
+    }
+    for (const conn of scoped.connectors) {
+      const ex = destConns.get(conn.id);
+      planOne('connector', conn.id, ex, ex ? connectorEqual(conn, ex) : false);
+    }
+    for (const bp of scoped.businessProfiles) {
+      const id = sanitizeConfigId(bp.configId);
+      const ex = destProfs.get(id);
+      planOne('businessProfile', id, ex, ex ? profileEqual(bp.profile, ex.profile) : false);
+    }
+    for (const l of scoped.leads) {
+      const ex = destLeads.get(l.id);
+      planOne('lead', l.id, ex, ex ? leadEqual(l, ex) : false);
+    }
+    for (const conv of scoped.conversations) {
+      const sid = conv.sessionId || conv.id;
+      const ex = destConvs.get(sid);
+      planOne('conversation', sid, ex, ex ? conversationEqual(conv, ex) : false);
+    }
+    for (const u of scoped.unanswered) {
+      const key = `${sanitizeConfigId(u.configId || 'default')}::${u.topicKey}`;
+      const ex = destUq.get(key);
+      planOne('unanswered', key, ex, ex ? unansweredEqual(u, ex) : false);
+    }
+    for (const fb of scoped.feedback) {
+      const ex = destFb.get(fb.id);
+      planOne('feedback', fb.id, ex, ex ? feedbackEqual(fb, ex) : false);
+    }
+    for (const ee of scoped.eventEntries) {
+      const exists = destEventUids.has(ee.eventUid);
+      actionMap.set(`analyticsEvent:${ee.eventUid}`, exists ? 'unchanged' : 'import');
+      if (exists) stats.unchanged += 1;
+      else stats.imported += 1;
+    }
+
+    if (conflictStrategy === 'prefer_backup' && !confirmReplace && !dryRun && stats.updated > 0) {
+      const err = new Error(`RESTORE_CONFIRMATION_REQUIRED: Merge restore with conflictStrategy="prefer_backup" would overwrite ${stats.updated} existing record(s). Pass confirmReplace: true to proceed.`);
+      err.code = 'RESTORE_CONFIRMATION_REQUIRED';
+      throw err;
+    }
+
+    if (dryRun) {
+      return { ok: true, mode: 'merge', dryRun: true, conflictStrategy, verified: true, restoredConfigIds: targetConfigIds, conflicts, preservedDestination, stats, restoredCounts };
+    }
+
+    const preservedSet = new Set(preservedDestination);
     this.db.exec('BEGIN IMMEDIATE');
     this._inTx = true;
     try {
-      for (const c of snapshot.configs) {
-        if (!c || typeof c !== 'object' || !c.id) throw new Error('Invalid config entry in backup snapshot.');
-        await this.importConfigRecord(c.id, c);
+      for (const c of scoped.configs) {
+        const id = sanitizeConfigId(c.id);
+        const act = actionMap.get(`config:${id}`);
+        if (act === 'import' || act === 'update') await this.importConfigRecord(id, c);
       }
-      for (const conn of snapshot.connectors) {
-        if (!conn || typeof conn !== 'object' || !conn.id) throw new Error('Invalid connector entry in backup snapshot.');
-        await this.saveConnectorDef(conn);
+      for (const conn of scoped.connectors) {
+        const act = actionMap.get(`connector:${conn.id}`);
+        if (act === 'import' || act === 'update') await this.saveConnectorDef(conn);
       }
-      for (const bp of snapshot.businessProfiles) {
-        if (!bp || !bp.configId || !bp.profile) throw new Error('Invalid businessProfile entry in backup snapshot.');
-        await this.saveBusinessProfile(bp.configId, bp.profile);
+      for (const bp of scoped.businessProfiles) {
+        const id = sanitizeConfigId(bp.configId);
+        const act = actionMap.get(`businessProfile:${id}`);
+        if (act === 'import' || act === 'update') await this.saveBusinessProfile(id, bp.profile);
       }
-      for (const l of snapshot.leads) {
-        if (!l || typeof l !== 'object' || !l.id) throw new Error('Invalid lead entry in backup snapshot.');
-        await this.saveLead(l);
+      for (const l of scoped.leads) {
+        const act = actionMap.get(`lead:${l.id}`);
+        if (act === 'import' || act === 'update') await this.saveLead(l);
       }
-      for (const conv of snapshot.conversations) {
-        if (!conv || typeof conv !== 'object' || !(conv.sessionId || conv.id)) throw new Error('Invalid conversation entry in backup snapshot.');
-        await this.saveConversation({
-          id: conv.sessionId || conv.id,
-          configId: conv.configId || 'default',
-          messages: Array.isArray(conv.messages) ? conv.messages : [],
-          createdAt: conv.createdAt,
-          lastActivity: conv.updatedAt
-        }, { skipRetentionPrune: true });
-        if (conv.resolved) await this.setConversationResolved(conv.sessionId || conv.id, true, null);
-      }
-      for (const u of snapshot.unanswered) {
-        if (!u || typeof u !== 'object' || !u.topicKey) throw new Error('Invalid unanswered entry in backup snapshot.');
-        await this.importUnansweredRecord(u);
-      }
-      for (const fb of snapshot.feedback) {
-        if (!fb || typeof fb !== 'object' || !fb.id) throw new Error('Invalid feedback entry in backup snapshot.');
-        await this.saveFeedback(fb);
-      }
-      for (let i = 0; i < snapshot.analyticsEvents.length; i += 1) {
-        const ev = snapshot.analyticsEvents[i];
-        if (!ev || typeof ev !== 'object' || !ev.eventType) throw new Error('Invalid analyticsEvent entry in backup snapshot.');
-        await this.importAnalyticsEvent(ev, `restore:${ev.configId || 'default'}:${ev.id ?? i}:${ev.createdAt || ''}:${ev.eventType}`);
-      }
-
-      // Post-restoration reconciliation inside transaction BEFORE commit
-      const after = await this.exportAll();
-      for (const sec of ['configs', 'connectors', 'businessProfiles', 'leads', 'conversations', 'unanswered', 'feedback', 'analyticsEvents']) {
-        if (after.counts[sec] < snapshot.manifest.counts[sec]) {
-          throw new Error(`Post-restore reconciliation failed for "${sec}": expected >= ${snapshot.manifest.counts[sec]}, got ${after.counts[sec]}.`);
+      for (const conv of scoped.conversations) {
+        const sid = conv.sessionId || conv.id;
+        const act = actionMap.get(`conversation:${sid}`);
+        if (act === 'import' || act === 'update') {
+          await this.saveConversation({
+            id: sid,
+            configId: conv.configId || 'default',
+            messages: Array.isArray(conv.messages) ? conv.messages : [],
+            createdAt: conv.createdAt,
+            lastActivity: conv.updatedAt
+          }, { skipRetentionPrune: true });
+          this.db.prepare('UPDATE ec_conversations SET resolved = ?, updated_at = ? WHERE session_id = ?')
+            .run(conv.resolved ? 1 : 0, conv.updatedAt || new Date().toISOString(), String(sid));
         }
       }
+      for (const u of scoped.unanswered) {
+        const key = `${sanitizeConfigId(u.configId || 'default')}::${u.topicKey}`;
+        const act = actionMap.get(`unanswered:${key}`);
+        if (act === 'import' || act === 'update') await this.importUnansweredRecord(u);
+      }
+      for (const fb of scoped.feedback) {
+        const act = actionMap.get(`feedback:${fb.id}`);
+        if (act === 'import' || act === 'update') await this.saveFeedback(fb);
+      }
+      for (const ee of scoped.eventEntries) {
+        const act = actionMap.get(`analyticsEvent:${ee.eventUid}`);
+        if (act === 'import') await this.importAnalyticsEvent(ee.event, ee.eventUid);
+      }
 
+      const after = await this.exportAll();
+      const mismatches = this._reconcileScopedSnapshot(scoped, after, targetSet, preservedSet);
+      if (mismatches.length > 0) {
+        throw new Error(`Merge restore reconciliation failed: ${mismatches.join(' | ')}`);
+      }
       this.db.exec('COMMIT');
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch {}
@@ -1298,7 +1655,19 @@ class SqliteStorageAdapter extends BaseStorageAdapter {
     }
 
     const summary = await this.getStorageSummary();
-    return { ok: true, restoredCounts: snapshot.manifest.counts, summary };
+    return {
+      ok: true,
+      mode: 'merge',
+      dryRun: false,
+      conflictStrategy,
+      verified: true,
+      restoredConfigIds: targetConfigIds,
+      conflicts,
+      preservedDestination,
+      stats,
+      restoredCounts,
+      summary
+    };
   }
 
   recordMigrationRun({ sourceFingerprint, sourceDir, status, summary }) {

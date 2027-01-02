@@ -1065,6 +1065,7 @@ class StorageAdapter {
   async recordEvent(configId, eventType, sessionId = '', meta = {}) {
     await this.ensureReady();
     const record = {
+      eventUid: 'ev_' + crypto.randomUUID(),
       configId: sanitizeConfigId(configId || 'default'),
       eventType: String(eventType || 'message').slice(0, 40),
       sessionId: String(sessionId || '').slice(0, 128),

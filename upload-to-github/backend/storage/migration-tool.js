@@ -1,25 +1,35 @@
 'use strict';
 
 /**
- * Atomic, Conflict-Safe, Complete-Diff Migration Tool (v4.2):
+ * Atomic, Conflict-Safe, Complete-Diff Migration Tool (v4.3):
  * Local JSON Store -> Target Storage Adapter (`sqlite`; Postgres fails loudly with
  * UNSUPPORTED_OPERATION until verified transactional import helpers are implemented).
  *
  * Guarantees:
  * - Pre-validates source directory, JSON integrity, unique IDs, and individual record shapes.
- * - Uses a SHARED migration planner (`planMigration`) so dry-run predicts exact imports,
- *   updates, unchanged records, conflicts, preserved records, and policy exclusions.
- * - Compares ALL meaningful normalized fields (never just title/version/status!).
- * - Separate honest counters: `imported`, `updated`, `unchanged`, `preserved`, `conflicted`,
- *   `excluded`, `failed` (plus backwards-compatible `counts`).
- * - Executes post-migration reconciliation INSIDE the SQLite transaction BEFORE `COMMIT`!
- *   If reconciliation fails, `ROLLBACK` restores the exact prior destination state
- *   (zero partial writes survive, and completion is NEVER recorded for a failed migration).
+ * - Uses shared canonical comparators & order-independent analytics event identities
+ *   from `./record-identity.js`.
+ * - Uses a single SHARED migration planner so dry-run predicts exact imports, updates,
+ *   unchanged records, conflicts, preserved records, policy exclusions, AND analytics events.
+ * - Compares ALL meaningful normalized fields (including cleared vs missing vs changed).
+ * - Executes post-migration reconciliation INSIDE the SQLite transaction BEFORE `COMMIT`.
+ *   Any mismatch triggers `ROLLBACK` (zero partial writes).
  */
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const {
+  stableJson,
+  diffConfigRecords,
+  leadEqual,
+  feedbackEqual,
+  conversationEqual,
+  unansweredEqual,
+  connectorEqual,
+  profileEqual,
+  assignAnalyticsEventKeys
+} = require('./record-identity');
 
 function readJsonStrict(filePath, expectedKind, errors, missingOptional) {
   if (!fs.existsSync(filePath)) {
@@ -49,160 +59,6 @@ function readJsonStrict(filePath, expectedKind, errors, missingOptional) {
     return { ok: false, data: null };
   }
   return { ok: true, missing: false, data: parsed };
-}
-
-function stableJson(val) {
-  if (val === null || val === undefined) return 'null';
-  if (typeof val !== 'object') return JSON.stringify(val);
-  if (Array.isArray(val)) return '[' + val.map(stableJson).join(',') + ']';
-  const keys = Object.keys(val).filter(k => val[k] !== undefined).sort();
-  return '{' + keys.map(k => JSON.stringify(k) + ':' + stableJson(val[k])).join(',') + '}';
-}
-
-function stableEventKey(ev, idx) {
-  return 'mig_ev_' + crypto.createHash('sha256').update(stableJson({
-    idx,
-    c: String(ev?.configId || 'default').toLowerCase(),
-    t: String(ev?.eventType || ''),
-    s: String(ev?.sessionId || ''),
-    at: String(ev?.createdAt || ''),
-    m: ev?.meta || {}
-  })).digest('hex').slice(0, 32);
-}
-
-function normStr(v) { return String(v ?? ''); }
-
-function configContentEqual(srcRec, destRec) {
-  const pickCfg = c => {
-    if (!c || typeof c !== 'object') return null;
-    return {
-      title: normStr(c.title),
-      businessName: normStr(c.businessName),
-      subtitle: normStr(c.subtitle),
-      welcomeMessage: normStr(c.welcomeMessage),
-      primaryColor: normStr(c.primaryColor),
-      secondaryColor: normStr(c.secondaryColor),
-      theme: normStr(c.theme),
-      contactEmail: normStr(c.contactEmail),
-      contactPhone: normStr(c.contactPhone),
-      knowledgeBase: c.knowledgeBase || null
-    };
-  };
-  const srcPub = pickCfg(srcRec?.published);
-  const destPub = pickCfg(destRec?.published);
-  if (srcPub && destPub) {
-    for (const k of ['title', 'businessName', 'subtitle', 'welcomeMessage', 'contactEmail', 'contactPhone']) {
-      if (srcPub[k] && srcPub[k] !== destPub[k]) return false;
-    }
-    if (srcPub.knowledgeBase && stableJson(srcPub.knowledgeBase) !== stableJson(destPub.knowledgeBase)) return false;
-  } else if (Boolean(srcPub) !== Boolean(destPub)) {
-    return false;
-  }
-
-  const srcDraft = pickCfg(srcRec?.draft);
-  const destDraft = pickCfg(destRec?.draft);
-  if (srcDraft && destDraft) {
-    for (const k of ['title', 'businessName', 'subtitle', 'welcomeMessage', 'contactEmail', 'contactPhone']) {
-      if (srcDraft[k] && srcDraft[k] !== destDraft[k]) return false;
-    }
-    if (srcDraft.knowledgeBase && stableJson(srcDraft.knowledgeBase) !== stableJson(destDraft.knowledgeBase)) return false;
-  } else if (Boolean(srcDraft) !== Boolean(destDraft)) {
-    return false;
-  }
-
-  const srcVers = Array.isArray(srcRec?.versions) ? srcRec.versions : [];
-  const destVers = Array.isArray(destRec?.versions) ? destRec.versions : [];
-  if (srcVers.length !== destVers.length) return false;
-  for (let i = 0; i < srcVers.length; i += 1) {
-    const sv = srcVers[i];
-    const dv = destVers.find(x => Number(x.version) === Number(sv.version));
-    if (!dv) return false;
-    if (normStr(sv.note) !== normStr(dv.note)) return false;
-    if (sv.config?.title && sv.config.title !== dv.config?.title) return false;
-    if (sv.config?.businessName && sv.config.businessName !== dv.config?.businessName) return false;
-  }
-  return true;
-}
-
-function leadEqual(src, dest) {
-  return (
-    normStr(src.name || 'Website Visitor') === normStr(dest.name || 'Website Visitor') &&
-    normStr(src.email).trim() === normStr(dest.email).trim() &&
-    normStr(src.phone) === normStr(dest.phone) &&
-    normStr(src.message) === normStr(dest.message) &&
-    normStr(src.preferredContact) === normStr(dest.preferredContact) &&
-    normStr(src.status || 'new') === normStr(dest.status || 'new') &&
-    normStr(src.notes) === normStr(dest.notes) &&
-    normStr(src.pageUrl) === normStr(dest.pageUrl) &&
-    Boolean(src.consentGiven) === Boolean(dest.consentGiven)
-  );
-}
-
-function feedbackEqual(src, dest) {
-  return (
-    normStr(src.rating) === normStr(dest.rating) &&
-    normStr(src.comment) === normStr(dest.comment) &&
-    normStr(src.messageId) === normStr(dest.messageId) &&
-    normStr(src.sessionId) === normStr(dest.sessionId)
-  );
-}
-
-function conversationEqual(src, dest) {
-  if (Boolean(src.resolved) !== Boolean(dest.resolved)) return false;
-  const sm = Array.isArray(src.messages) ? src.messages : [];
-  const dm = Array.isArray(dest.messages) ? dest.messages : [];
-  if (sm.length !== dm.length) return false;
-  for (let i = 0; i < sm.length; i += 1) {
-    if (normStr(sm[i]?.role) !== normStr(dm[i]?.role)) return false;
-    // Note: destination redacts PII/sensitive messages on write, so compare raw or redacted cleanly
-    const dc = normStr(dm[i]?.content);
-    const sc = normStr(sm[i]?.content);
-    if (sc !== dc && dc !== '[sensitive message omitted]') return false;
-  }
-  return true;
-}
-
-function unansweredEqual(src, dest) {
-  return (
-    Number(src.count || 1) === Number(dest.count || 1) &&
-    normStr(src.status || 'open') === normStr(dest.status || 'open') &&
-    normStr(src.sampleQuestion) === normStr(dest.sampleQuestion)
-  );
-}
-
-function connectorEqual(src, dest) {
-  return (
-    normStr(src.name) === normStr(dest.name) &&
-    normStr(src.type) === normStr(dest.type) &&
-    normStr(src.capability) === normStr(dest.capability) &&
-    Boolean(src.enabled !== false) === Boolean(dest.enabled !== false) &&
-    Number(src.priority || 0) === Number(dest.priority || 0) &&
-    Number(src.version || 1) === Number(dest.version || 1) &&
-    normStr(src.dataClassification || 'PUBLIC') === normStr(dest.dataClassification || 'PUBLIC') &&
-    Boolean(src.cloudAiEnabled) === Boolean(dest.cloudAiEnabled) &&
-    stableJson(src.cloudAllowedFields || []) === stableJson(dest.cloudAllowedFields || []) &&
-    stableJson(src.allowedFields || []) === stableJson(dest.allowedFields || []) &&
-    stableJson(src.businessRules || []) === stableJson(dest.businessRules || []) &&
-    stableJson(src.settings || {}) === stableJson(dest.settings || {})
-  );
-}
-
-function profileEqual(srcProf, destProf) {
-  return stableJson({
-    businessType: srcProf?.businessType || 'general',
-    businessName: srcProf?.businessName || '',
-    defaultCurrency: srcProf?.defaultCurrency || 'INR',
-    version: Number(srcProf?.version) || 1,
-    rules: srcProf?.rules || [],
-    entities: srcProf?.entities || {}
-  }) === stableJson({
-    businessType: destProf?.businessType || 'general',
-    businessName: destProf?.businessName || '',
-    defaultCurrency: destProf?.defaultCurrency || 'INR',
-    version: Number(destProf?.version) || 1,
-    rules: destProf?.rules || [],
-    entities: destProf?.entities || {}
-  });
 }
 
 function validateUniqueAndShapes({ configEntries, leads, conversations, unanswered, feedback, analyticsEvents, connectors, profiles }, errors) {
@@ -252,9 +108,21 @@ function validateUniqueAndShapes({ configEntries, leads, conversations, unanswer
   }
   checkUnique(feedback, fb => (fb && fb.id ? String(fb.id).trim() : null), 'feedback');
 
+  const seenEventUids = new Set();
   for (let i = 0; i < analyticsEvents.length; i += 1) {
     const ev = analyticsEvents[i];
-    if (!ev || typeof ev !== 'object' || Array.isArray(ev) || !ev.eventType) errors.push(`Invalid analytics event at index ${i}: missing eventType.`);
+    if (!ev || typeof ev !== 'object' || Array.isArray(ev) || !ev.eventType) {
+      errors.push(`Invalid analytics event at index ${i}: missing eventType.`);
+      continue;
+    }
+    if (typeof ev.eventUid === 'string' && ev.eventUid.trim()) {
+      const uid = ev.eventUid.trim();
+      if (seenEventUids.has(uid)) {
+        errors.push(`Duplicate analytics eventUid "${uid}" detected in source.`);
+      } else {
+        seenEventUids.add(uid);
+      }
+    }
   }
 
   for (let i = 0; i < connectors.length; i += 1) {
@@ -377,8 +245,18 @@ async function migrateJsonDirToAdapter({
     }
   }
 
+  // Order-independent event identities computed ONCE and reused by planner, executor & reconciler!
+  const eventEntries = assignAnalyticsEventKeys(analyticsEvents);
+
   report.sourceFingerprint = crypto.createHash('sha256').update(stableJson({
-    configEntries, leads, conversations, unanswered, feedback, analyticsEvents, connectors, profiles
+    configEntries,
+    leads,
+    conversations,
+    unanswered,
+    feedback,
+    analyticsEventUids: eventEntries.map(e => e.eventUid).sort(),
+    connectors,
+    profiles
   })).digest('hex');
 
   report.counts.configs.source = configEntries.length;
@@ -391,7 +269,7 @@ async function migrateJsonDirToAdapter({
   report.counts.connectors.source = connectors.length;
   report.counts.profiles.source = profiles.length;
 
-  // SHARED PLANNER: Evaluate destination conflicts identically for dry-run AND real execution!
+  // SHARED COMPLETE PLANNER: Evaluates ALL record types INCLUDING analytics identically for dry-run AND real execution!
   const existingDest = await targetAdapter.exportAll();
   const destConfigs = new Map((existingDest.configs || []).map(c => [c.id, c]));
   const destLeads = new Map((existingDest.leads || []).map(l => [l.id, l]));
@@ -400,9 +278,10 @@ async function migrateJsonDirToAdapter({
   const destFb = new Map((existingDest.feedback || []).map(f => [f.id, f]));
   const destConns = new Map((existingDest.connectors || []).map(c => [c.id, c]));
   const destProfs = new Map((existingDest.businessProfiles || []).map(p => [p.configId, p]));
+  const destEventUids = new Set((existingDest.analyticsEvents || []).map(e => e.eventUid).filter(Boolean));
 
   const plan = [];
-  const register = (type, id, action, reason = '') => {
+  const register = (type, id, action, reason = '', diffs = null) => {
     plan.push({ type, id, action });
     if (action === 'import') report.stats.imported += 1;
     else if (action === 'update') report.stats.updated += 1;
@@ -410,7 +289,9 @@ async function migrateJsonDirToAdapter({
     else if (action === 'preserve_conflict') {
       report.stats.preserved += 1;
       report.stats.conflicted += 1;
-      report.conflicts.push({ type, id, reason: reason || 'Source differs from existing destination record; preserved destination.' });
+      const entry = { type, id, reason: reason || 'Source differs from existing destination record; preserved destination.' };
+      if (Array.isArray(diffs) && diffs.length > 0) entry.diffs = diffs;
+      report.conflicts.push(entry);
       report.preservedDestination.push(`${type}:${id}`);
     }
     report.actions.push({ type, id, action });
@@ -418,8 +299,8 @@ async function migrateJsonDirToAdapter({
 
   for (const [cfgId, rec] of configEntries) {
     const ex = destConfigs.get(cfgId);
-    const eq = ex ? configContentEqual(rec, ex) : false;
-    register('config', cfgId, planRecordAction(ex, eq, overwrite), 'Destination config differs from source.');
+    const diff = ex ? diffConfigRecords(rec, ex) : { equal: false, diffs: [] };
+    register('config', cfgId, planRecordAction(ex, diff.equal, overwrite), 'Destination config differs from source.', diff.diffs);
   }
   for (const l of leads) {
     const ex = destLeads.get(l.id);
@@ -439,6 +320,10 @@ async function migrateJsonDirToAdapter({
     const ex = destFb.get(fb.id);
     register('feedback', fb.id, planRecordAction(ex, ex ? feedbackEqual(fb, ex) : false, overwrite), 'Destination feedback comment/rating differs from source.');
   }
+  for (const ee of eventEntries) {
+    const act = destEventUids.has(ee.eventUid) ? 'unchanged' : 'import';
+    register('analyticsEvent', ee.eventUid, act, '');
+  }
   for (const conn of connectors) {
     const ex = destConns.get(conn.id);
     register('connector', conn.id, planRecordAction(ex, ex ? connectorEqual(conn, ex) : false, overwrite), 'Destination connector configuration differs from source.');
@@ -448,7 +333,7 @@ async function migrateJsonDirToAdapter({
     register('businessProfile', bp.configId, planRecordAction(ex, ex ? profileEqual(bp.profile, ex.profile) : false, overwrite), 'Destination business profile differs from source.');
   }
 
-  // Dry-run returns the exact conflict-aware plan without writing anything!
+  // Dry-run returns the exact conflict-aware plan (INCLUDING analytics!) without writing anything!
   if (dryRun) {
     report.verified = report.errors.length === 0;
     return report;
@@ -490,7 +375,7 @@ async function migrateJsonDirToAdapter({
           createdAt: c.createdAt,
           lastActivity: c.updatedAt
         }, { skipRetentionPrune: true });
-        if (c.resolved) await targetAdapter.setConversationResolved(sid, true, null);
+        await targetAdapter.setConversationResolved(sid, Boolean(c.resolved), null);
         report.counts.conversations.migrated += 1;
       }
     }
@@ -509,13 +394,11 @@ async function migrateJsonDirToAdapter({
         report.counts.feedback.migrated += 1;
       }
     }
-    for (let i = 0; i < analyticsEvents.length; i += 1) {
-      const inserted = await targetAdapter.importAnalyticsEvent(analyticsEvents[i], stableEventKey(analyticsEvents[i], i));
-      if (inserted) {
-        report.counts.analyticsEvents.migrated += 1;
-        report.stats.imported += 1;
-      } else {
-        report.stats.unchanged += 1;
+    for (const ee of eventEntries) {
+      const act = actionMap.get(`analyticsEvent:${ee.eventUid}`);
+      if (act === 'import') {
+        const inserted = await targetAdapter.importAnalyticsEvent(ee.event, ee.eventUid);
+        if (inserted) report.counts.analyticsEvents.migrated += 1;
       }
     }
     for (const conn of connectors) {
@@ -542,8 +425,11 @@ async function migrateJsonDirToAdapter({
     for (const [cfgId, rec] of configEntries) {
       const dc = dCfgs.get(cfgId);
       if (!dc) { mismatches.push(`Missing config "${cfgId}".`); continue; }
-      if (!preservedSet.has(`config:${cfgId}`) && !configContentEqual(rec, dc)) {
-        mismatches.push(`Config "${cfgId}" full-content reconciliation mismatch.`);
+      if (!preservedSet.has(`config:${cfgId}`)) {
+        const diff = diffConfigRecords(rec, dc);
+        if (!diff.equal) {
+          mismatches.push(`Config "${cfgId}" full-content reconciliation mismatch (${diff.diffs.map(d => d.field).join(', ')}).`);
+        }
       }
     }
     const dLeads = new Map((dest.leads || []).map(l => [l.id, l]));
@@ -596,13 +482,19 @@ async function migrateJsonDirToAdapter({
         mismatches.push(`Business profile "${bp.configId}" full-content reconciliation mismatch.`);
       }
     }
-    if ((dest.analyticsEvents?.length || 0) < analyticsEvents.length) {
-      mismatches.push(`Analytics count mismatch: expected >= ${analyticsEvents.length}, got ${dest.analyticsEvents?.length || 0}.`);
+    const destEvCountByUid = new Map();
+    for (const e of (dest.analyticsEvents || [])) {
+      if (e.eventUid) destEvCountByUid.set(e.eventUid, (destEvCountByUid.get(e.eventUid) || 0) + 1);
+    }
+    for (const ee of eventEntries) {
+      const cnt = destEvCountByUid.get(ee.eventUid) || 0;
+      if (cnt !== 1) {
+        mismatches.push(`Analytics event "${ee.eventUid}" reconciliation mismatch: expected 1, got ${cnt}.`);
+      }
     }
 
     report.reconciliation.mismatches = mismatches;
     if (mismatches.length > 0) {
-      // ABORT & ROLLBACK entire migration — ZERO partial writes committed!
       throw new Error(`Reconciliation failed: ${mismatches.join(' | ')}`);
     }
 
@@ -627,7 +519,6 @@ async function migrateJsonDirToAdapter({
     report.stats.failed += 1;
     report.errors.push(err.message);
     report.verified = false;
-    // Record accurate failed run status outside rolled-back transaction
     if (typeof targetAdapter.recordMigrationRun === 'function') {
       try {
         targetAdapter.recordMigrationRun({

@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { BaseConnector, tokenizeSimple, projectRecord } = require('./base-connector');
 const { CatalogIndex, getCachedCatalog, setCachedCatalog } = require('./catalog-index');
+const { parseMoney } = require('../intelligence/money');
 
 const ALLOWED_DATA_ROOT = path.resolve(__dirname, '..', '..', 'data');
 
@@ -69,19 +70,9 @@ function resolveSafeLocalPath(filePath) {
   return resolved;
 }
 
-function parsePriceValue(value) {
-  if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? value : null;
-  const raw = String(value ?? '').trim();
-  if (!raw) return null;
-  // Reject non-finite strings, formulas, and negative prices cleanly
-  if (/^(?:=|\+|-?infinity$|nan$)/i.test(raw)) return null;
-  // Strip currency codes/symbols (including "Rs." so the period doesn't corrupt decimals!)
-  const stripped = raw
-    .replace(/\b(?:rs\.|rs|inr|usd|eur|gbp|aud|cad|aed)(?=\s|\d|$)/gi, '')
-    .replace(/[₹$€£,\s]/g, '');
-  if (!/^\d+(?:\.\d+)?$/.test(stripped)) return null;
-  const n = Number(stripped);
-  return Number.isFinite(n) && n >= 0 ? n : null;
+function parsePriceValue(value, options = {}) {
+  const m = parseMoney(value, options);
+  return m.ok && m.reliable ? m.amount : null;
 }
 
 /**
@@ -217,14 +208,8 @@ function getNumericStockOrNull(r) {
 }
 
 function getRecordCurrency(r, defaultCurrency = 'INR') {
-  const c = String(r?.currency || '').trim().toUpperCase();
-  if (['INR', 'USD', 'EUR', 'GBP', 'AUD', 'CAD', 'AED'].includes(c)) return c;
-  // Infer from price symbol if explicit currency field is missing
-  const pStr = String(r?.price ?? '');
-  if (pStr.includes('$') || /\busd\b/i.test(pStr)) return 'USD';
-  if (pStr.includes('€') || /\beur\b/i.test(pStr)) return 'EUR';
-  if (pStr.includes('£') || /\bgbp\b/i.test(pStr)) return 'GBP';
-  if (pStr.includes('₹') || /\binr\b|\brs\.?\b/i.test(pStr)) return 'INR';
+  const m = parseMoney(r?.price, { explicitCurrency: r?.currency, defaultCurrency });
+  if (m.currency) return m.currency;
   return String(defaultCurrency || 'INR').toUpperCase();
 }
 
@@ -277,8 +262,15 @@ function evaluateFilterExpr(rec, expr, defaultCurrency = 'INR') {
 function getDistinctCurrencies(records = [], defaultCurrency = 'INR') {
   const set = new Set();
   for (const r of records) {
-    if (parsePriceValue(r?.price) === null) continue;
-    set.add(getRecordCurrency(r, defaultCurrency));
+    const m = parseMoney(r?.price, { explicitCurrency: r?.currency, defaultCurrency });
+    if (m.reason === 'empty') continue;
+    if (m.ok && m.reliable && m.currency) {
+      set.add(m.currency);
+    } else if (m.reason === 'unsupported_currency' && m.currency) {
+      set.add(m.currency);
+    } else if (m.reason === 'currency_conflict') {
+      set.add('__CONFLICT__');
+    }
   }
   return [...set];
 }

@@ -13,6 +13,7 @@
  */
 
 const { tokenizeSimple } = require('./base-connector');
+const { parseMoney } = require('../intelligence/money');
 
 function normalizeToken(tok) {
   const s = String(tok || '').toLowerCase();
@@ -101,19 +102,9 @@ class CatalogIndex {
         this.sortedNames.push({ idx: i, name: nameStr, nameLow: nameStr.toLowerCase(), len: nameStr.length });
       }
 
-      const rawPrice = r.price;
-      let price = NaN;
-      if (typeof rawPrice === 'number') {
-        price = Number.isFinite(rawPrice) ? rawPrice : NaN;
-      } else if (rawPrice !== null && rawPrice !== undefined) {
-        const stripped = String(rawPrice)
-          .replace(/\b(?:rs\.?|inr|usd|eur|gbp|aud|cad|aed)\b/gi, '')
-          .replace(/[₹$€£,\s]/g, '');
-        const pm = stripped.match(/-?\d+(?:\.\d+)?/);
-        price = pm ? Number(pm[0]) : NaN;
-      }
-      if (Number.isFinite(price) && price >= 0) {
-        this.sortedPrices.push({ price, idx: i });
+      const m = parseMoney(r.price, { explicitCurrency: r.currency });
+      if (m.ok && m.reliable && m.amount !== null) {
+        this.sortedPrices.push({ price: m.amount, idx: i });
       }
 
       const text = `${r.name || r.dish || r.title || ''} ${cat} ${brand} ${sku}`;

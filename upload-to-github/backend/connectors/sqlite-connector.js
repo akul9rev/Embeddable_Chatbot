@@ -20,6 +20,7 @@ const fs = require('node:fs');
 const { BaseConnector, projectRecord } = require('./base-connector');
 const { resolveSafeLocalPath } = require('./json-connector');
 const { mapTableColumns } = require('../understanding/field-mapper');
+const { parseMoney, normalizeCurrencyCode } = require('../intelligence/money');
 
 const SAFE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
 const UNSUPPORTED_FILTER_KEYS = ['dietary', 'minRating', 'color', 'size', 'filterExpr', 'excludeCategory', 'excludeKeywords', 'minRamGb', 'brand'];
@@ -37,35 +38,21 @@ function qIdent(name) {
   return `"${String(name).replace(/"/g, '""')}"`;
 }
 
-function parseStrictNumeric(raw) {
-  if (raw === null || raw === undefined || raw === '') return null;
-  if (typeof raw === 'number') return Number.isFinite(raw) && raw >= 0 ? raw : null;
-  const s = String(raw).trim();
-  if (!s || /^(?:=|\+|-?infinity$|nan$)/i.test(s)) return null;
-  const stripped = s
-    .replace(/\b(?:rs\.|rs|inr|usd|eur|gbp|aud|cad|aed)(?=\s|\d|$)/gi, '')
-    .replace(/[₹$€£\s]/g, '');
-  if (/^\d+(?:\.\d+)?$/.test(stripped)) {
-    const n = Number(stripped);
-    return Number.isFinite(n) ? n : null;
-  }
-  if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(stripped) || /^\d{1,2}(?:,\d{2})*,\d{3}(?:\.\d+)?$/.test(stripped)) {
-    const n = Number(stripped.replace(/,/g, ''));
-    return Number.isFinite(n) ? n : null;
-  }
-  return null;
+function parseStrictNumeric(raw, explicitCurrency = null, defaultCurrency = 'INR') {
+  const m = parseMoney(raw, { explicitCurrency, defaultCurrency });
+  return m.ok && m.reliable ? m.amount : null;
 }
 
 function detectCurrencyCode(rawPrice, explicitCurrency, defaultCurrency = 'INR') {
-  if (explicitCurrency && String(explicitCurrency).trim()) {
-    return String(explicitCurrency).trim().toUpperCase();
+  if (rawPrice === null || rawPrice === undefined || String(rawPrice).trim() === '') {
+    if (explicitCurrency && String(explicitCurrency).trim()) {
+      return normalizeCurrencyCode(explicitCurrency);
+    }
+    return null;
   }
-  const s = String(rawPrice ?? '');
-  if (/\$|\busd\b/i.test(s)) return 'USD';
-  if (/€|\beur\b/i.test(s)) return 'EUR';
-  if (/£|\bgbp\b/i.test(s)) return 'GBP';
-  if (/₹|\binr\b|\brs\.?\b/i.test(s)) return 'INR';
-  return String(defaultCurrency || 'INR').toUpperCase();
+  const m = parseMoney(rawPrice, { explicitCurrency, defaultCurrency });
+  if (m.reason === 'currency_conflict') return '__CONFLICT__';
+  return m.currency || null;
 }
 
 function loadSqlite() {
@@ -128,7 +115,9 @@ class SqliteConnector extends BaseConnector {
     if (!fs.existsSync(dbPath)) throw new Error('SQLite database file not found.');
     const { DatabaseSync } = loadSqlite();
     const db = new DatabaseSync(dbPath, { readOnly: true });
-    db.function('ec_num', { deterministic: true }, val => parseStrictNumeric(val));
+    db.function('ec_num', { deterministic: true }, (val, explicitCur) => {
+      return parseStrictNumeric(val, explicitCur, this.defaultCurrency);
+    });
     db.function('ec_cur', { deterministic: true }, (rawPrice, explicitCur) => {
       return detectCurrencyCode(rawPrice, explicitCur, this.defaultCurrency);
     });
@@ -161,6 +150,14 @@ class SqliteConnector extends BaseConnector {
     const expr = this._currencyExpr();
     const rows = db.prepare(`SELECT DISTINCT ${expr} AS c FROM ${qIdent(table)} ${whereSql}`).all(...values);
     return rows.map(r => r.c).filter(Boolean);
+  }
+
+  _numExpr(colSql) {
+    if (this.currencyColumn) {
+      const curSql = qIdent(assertIdent(this.currencyColumn, this.allowedFields, 'currencyColumn'));
+      return `ec_num(${colSql}, ${curSql})`;
+    }
+    return `ec_num(${colSql}, NULL)`;
   }
 
   _buildWhereClause(params = {}, context = {}, cols = [], db = null, table = null) {
@@ -213,22 +210,24 @@ class SqliteConnector extends BaseConnector {
 
     if (params.maxPrice != null && params.maxPrice !== '' && Number.isFinite(Number(params.maxPrice))) {
       if (!this.priceColumn) throw new Error('UNSUPPORTED_FILTER: price column is not configured.');
-      const pCol = assertIdent(this.priceColumn, this.allowedFields, 'priceColumn');
-      where.push(`ec_num(${qIdent(pCol)}) IS NOT NULL AND ec_num(${qIdent(pCol)}) ${params.maxPriceInclusive === false ? '<' : '<='} ?`);
+      const pCol = qIdent(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'));
+      const pExpr = this._numExpr(pCol);
+      where.push(`${pExpr} IS NOT NULL AND ${pExpr} ${params.maxPriceInclusive === false ? '<' : '<='} ?`);
       values.push(Number(params.maxPrice));
     }
 
     if (params.minPrice != null && params.minPrice !== '' && Number.isFinite(Number(params.minPrice))) {
       if (!this.priceColumn) throw new Error('UNSUPPORTED_FILTER: price column is not configured.');
-      const pCol = assertIdent(this.priceColumn, this.allowedFields, 'priceColumn');
-      where.push(`ec_num(${qIdent(pCol)}) IS NOT NULL AND ec_num(${qIdent(pCol)}) ${params.minPriceInclusive === false ? '>' : '>='} ?`);
+      const pCol = qIdent(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'));
+      const pExpr = this._numExpr(pCol);
+      where.push(`${pExpr} IS NOT NULL AND ${pExpr} ${params.minPriceInclusive === false ? '>' : '>='} ?`);
       values.push(Number(params.minPrice));
     }
 
     if (params.inStockOnly) {
       if (!this.stockColumn) throw new Error('UNSUPPORTED_FILTER: stock column is not configured.');
       const sCol = assertIdent(this.stockColumn, this.allowedFields, 'stockColumn');
-      where.push(`ec_num(${qIdent(sCol)}) > 0`);
+      where.push(`ec_num(${qIdent(sCol)}, NULL) > 0`);
     }
 
     if (params.query) {
@@ -323,10 +322,10 @@ class SqliteConnector extends BaseConnector {
 
       let orderSql = '';
       if (params.sortBy === 'price_asc' && this.priceColumn) {
-        const pExpr = `ec_num(${qIdent(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'))})`;
+        const pExpr = this._numExpr(qIdent(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn')));
         orderSql = `ORDER BY ${pExpr} IS NULL ASC, ${pExpr} ASC${tieCol ? `, ${tieCol} ASC` : ''}`;
       } else if (params.sortBy === 'price_desc' && this.priceColumn) {
-        const pExpr = `ec_num(${qIdent(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn'))})`;
+        const pExpr = this._numExpr(qIdent(assertIdent(this.priceColumn, this.allowedFields, 'priceColumn')));
         orderSql = `ORDER BY ${pExpr} IS NULL ASC, ${pExpr} DESC${tieCol ? `, ${tieCol} ASC` : ''}`;
       } else if (tieCol) {
         orderSql = `ORDER BY ${tieCol} ASC`;
@@ -342,10 +341,12 @@ class SqliteConnector extends BaseConnector {
       const records = rawRows.map(r => {
         const out = projectRecord(r, this.allowedFields);
         if (this.priceColumn && out[this.priceColumn] !== undefined) {
-          const parsed = parseStrictNumeric(out[this.priceColumn]);
-          if (parsed !== null && out.price === undefined) out.price = parsed;
-          const cur = detectCurrencyCode(out[this.priceColumn], this.currencyColumn ? out[this.currencyColumn] : null, this.defaultCurrency);
-          if (out.currency === undefined) out.currency = cur;
+          const m = parseMoney(out[this.priceColumn], {
+            explicitCurrency: this.currencyColumn ? out[this.currencyColumn] : null,
+            defaultCurrency: this.defaultCurrency
+          });
+          if (m.ok && m.reliable && out.price === undefined) out.price = m.amount;
+          if (m.currency && out.currency === undefined) out.currency = m.currency;
         }
         return out;
       });
@@ -400,9 +401,11 @@ class SqliteConnector extends BaseConnector {
         }
       }
 
+      const isPriceAgg = this.priceColumn && colName === this.priceColumn;
+      const numSql = isPriceAgg ? this._numExpr(colSql) : `ec_num(${colSql}, NULL)`;
       const row = db.prepare(
-        `SELECT ${opUpper}(ec_num(${colSql})) AS value,
-                SUM(CASE WHEN ${colSql} IS NOT NULL AND TRIM(CAST(${colSql} AS TEXT)) != '' AND ec_num(${colSql}) IS NULL THEN 1 ELSE 0 END) AS badCount
+        `SELECT ${opUpper}(${numSql}) AS value,
+                SUM(CASE WHEN ${colSql} IS NOT NULL AND TRIM(CAST(${colSql} AS TEXT)) != '' AND ${numSql} IS NULL THEN 1 ELSE 0 END) AS badCount
          FROM ${qIdent(table)} ${whereSql}`
       ).get(...values);
 
