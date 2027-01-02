@@ -13,7 +13,15 @@ const DEFAULT_USAGE_FILE = path.join(__dirname, '..', '..', 'data', 'store', 'ai
 class UsageTracker {
   constructor(options = {}) {
     this.dailyGlobalCap = Math.max(0, Number(options.dailyGlobalCap ?? process.env.DAILY_AI_REQUEST_CAP) || 0);
+    this.dailyBusinessCap = Math.max(0, Number(options.dailyBusinessCap ?? process.env.DAILY_BUSINESS_AI_CAP) || 0);
+    this.sessionCap = Math.max(0, Number(options.sessionCap ?? process.env.SESSION_AI_REQUEST_CAP) || 0);
+    this.maxConcurrent = Math.max(0, Number(options.maxConcurrent ?? process.env.MAX_CONCURRENT_AI_REQUESTS) || 0);
+    this.dailyInputTokenCap = Math.max(0, Number(options.dailyInputTokenCap ?? process.env.DAILY_INPUT_TOKEN_CAP) || 0);
+    this.dailyOutputTokenCap = Math.max(0, Number(options.dailyOutputTokenCap ?? process.env.DAILY_OUTPUT_TOKEN_CAP) || 0);
+    this.maxProviderRounds = Math.max(1, Number(options.maxProviderRounds ?? process.env.MAX_AI_PROVIDER_ROUNDS) || 3);
     this.persistPath = options.persistPath === null ? null : (options.persistPath || DEFAULT_USAGE_FILE);
+    this.inFlight = 0;
+    this.bySession = new Map();
     this.reset();
     this.load();
   }
@@ -32,8 +40,11 @@ class UsageTracker {
     this.inputTokens = 0;
     this.outputTokens = 0;
     this.byBusiness = new Map();
+    this.bySession = new Map();
     this.byProvider = new Map();
     this.failuresByProvider = new Map();
+    this.rejectedResponses = 0;
+    this.quotaExhaustedCount = 0;
   }
 
   load() {
@@ -75,14 +86,103 @@ class UsageTracker {
     if (this.day !== this.dayKey()) this.reset();
   }
 
-  canCallCloud() {
+  canCallCloud({ configId = null, sessionId = null } = {}) {
     this.rollDayIfNeeded();
     if (this.dailyGlobalCap > 0 && this.cloudRequests >= this.dailyGlobalCap) return false;
+    if (this.dailyBusinessCap > 0 && configId && (this.byBusiness.get(configId) || 0) >= this.dailyBusinessCap) return false;
+    if (this.sessionCap > 0 && sessionId && (this.bySession.get(sessionId) || 0) >= this.sessionCap) return false;
+    if (this.maxConcurrent > 0 && this.inFlight >= this.maxConcurrent) return false;
+    if (this.dailyInputTokenCap > 0 && this.inputTokens >= this.dailyInputTokenCap) return false;
+    if (this.dailyOutputTokenCap > 0 && this.outputTokens >= this.dailyOutputTokenCap) return false;
     return true;
   }
 
-  canMakeCloudCall() {
-    return this.canCallCloud();
+  canMakeCloudCall(opts = {}) {
+    return this.canCallCloud(opts);
+  }
+
+  /**
+   * Atomically reserves quota BEFORE invoking a cloud AI provider so concurrent
+   * calls, retries, tool rounds, and rejected responses cannot exceed budgets.
+   */
+  reserveCloudCall({ configId = 'default', sessionId = 'anon', estimatedRounds = 1 } = {}) {
+    this.rollDayIfNeeded();
+    const rounds = Math.max(1, Math.min(this.maxProviderRounds, Number(estimatedRounds) || 1));
+    if (this.dailyGlobalCap > 0 && (this.cloudRequests + rounds) > this.dailyGlobalCap) {
+      this.quotaExhaustedCount += 1;
+      return { ok: false, reason: 'daily_global_cap' };
+    }
+    if (this.dailyBusinessCap > 0 && ((this.byBusiness.get(configId) || 0) + rounds) > this.dailyBusinessCap) {
+      this.quotaExhaustedCount += 1;
+      return { ok: false, reason: 'daily_business_cap' };
+    }
+    if (this.sessionCap > 0 && sessionId && ((this.bySession.get(sessionId) || 0) + rounds) > this.sessionCap) {
+      this.quotaExhaustedCount += 1;
+      return { ok: false, reason: 'session_cap' };
+    }
+    if (this.maxConcurrent > 0 && this.inFlight >= this.maxConcurrent) {
+      this.quotaExhaustedCount += 1;
+      return { ok: false, reason: 'concurrency_limit' };
+    }
+    if (this.dailyInputTokenCap > 0 && this.inputTokens >= this.dailyInputTokenCap) {
+      this.quotaExhaustedCount += 1;
+      return { ok: false, reason: 'daily_input_token_cap' };
+    }
+    if (this.dailyOutputTokenCap > 0 && this.outputTokens >= this.dailyOutputTokenCap) {
+      this.quotaExhaustedCount += 1;
+      return { ok: false, reason: 'daily_output_token_cap' };
+    }
+
+    this.inFlight += 1;
+    this.visitorMessages += 1;
+    this.cloudRequests += rounds;
+    this.byBusiness.set(configId, (this.byBusiness.get(configId) || 0) + rounds);
+    if (sessionId) this.bySession.set(sessionId, (this.bySession.get(sessionId) || 0) + rounds);
+
+    return {
+      ok: true,
+      configId,
+      sessionId,
+      reservedRounds: rounds,
+      finalized: false
+    };
+  }
+
+  /**
+   * Finalizes an atomic reservation — ALWAYS counts billable attempts, retries,
+   * tool rounds, tokens, AND rejected provider outputs!
+   */
+  finalizeCloudCall(reservation, { provider = 'unknown', inputTokens = 0, outputTokens = 0, actualRounds = 1, toolCalls = 0, status = 'ok', errorCode = 'unknown' } = {}) {
+    if (!reservation || reservation.finalized) return;
+    reservation.finalized = true;
+    this.rollDayIfNeeded();
+    this.inFlight = Math.max(0, this.inFlight - 1);
+
+    const rounds = Math.max(1, Number(actualRounds) || reservation.reservedRounds);
+    const delta = rounds - reservation.reservedRounds;
+    if (delta !== 0) {
+      this.cloudRequests = Math.max(0, this.cloudRequests + delta);
+      this.byBusiness.set(reservation.configId, Math.max(0, (this.byBusiness.get(reservation.configId) || 0) + delta));
+      if (reservation.sessionId) {
+        this.bySession.set(reservation.sessionId, Math.max(0, (this.bySession.get(reservation.sessionId) || 0) + delta));
+      }
+    }
+    if (toolCalls > 0) this.toolRounds += Math.max(0, rounds - 1);
+    this.inputTokens += Math.max(0, Number(inputTokens) || 0);
+    this.outputTokens += Math.max(0, Number(outputTokens) || 0);
+    this.byProvider.set(provider, (this.byProvider.get(provider) || 0) + rounds);
+
+    if (status === 'rejected') {
+      this.rejectedResponses += 1;
+      this.providerFailures += 1;
+      const key = `${provider}:${errorCode}`;
+      this.failuresByProvider.set(key, (this.failuresByProvider.get(key) || 0) + 1);
+    } else if (status === 'error') {
+      this.providerFailures += 1;
+      const key = `${provider}:${errorCode}`;
+      this.failuresByProvider.set(key, (this.failuresByProvider.get(key) || 0) + 1);
+    }
+    this.save();
   }
 
   recordCloudCall({ configId = 'default', provider = 'unknown', inputTokens = 0, outputTokens = 0, providerRounds = 1, toolCalls = 0 } = {}) {
@@ -121,6 +221,12 @@ class UsageTracker {
       cloudRequests: this.cloudRequests,
       toolRounds: this.toolRounds,
       dailyCap: this.dailyGlobalCap > 0 ? this.dailyGlobalCap : null,
+      dailyBusinessCap: this.dailyBusinessCap > 0 ? this.dailyBusinessCap : null,
+      sessionCap: this.sessionCap > 0 ? this.sessionCap : null,
+      maxConcurrent: this.maxConcurrent > 0 ? this.maxConcurrent : null,
+      inFlight: this.inFlight,
+      rejectedResponses: this.rejectedResponses,
+      quotaExhaustedCount: this.quotaExhaustedCount,
       localCallsAvoided: this.localAvoided,
       providerFailures: this.providerFailures,
       inputTokens: this.inputTokens,

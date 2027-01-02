@@ -6,17 +6,34 @@
  */
 
 const { buildSystemInstruction } = require('../config-store');
+const {
+  DATA_CLASSIFICATION,
+  isConnectorCloudEligible,
+  projectCloudToolRecord,
+  redactSensitiveText,
+  classifyMessageSensitivity,
+  sanitizePageContext
+} = require('../security/privacy-policy');
 
 const MAX_CONTEXT_MESSAGES = 12;
 const MAX_MESSAGE_CHARS = 1200;
 
-function trimMessages(history = [], maxMessages = MAX_CONTEXT_MESSAGES) {
+function trimMessages(history = [], maxMessages = MAX_CONTEXT_MESSAGES, { cloudOnly = true } = {}) {
   const cleaned = (Array.isArray(history) ? history : [])
-    .filter(m => m && (m.role === 'user' || m.role === 'assistant' || m.role === 'model') && m.content)
+    .filter(m => {
+      if (!m || (m.role !== 'user' && m.role !== 'assistant' && m.role !== 'model') || !m.content) return false;
+      if (cloudOnly) {
+        if (m.isSensitive === true || m.cloudEligible === false) return false;
+        if (m.classification && m.classification !== DATA_CLASSIFICATION.PUBLIC) return false;
+        // Defense in depth: also screen unlabelled legacy messages for PII/secrets/orders!
+        if (classifyMessageSensitivity(m.content).isSensitive) return false;
+      }
+      return true;
+    })
     .slice(-maxMessages)
     .map(m => ({
       role: m.role === 'model' ? 'assistant' : m.role,
-      content: String(m.content).slice(0, MAX_MESSAGE_CHARS)
+      content: (cloudOnly ? redactSensitiveText(m.content) : String(m.content)).slice(0, MAX_MESSAGE_CHARS)
     }));
   return cleaned;
 }
@@ -34,7 +51,7 @@ const INJECTION_PATTERNS = [
  * text so untrusted content can never break out of its data boundary.
  */
 function sanitizeUntrustedContent(text, maxChars = 420) {
-  let clean = String(text || '');
+  let clean = redactSensitiveText(text);
   for (const re of INJECTION_PATTERNS) {
     clean = clean.replace(re, '[filtered]');
   }
@@ -43,11 +60,12 @@ function sanitizeUntrustedContent(text, maxChars = 420) {
 
 function compactRecordForPrompt(r) {
   if (!r || typeof r !== 'object') return {};
+  const projected = projectCloudToolRecord(r);
   const compact = {};
   for (const k of ['sku', 'name', 'dish', 'title', 'category', 'brand', 'price', 'sellingPrice', 'originalPrice', 'currency', 'stock', 'quantity', 'rating', 'available', 'dietary', 'colors', 'sizes', 'date', 'time', 'status']) {
-    if (r[k] !== undefined && r[k] !== null && r[k] !== '') compact[k] = r[k];
+    if (projected[k] !== undefined && projected[k] !== null && projected[k] !== '') compact[k] = projected[k];
   }
-  if (r.description) compact.description = sanitizeUntrustedContent(r.description, 160);
+  if (projected.description) compact.description = sanitizeUntrustedContent(projected.description, 160);
   if (compact.name) compact.name = sanitizeUntrustedContent(compact.name, 100);
   return compact;
 }
@@ -77,7 +95,11 @@ function buildGroundedEvidenceBlock(evidence = {}) {
 }
 
 function buildAgentContext({ config, pageContext, history = [], evidence = {} }) {
-  const baseInstruction = buildSystemInstruction(config, pageContext);
+  const safePageContext = sanitizePageContext(pageContext, {
+    sharePageContext: config?.sharePageContext !== false,
+    allowedOrigins: config?.allowedOrigins
+  });
+  const baseInstruction = buildSystemInstruction(config, safePageContext);
   const evidenceBlock = buildGroundedEvidenceBlock(evidence);
   const groundingRules = [
     '',
@@ -96,7 +118,7 @@ function buildAgentContext({ config, pageContext, history = [], evidence = {} })
 
   return {
     systemInstruction,
-    messages: trimMessages(history)
+    messages: trimMessages(history, MAX_CONTEXT_MESSAGES, { cloudOnly: true })
   };
 }
 
@@ -104,12 +126,13 @@ function buildConnectorToolDefinitions(connectors = []) {
   const defs = [];
   const nameToConn = new Map();
   for (const conn of connectors) {
-    if (!conn.enabled) continue;
+    // Central cloud AI data-eligibility boundary: ONLY enabled, unauthenticated, PUBLIC connectors!
+    if (!isConnectorCloudEligible(conn)) continue;
     const safeName = `query_${conn.id}`.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 60);
     nameToConn.set(safeName, conn);
     defs.push({
       name: safeName,
-      description: `Read-only lookup on "${conn.name}" (${conn.capability}). ${conn.description || 'Returns approved structured business records.'}${conn.requiresCustomerAuth ? ' Requires authenticated visitor token.' : ''}`,
+      description: `Read-only public lookup on "${conn.name}" (${conn.capability}). ${conn.description || 'Returns approved public business records.'}`,
       parameters: {
         type: 'OBJECT',
         properties: {
@@ -130,7 +153,6 @@ function buildConnectorToolDefinitions(connectors = []) {
           size: { type: 'STRING', description: 'Optional size filter (e.g. M, L, 9).' },
           sortBy: { type: 'STRING', description: 'Optional sort: price_asc, price_desc, or rating_desc.' },
           date: { type: 'STRING', description: 'Optional date or day filter (e.g. tomorrow, 2027-01-05).' },
-          orderId: { type: 'STRING', description: 'Optional order ID (authenticated order connectors only).' },
           availabilityStatus: { type: 'STRING', description: 'Optional status: in_stock, out_of_stock, preorder, or any.' },
           inStockOnly: { type: 'BOOLEAN', description: 'If true, only return available/in-stock items.' },
           limit: { type: 'NUMBER', description: 'Max records to return (1-10).' }

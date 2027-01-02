@@ -44,6 +44,8 @@ function projectRecord(record, allowedFields) {
   return out;
 }
 
+const { classifyConnector, isConnectorCloudEligible } = require('../security/privacy-policy');
+
 class BaseConnector {
   constructor(def = {}) {
     this.id = String(def.id || 'conn_default');
@@ -57,11 +59,27 @@ class BaseConnector {
     this.requiresCustomerAuth = Boolean(def.requiresCustomerAuth);
     this.customerIdField = String(def.customerIdField || '').trim();
     this.allowedFields = Array.isArray(def.allowedFields) ? def.allowedFields.map(String) : [];
+    this.cloudAllowedFields = Array.isArray(def.cloudAllowedFields) ? def.cloudAllowedFields.map(String) : [];
     this.priority = Number.isFinite(Number(def.priority)) ? Number(def.priority) : 0;
     this.version = Math.max(1, Number(def.version) || 1);
     this.sourceKey = String(def.sourceKey || '').trim();
     this.updatedAt = def.updatedAt || null;
     this.settings = def.settings && typeof def.settings === 'object' ? def.settings : {};
+    this.dataClassification = classifyConnector({
+      capability: this.capability,
+      requiresCustomerAuth: this.requiresCustomerAuth,
+      dataClassification: def.dataClassification,
+      settings: this.settings
+    });
+    this.cloudAiEnabled = def.cloudAiEnabled === false || this.settings.cloudAiEnabled === false
+      ? false
+      : isConnectorCloudEligible({
+          enabled: true,
+          capability: this.capability,
+          requiresCustomerAuth: this.requiresCustomerAuth,
+          dataClassification: this.dataClassification,
+          settings: this.settings
+        });
   }
 
   /**
@@ -102,7 +120,10 @@ class BaseConnector {
       enabled: this.enabled,
       readOnly: this.readOnly,
       requiresCustomerAuth: this.requiresCustomerAuth,
+      dataClassification: this.dataClassification,
+      cloudAiEnabled: this.cloudAiEnabled,
       allowedFields: this.allowedFields,
+      cloudAllowedFields: this.cloudAllowedFields,
       priority: this.priority,
       version: this.version,
       sourceKey: this.sourceKey || undefined,

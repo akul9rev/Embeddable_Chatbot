@@ -688,16 +688,52 @@ class StorageAdapter {
     return true;
   }
 
-  // ---------- Conversations (optional audit/owner view) ----------
+  // ---------- Conversations (opt-in audit/owner view with redaction & retention) ----------
 
-  async saveConversation(session) {
+  async pruneExpiredConversations(retentionDays = 30) {
     await this.ensureReady();
+    const days = Math.min(365, Math.max(1, Number(retentionDays) || 30));
+    const cutoffIso = new Date(Date.now() - days * 86400 * 1000).toISOString();
+    if (this.dbReady && this.pool) {
+      const res = await this.pool.query(
+        'DELETE FROM ec_conversations WHERE updated_at < $1',
+        [cutoffIso]
+      );
+      return res.rowCount || 0;
+    }
+    const list = readJsonFile(this.file('conversations.json'), []);
+    const kept = list.filter(c => String(c.updatedAt || c.createdAt || '') >= cutoffIso);
+    const removed = list.length - kept.length;
+    if (removed > 0) writeJsonAtomic(this.file('conversations.json'), kept);
+    return removed;
+  }
+
+  async saveConversation(session, options = {}) {
+    await this.ensureReady();
+    // Never store sensitive private order responses, credentials, or API keys in generic history!
+    const safeMessages = (session.messages || [])
+      .slice(-60)
+      .filter(m => m && (m.role === 'user' || m.role === 'assistant'))
+      .map(m => {
+        const sensitive = Boolean(
+          m.isSensitive ||
+          m.cloudEligible === false ||
+          (m.classification && m.classification !== 'PUBLIC')
+        );
+        return {
+          role: m.role,
+          content: sensitive ? '[sensitive message omitted]' : redactPii(m.content),
+          timestamp: m.timestamp || new Date().toISOString(),
+          classification: m.classification || (sensitive ? 'CUSTOMER_PRIVATE' : 'PUBLIC'),
+          isSensitive: sensitive
+        };
+      });
     const record = {
       sessionId: session.id,
       configId: session.configId || 'default',
-      messages: (session.messages || []).slice(-60),
+      messages: safeMessages,
       resolved: Boolean(session.resolved),
-      messageCount: (session.messages || []).length,
+      messageCount: safeMessages.length,
       createdAt: session.createdAt || new Date().toISOString(),
       updatedAt: session.lastActivity || new Date().toISOString()
     };
@@ -712,14 +748,20 @@ class StorageAdapter {
            updated_at = NOW()`,
         [record.sessionId, record.configId, JSON.stringify(record.messages), record.resolved, record.messageCount, record.createdAt, record.updatedAt]
       );
+      if (options.retentionDays) {
+        await this.pruneExpiredConversations(options.retentionDays).catch(() => {});
+      }
       return record;
     }
 
     const list = readJsonFile(this.file('conversations.json'), []);
-    const idx = list.findIndex(c => c.sessionId === record.sessionId && c.configId === record.configId);
-    if (idx === -1) list.push(record);
-    else list[idx] = { ...list[idx], ...record, resolved: list[idx].resolved };
-    writeJsonAtomic(this.file('conversations.json'), list.slice(-500));
+    const retentionDays = Number(options.retentionDays) || 30;
+    const cutoffIso = new Date(Date.now() - Math.min(365, Math.max(1, retentionDays)) * 86400 * 1000).toISOString();
+    const fresh = list.filter(c => String(c.updatedAt || c.createdAt || '') >= cutoffIso);
+    const idx = fresh.findIndex(c => c.sessionId === record.sessionId && c.configId === record.configId);
+    if (idx === -1) fresh.push(record);
+    else fresh[idx] = { ...fresh[idx], ...record, resolved: fresh[idx].resolved };
+    writeJsonAtomic(this.file('conversations.json'), fresh.slice(-500));
     return record;
   }
 

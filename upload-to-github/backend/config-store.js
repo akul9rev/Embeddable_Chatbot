@@ -3,6 +3,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
+const { sanitizePageContext } = require('./security/privacy-policy');
+
 const CONFIG_DIR = path.join(__dirname, 'configs');
 const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 const COLOR_HEX_PATTERN = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
@@ -298,6 +300,11 @@ function normalizeConfig(raw = {}, fallbackId = 'default') {
     location: String(raw.location || '').trim().slice(0, 240),
     rating: String(raw.rating || '').trim().slice(0, 120),
     privacyNotice: String(raw.privacyNotice || 'We use your contact details only to respond to your enquiry.').trim().slice(0, 300),
+    privacyPolicyUrl: sanitizeSafeUrl(raw.privacyPolicyUrl || ''),
+    sharePageContext: raw.sharePageContext !== false,
+    storeConversations: Boolean(raw.storeConversations),
+    retentionDays: sanitizeNumber(raw.retentionDays, 1, 365, 30),
+    allowCloudAi: raw.allowCloudAi !== false,
     allowedOrigins: Array.isArray(raw.allowedOrigins)
       ? raw.allowedOrigins.map(o => String(o).trim()).filter(Boolean).slice(0, 30)
       : [],
@@ -518,12 +525,18 @@ function buildSystemInstruction(rawConfig = {}, pageContext = null) {
   parts.push(`=== APPROVED BUSINESS DATA ===\n${facts.join('\n\n')}\n=== END APPROVED BUSINESS DATA ===`);
 
   if (pageContext && typeof pageContext === 'object') {
-    const safeTitle = String(pageContext.title || '').slice(0, 160);
-    const safeUrl = sanitizeSafeUrl(pageContext.url || '');
-    if (safeTitle || safeUrl) {
-      parts.push(
-        `Current page visitor is viewing: ${safeTitle ? `"${safeTitle}"` : ''}${safeUrl ? ` (${safeUrl})` : ''}`
-      );
+    const cleanCtx = sanitizePageContext(pageContext, {
+      sharePageContext: config.sharePageContext !== false,
+      allowedOrigins: config.allowedOrigins
+    });
+    if (cleanCtx) {
+      const safeTitle = cleanCtx.title || '';
+      const safeUrl = cleanCtx.url || cleanCtx.pathname || '';
+      if (safeTitle || safeUrl) {
+        parts.push(
+          `Current page visitor is viewing: ${safeTitle ? `"${safeTitle}"` : ''}${safeUrl ? ` (${safeUrl})` : ''}`
+        );
+      }
     }
   }
 

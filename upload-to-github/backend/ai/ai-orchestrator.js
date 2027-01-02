@@ -27,6 +27,13 @@ const { composeMultiSourceSupplement } = require('../understanding/multi-source'
 const { compressPassage } = require('../intelligence/hybrid-retriever');
 const { buildEvidenceRecords } = require('./evidence-builder');
 const { LatencyMetrics } = require('./latency-metrics');
+const {
+  DATA_CLASSIFICATION,
+  classifyMessageSensitivity,
+  isConnectorCloudEligible,
+  projectCloudToolRecord,
+  sanitizePageContext
+} = require('../security/privacy-policy');
 
 const EXACT_DETERMINISTIC_INTENTS = new Set([
   'orders',
@@ -90,6 +97,20 @@ class AiOrchestrator {
     const startMs = Date.now();
     const timings = { planMs: 0, toolMs: 0, retrievalMs: 0, modelMs: 0, validationMs: 0 };
     const configId = config?.id || 'default';
+    const sessionId = session?.id || 'anon';
+    const msgSensitivity = classifyMessageSensitivity(message);
+    const safePageContext = sanitizePageContext(pageContext, {
+      sharePageContext: config?.sharePageContext !== false,
+      allowedOrigins: config?.allowedOrigins
+    });
+    // Strict privacy boundary: NEVER pass sensitive/private/secret prior turns to cloud AI!
+    const cloudEligibleHistory = (Array.isArray(priorHistory) ? priorHistory : []).filter(m =>
+      m &&
+      m.isSensitive !== true &&
+      m.cloudEligible !== false &&
+      (!m.classification || m.classification === DATA_CLASSIFICATION.PUBLIC) &&
+      !classifyMessageSensitivity(m.content).isSensitive
+    );
     const planStart = Date.now();
     const state = getSafeState(session, configId, verifiedCustomerId);
     const plan = buildQueryPlan(message, state);
@@ -119,11 +140,16 @@ class AiOrchestrator {
     const toolStart = Date.now();
     const toolHit = await routeWithDeterministicAgent(message, connectors, agentContext);
     timings.toolMs = Date.now() - toolStart;
+    const isSensitiveTurn = Boolean(msgSensitivity.isSensitive || toolHit?.isSensitive);
+    const turnClassification = toolHit?.isSensitive
+      ? DATA_CLASSIFICATION.CUSTOMER_PRIVATE
+      : msgSensitivity.classification;
     const activeCloud = this.registry.getActiveProvider();
 
     if (toolHit && toolHit.handled) {
       const shouldAvoidCloud =
-        toolHit.isSensitive ||
+        isSensitiveTurn ||
+        config?.allowCloudAi === false ||
         !activeCloud ||
         EXACT_DETERMINISTIC_INTENTS.has(toolHit.intent) && !/\b(best\s+for|recommend\s+for|occasion|rainy|wedding|gift\s+for|why\s+should|explain\s+in\s+detail)\b/i.test(message);
 
@@ -150,14 +176,16 @@ class AiOrchestrator {
           response: supplemented.text,
           cards: toolHit.cards || [],
           isAI: false,
-          source: toolHit.isSensitive ? 'local-sensitive' : (supplemented.sources.length ? 'local-multi-source' : 'local-structured'),
+          isSensitive: isSensitiveTurn,
+          classification: turnClassification,
+          source: isSensitiveTurn ? 'local-sensitive' : (supplemented.sources.length ? 'local-multi-source' : 'local-structured'),
           engine: this.embeddingService?.getActiveProfile() === 'smart' ? 'smart' : 'lite',
           toolsCalled: toolHit.toolUsed ? [toolHit.toolUsed] : [],
           matched: Boolean(toolHit.matched),
           intent: toolHit.intent,
           authRequired: Boolean(toolHit.authRequired),
           sources: [...(toolHit.sources || []), ...supplemented.sources],
-          evidence: toolHit.isSensitive ? [] : buildEvidenceRecords(toolHit.records || [], { sourceId: toolHit.toolUsed || 'connector' }),
+          evidence: isSensitiveTurn ? [] : buildEvidenceRecords(toolHit.records || [], { sourceId: toolHit.toolUsed || 'connector' }),
           countIsExact: toolHit.countIsExact,
           freshnessStatus: toolHit.freshnessStatus || 'current',
           unavailableSources: toolHit.unavailableSources || [],
@@ -202,16 +230,18 @@ class AiOrchestrator {
     const topHit = retrieval.hits[0] || null;
 
     // ------------------------------------------------------------------
-    // 4. Online AI Provider (only if configured, enabled, healthy, within budget)
+    // 4. Online AI Provider (ONLY if non-sensitive, approved, healthy, within atomic budget)
     // ------------------------------------------------------------------
+    const cloudEligibleConnectors = connectors.filter(isConnectorCloudEligible);
     const candidates = [activeCloud, this.registry.getAuthorizedFallbackProvider()].filter(Boolean);
-    if (candidates.length > 0 && this.usageTracker.canMakeCloudCall()) {
+    if (!isSensitiveTurn && config?.allowCloudAi !== false && candidates.length > 0 && this.usageTracker.canMakeCloudCall({ configId, sessionId })) {
+      const publicStructuredRecords = (toolHit?.records || []).filter(() => !toolHit?.isSensitive);
       const { systemInstruction, messages } = buildAgentContext({
         config,
-        pageContext,
-        history: [...priorHistory, { role: 'user', content: message }],
+        pageContext: safePageContext,
+        history: [...cloudEligibleHistory, { role: 'user', content: message, classification: DATA_CLASSIFICATION.PUBLIC, isSensitive: false, cloudEligible: true }],
         evidence: {
-          structuredRecords: toolHit?.records || [],
+          structuredRecords: publicStructuredRecords,
           retrievedChunks: retrieval.hits.map(h => ({
             sourceLabel: h.doc.sourceLabel,
             text: compressPassage(`${h.doc.title}: ${h.doc.text}`, message, 420)
@@ -220,12 +250,18 @@ class AiOrchestrator {
         }
       });
 
-      const { defs, nameToConn } = buildConnectorToolDefinitions(connectors);
+      const { defs, nameToConn } = buildConnectorToolDefinitions(cloudEligibleConnectors);
       const executeTool = async (fnName, fnArgs) => {
         const conn = nameToConn.get(fnName);
-        if (!conn) return { ok: false, error: 'unknown_tool' };
+        // Independent backend permission check — NEVER trust LLM tool call!
+        if (!conn || !isConnectorCloudEligible(conn)) return { ok: false, error: 'permission_denied' };
         try {
-          return await conn.query(fnArgs || {}, agentContext);
+          const out = await conn.query(fnArgs || {}, agentContext);
+          if (!out || !out.ok) return out || { ok: false, error: 'connector_unavailable' };
+          return {
+            ...out,
+            records: Array.isArray(out.records) ? out.records.map(r => projectCloudToolRecord(r, conn)) : []
+          };
         } catch {
           return { ok: false, error: 'connector_unavailable' };
         }
@@ -233,8 +269,11 @@ class AiOrchestrator {
 
       for (let i = 0; i < candidates.length; i += 1) {
         const provider = candidates[i];
+        const reservation = this.usageTracker.reserveCloudCall({ configId, sessionId, estimatedRounds: 1 });
+        if (!reservation.ok) break;
+        let finalized = false;
         try {
-          const collectedEvidence = [...(toolHit?.records || [])];
+          const collectedEvidence = [...publicStructuredRecords];
           const bufferedChunks = [];
           const mStart = Date.now();
           const result = await provider.generate({
@@ -268,19 +307,21 @@ class AiOrchestrator {
             knowledgeText
           });
           timings.validationMs += Date.now() - vStart;
+          const actualRounds = Math.max(1, Number(result.usage?.providerRequests) || 1);
           if (check.ok) {
             if (toolHit?.nextQueryState) {
               applyStateUpdate(session, toolHit.nextQueryState, configId, verifiedCustomerId);
             }
             this.registry.recordSuccess(provider.name);
-            this.usageTracker.recordCloudCall({
+            this.usageTracker.finalizeCloudCall(reservation, {
               provider: provider.name,
-              configId,
               inputTokens: result.usage?.inputTokens || 0,
               outputTokens: result.usage?.outputTokens || 0,
-              providerRounds: Number(result.usage?.providerRequests) || 1,
-              toolCalls: result.toolsCalled?.length || 0
+              actualRounds,
+              toolCalls: result.toolsCalled?.length || 0,
+              status: 'ok'
             });
+            finalized = true;
             if (typeof onChunk === 'function') {
               if (bufferedChunks.length > 0 && bufferedChunks.join('').trim() === check.text) {
                 for (const piece of bufferedChunks) onChunk(piece);
@@ -292,6 +333,8 @@ class AiOrchestrator {
               response: check.text,
               cards: toolHit?.cards || [],
               isAI: true,
+              isSensitive: false,
+              classification: DATA_CLASSIFICATION.PUBLIC,
               source: provider.name,
               model: result.model || provider.model,
               engine: provider.name,
@@ -307,14 +350,37 @@ class AiOrchestrator {
               avoidedCloudCall: false
             });
           }
-          // Invalid, leaked, or factually mismatched output — discard buffer cleanly & fall through!
-          // Do NOT trip the API-outage circuit breaker on a model content-validation rejection.
-          this.usageTracker.recordProviderFailure(provider.name, configId, check.reason || 'validation_failed');
+          // Invalid, leaked, or factually mismatched output — STILL count billable attempt & tokens!
+          this.usageTracker.finalizeCloudCall(reservation, {
+            provider: provider.name,
+            inputTokens: result.usage?.inputTokens || 0,
+            outputTokens: result.usage?.outputTokens || 0,
+            actualRounds,
+            toolCalls: result.toolsCalled?.length || 0,
+            status: 'rejected',
+            errorCode: check.reason || 'validation_failed'
+          });
+          finalized = true;
         } catch (err) {
           this.registry.recordFailure(provider.name);
-          this.usageTracker.recordProviderFailure(provider.name, configId, err?.code || 'unknown');
+          this.usageTracker.finalizeCloudCall(reservation, {
+            provider: provider.name,
+            actualRounds: 1,
+            status: 'error',
+            errorCode: err?.code || 'unknown'
+          });
+          finalized = true;
           if (i === 0 && candidates.length > 1 && typeof onStatus === 'function') {
             onStatus('Switching to backup AI provider…');
+          }
+        } finally {
+          if (!finalized) {
+            this.usageTracker.finalizeCloudCall(reservation, {
+              provider: provider.name,
+              actualRounds: 1,
+              status: 'error',
+              errorCode: 'aborted'
+            });
           }
         }
       }
@@ -391,6 +457,8 @@ class AiOrchestrator {
       response: finalAnswer,
       cards: [],
       isAI: false,
+      isSensitive: isSensitiveTurn,
+      classification: turnClassification,
       source,
       engine: retrieval.mode,
       confidence: topHit?.confidence || null,

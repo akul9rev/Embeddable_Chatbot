@@ -39,6 +39,12 @@ const { detectSchemaChanges } = require('./understanding/schema-monitor');
 const { BUSINESS_TEMPLATES } = require('./understanding/entity-detector');
 const { compileKnowledgeProfile } = require('./understanding/knowledge-compiler');
 const { analyzeSpreadsheetCsv, normalizeSpreadsheetRecords, applyBusinessRulesToRecords, buildHumanDiscoverySummary } = require('./understanding/business-discovery');
+const {
+  DATA_CLASSIFICATION,
+  classifyMessageSensitivity,
+  sanitizePageContext,
+  sanitizeLeadPageUrl
+} = require('./security/privacy-policy');
 
 const PACKAGE_JSON = require(path.join(__dirname, '..', 'package.json'));
 
@@ -49,7 +55,8 @@ const RATE_LIMIT_MAX_REQUESTS = Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 1
 const CHAT_RATE_LIMIT_MAX = Number(process.env.CHAT_RATE_LIMIT_MAX) || 30;
 const DAILY_AI_REQUEST_CAP = Math.max(0, Number(process.env.DAILY_AI_REQUEST_CAP) || 0);
 const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS) || 60 * 60 * 1000;
-const STORE_CONVERSATIONS = String(process.env.STORE_CONVERSATIONS || 'true').toLowerCase() !== 'false';
+const STORE_CONVERSATIONS = String(process.env.STORE_CONVERSATIONS || 'false').toLowerCase() === 'true';
+const CONVERSATION_RETENTION_DAYS = Math.min(365, Math.max(1, Number(process.env.CONVERSATION_RETENTION_DAYS) || 30));
 const MAX_MESSAGE_LENGTH = 4000;
 const MAX_HISTORY_TURNS = 20;
 const MAX_SESSIONS = 2000;
@@ -304,9 +311,26 @@ function invalidateConfigCaches(configId) {
   }
 }
 
-async function recordChatOutcome({ config, session, message, replyText, matched, isAI, source }) {
+async function recordChatOutcome({ config, session, message, replyText, matched, isAI, source, isSensitive = false, classification = DATA_CLASSIFICATION.PUBLIC }) {
   const nowIso = new Date().toISOString();
-  session.messages.push({ role: 'assistant', content: replyText, timestamp: nowIso });
+  const cloudEligible = !isSensitive && classification === DATA_CLASSIFICATION.PUBLIC;
+  // Also ensure the preceding user message carries the final turn sensitivity label
+  if (session.messages.length > 0 && session.messages[session.messages.length - 1].role === 'user') {
+    const lastUser = session.messages[session.messages.length - 1];
+    if (isSensitive) {
+      lastUser.isSensitive = true;
+      lastUser.cloudEligible = false;
+      lastUser.classification = classification;
+    }
+  }
+  session.messages.push({
+    role: 'assistant',
+    content: replyText,
+    timestamp: nowIso,
+    classification,
+    isSensitive,
+    cloudEligible
+  });
   // Enforce bounded conversation history (MAX_HISTORY_TURNS user+assistant pairs)
   const maxMsgs = MAX_HISTORY_TURNS * 2;
   if (session.messages.length > maxMsgs) {
@@ -315,14 +339,16 @@ async function recordChatOutcome({ config, session, message, replyText, matched,
   session.lastActivity = nowIso;
   session.lastActivityMs = Date.now();
 
-  if (STORE_CONVERSATIONS && !config.isDemo) {
-    storage.saveConversation(session).catch(() => {});
+  const shouldStore = (STORE_CONVERSATIONS || config.storeConversations === true) && !config.isDemo;
+  if (shouldStore) {
+    const retentionDays = Number(config.retentionDays) || CONVERSATION_RETENTION_DAYS;
+    storage.saveConversation(session, { retentionDays }).catch(() => {});
   }
 
   storage.recordEvent(config.id, 'message', session.id, { source }).catch(() => {});
   storage.recordEvent(config.id, isAI ? 'ai_reply' : 'fallback_reply', session.id, { matched }).catch(() => {});
 
-  if (!matched && !/\b(hi|hello|hey|thanks|bye)\b/i.test(message)) {
+  if (!matched && !isSensitive && !/\b(hi|hello|hey|thanks|bye)\b/i.test(message)) {
     storage.recordUnanswered(config.id, message).catch(() => {});
   }
 }
@@ -416,7 +442,19 @@ app.post('/api/chat', chatRateLimit, async (req, res) => {
   const rawCustomerToken = req.body?.customerToken || req.get('X-Customer-Token') || '';
   const verifiedCustomer = verifyCustomerToken(rawCustomerToken, config.id);
 
-  session.messages.push({ role: 'user', content: message, timestamp: new Date().toISOString() });
+  const safePageContext = sanitizePageContext(pageContext, {
+    sharePageContext: config.sharePageContext !== false,
+    allowedOrigins: config.allowedOrigins
+  });
+  const msgSens = classifyMessageSensitivity(message);
+  session.messages.push({
+    role: 'user',
+    content: message,
+    timestamp: new Date().toISOString(),
+    classification: msgSens.classification,
+    isSensitive: msgSens.isSensitive,
+    cloudEligible: msgSens.cloudEligible
+  });
 
   const result = await orchestrator.handleMessage({
     message,
@@ -425,7 +463,7 @@ app.post('/api/chat', chatRateLimit, async (req, res) => {
     priorHistory,
     connectors,
     verifiedCustomerId: verifiedCustomer ? verifiedCustomer.customerId : null,
-    pageContext
+    pageContext: safePageContext
   });
 
   await recordChatOutcome({
@@ -435,7 +473,9 @@ app.post('/api/chat', chatRateLimit, async (req, res) => {
     replyText: result.response,
     matched: result.matched,
     isAI: result.isAI,
-    source: result.source
+    source: result.source,
+    isSensitive: Boolean(result.isSensitive || msgSens.isSensitive),
+    classification: result.classification || msgSens.classification
   });
 
   return res.json({
@@ -479,7 +519,19 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
   const rawCustomerToken = req.body?.customerToken || req.get('X-Customer-Token') || '';
   const verifiedCustomer = verifyCustomerToken(rawCustomerToken, config.id);
 
-  session.messages.push({ role: 'user', content: message, timestamp: new Date().toISOString() });
+  const safePageContext = sanitizePageContext(pageContext, {
+    sharePageContext: config.sharePageContext !== false,
+    allowedOrigins: config.allowedOrigins
+  });
+  const msgSens = classifyMessageSensitivity(message);
+  session.messages.push({
+    role: 'user',
+    content: message,
+    timestamp: new Date().toISOString(),
+    classification: msgSens.classification,
+    isSensitive: msgSens.isSensitive,
+    cloudEligible: msgSens.cloudEligible
+  });
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -513,7 +565,7 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
     priorHistory,
     connectors,
     verifiedCustomerId: verifiedCustomer ? verifiedCustomer.customerId : null,
-    pageContext,
+    pageContext: safePageContext,
     signal: controller.signal,
     onStatus: statusText => sendEvent('status', { text: statusText }),
     onChunk: chunkText => {
@@ -548,7 +600,9 @@ app.post('/api/chat/stream', chatRateLimit, async (req, res) => {
     replyText: result.response,
     matched: result.matched,
     isAI: result.isAI,
-    source: result.source
+    source: result.source,
+    isSensitive: Boolean(result.isSensitive || msgSens.isSensitive),
+    classification: result.classification || msgSens.classification
   });
 
   sendEvent('done', {
@@ -607,8 +661,12 @@ app.post('/api/leads', rateLimit, async (req, res, next) => {
     const preferredContact = typeof req.body?.preferredContact === 'string' ? req.body.preferredContact.trim().slice(0, 40) : '';
     const sessionId = sanitizeSessionId(req.body?.sessionId);
     const configId = sanitizeConfigId(req.body?.configId || 'default');
-    const pageUrl = typeof req.body?.pageUrl === 'string' ? req.body.pageUrl.trim().slice(0, 300) : '';
-    const consentGiven = req.body?.consentGiven === undefined ? true : req.body.consentGiven === true;
+    const leadCfg = await storage.getWidgetConfig(configId, { includeDraft: false }).catch(() => null);
+    const pageUrl = sanitizeLeadPageUrl(req.body?.pageUrl, {
+      allowedOrigins: leadCfg?.allowedOrigins
+    });
+    // Privacy-first explicit affirmative consent: missing or false consent is REJECTED!
+    const consentGiven = req.body?.consentGiven === true;
 
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return res.status(400).json({ success: false, error: 'Please enter a valid email address.' });
