@@ -39,6 +39,9 @@ const { detectSchemaChanges } = require('./understanding/schema-monitor');
 const { BUSINESS_TEMPLATES } = require('./understanding/entity-detector');
 const { compileKnowledgeProfile } = require('./understanding/knowledge-compiler');
 const { analyzeSpreadsheetCsv, normalizeSpreadsheetRecords, applyBusinessRulesToRecords, buildHumanDiscoverySummary } = require('./understanding/business-discovery');
+const { discoverIntegrationPath } = require('./understanding/platform-assistant');
+const { recommendStorage } = require('./storage/storage-recommender');
+const { migrateJsonDirToAdapter } = require('./storage/migration-tool');
 const {
   DATA_CLASSIFICATION,
   classifyMessageSensitivity,
@@ -1707,6 +1710,82 @@ app.post('/api/understanding/summary', authenticateAdmin, async (req, res) => {
   const profile = await profileStore.getAsync(configId);
   const summary = buildHumanDiscoverySummary({ config, connectors, profile, rowCounts: req.body?.rowCounts || {} });
   return res.json({ success: true, summary });
+});
+
+app.post('/api/understanding/discover-path', authenticateAdmin, (req, res) => {
+  const result = discoverIntegrationPath(req.body || {});
+  return res.json({ success: true, ...result });
+});
+
+// =====================================================================
+// OWNER-CONTROLLED STORAGE TRANSPARENCY, RECOMMENDATION, BACKUP & EXPORT
+// =====================================================================
+
+app.get('/api/admin/storage/summary', authenticateAdmin, async (req, res, next) => {
+  try {
+    const summary = await storage.getStorageSummary();
+    const health = await storage.healthCheck();
+    const aiStatus = providerRegistry.getPublicStatus();
+    const isSuper = req.auth.role === 'superadmin';
+    res.json({
+      success: true,
+      storage: isSuper ? summary : { mode: summary.mode, connected: summary.connected, persistentConfirmed: summary.persistentConfirmed, capabilities: summary.capabilities },
+      health: { ok: health.ok, mode: health.mode, latencyMs: health.latencyMs },
+      disclosure: {
+        businessDataLocation: 'Remains in your connected read-only sources (unless you imported a CSV/JSON snapshot).',
+        applicationDataStorage: summary.mode,
+        conversationHistoryStored: STORE_CONVERSATIONS,
+        externalAiProcessing: Boolean(aiStatus.activeCloudProvider)
+          ? `Enabled only for PUBLIC owner-approved fields via ${aiStatus.activeCloudProvider}.`
+          : 'Disabled (built-in local intelligence active — no data leaves your server).'
+      }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/admin/storage/recommend', authenticateAdmin, (req, res) => {
+  return res.json({ success: true, recommendation: recommendStorage(req.body || {}) });
+});
+
+app.post('/api/admin/storage/backup', authenticateAdmin, async (req, res) => {
+  if (req.auth.role !== 'superadmin') {
+    return res.status(403).json({ success: false, error: 'Only superadmin can trigger database backups.' });
+  }
+  try {
+    const result = await storage.backup();
+    return res.json({ success: true, ...result });
+  } catch (error) {
+    return res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/api/admin/storage/migrate', authenticateAdmin, async (req, res) => {
+  if (req.auth.role !== 'superadmin') {
+    return res.status(403).json({ success: false, error: 'Only superadmin can run storage migrations.' });
+  }
+  try {
+    const sourceDir = path.join(__dirname, '..', 'data', 'store');
+    const report = await migrateJsonDirToAdapter({
+      sourceDir,
+      targetAdapter: storage,
+      dryRun: req.body?.dryRun === true
+    });
+    return res.json({ success: true, report });
+  } catch (error) {
+    return res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+app.get('/api/admin/storage/export', authenticateAdmin, async (req, res, next) => {
+  try {
+    const data = await storage.exportAll({ allowedConfigIds: req.auth.allowedConfigIds });
+    res.setHeader('Content-Disposition', 'attachment; filename="chatbot-export.json"');
+    res.json({ success: true, ...data });
+  } catch (error) {
+    next(error);
+  }
 });
 
 // =====================================================================

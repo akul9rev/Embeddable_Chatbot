@@ -4,6 +4,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { Pool } = require('pg');
+const { SqliteStorageAdapter } = require('./storage/sqlite-storage');
+const { STORAGE_CAPABILITIES } = require('./storage/storage-adapter');
 const {
   listConfigs,
   loadConfig,
@@ -71,14 +73,31 @@ function writeJsonAtomic(filePath, data) {
 
 class StorageAdapter {
   constructor(options = {}) {
+    const requestedMode = String(options.mode ?? process.env.STORAGE_MODE ?? 'auto').toLowerCase().trim();
     const rawDbUrl = String(options.databaseUrl ?? process.env.DATABASE_URL ?? '').trim();
     this.databaseUrl = rawDbUrl && !rawDbUrl.includes('your_database_url') ? rawDbUrl : '';
     this.requirePersistent = String(options.requirePersistent ?? process.env.REQUIRE_PERSISTENT_DB ?? '').toLowerCase() === 'true';
+    this.isProduction = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+
+    if (requestedMode === 'sqlite') {
+      return new SqliteStorageAdapter({
+        storeDir: options.storeDir,
+        sqlitePath: options.sqlitePath,
+        persistentConfirmed: options.persistentConfirmed,
+        requirePersistent: this.requirePersistent
+      });
+    }
+
     this.pool = null;
     this.dbReady = false;
     this.initPromise = null;
-    this.mode = this.databaseUrl ? 'postgres' : 'local-json';
+    this.mode = (requestedMode === 'postgres' || this.databaseUrl) ? 'postgres' : 'local-json';
+    this.requestedMode = requestedMode;
     this.dataDir = options.storeDir || (process.env.STORE_DIR ? path.resolve(process.env.STORE_DIR) : STORE_DIR);
+  }
+
+  getCapabilities() {
+    return STORAGE_CAPABILITIES[this.mode] || { implemented: false };
   }
 
   file(name) {
@@ -87,8 +106,8 @@ class StorageAdapter {
 
   async init() {
     if (!this.databaseUrl) {
-      if (this.requirePersistent) {
-        throw new Error('REQUIRE_PERSISTENT_DB=true is set, but DATABASE_URL is missing.');
+      if (this.requirePersistent || this.requestedMode === 'postgres') {
+        throw new Error('Persistent PostgreSQL storage is required, but DATABASE_URL is missing.');
       }
       return;
     }
@@ -116,10 +135,11 @@ class StorageAdapter {
           this.pool = null;
         }
         this.dbReady = false;
-        if (this.requirePersistent) {
+        // Never silently downgrade to ephemeral local JSON in production or when persistence is required!
+        if (this.requirePersistent || this.isProduction || this.requestedMode === 'postgres') {
           throw new Error(`Persistent PostgreSQL initialization failed: ${error.message}`);
         }
-        console.error('PostgreSQL initialization failed; falling back to local JSON storage:', error.message);
+        console.error('PostgreSQL initialization failed; falling back to local JSON storage (non-production only):', error.message);
         this.mode = 'local-json';
       } finally {
         this.initPromise = null;
@@ -127,6 +147,16 @@ class StorageAdapter {
     })();
 
     return this.initPromise;
+  }
+
+  async healthCheck() {
+    const start = Date.now();
+    try {
+      const p = await this.ping();
+      return { ok: true, mode: this.mode, latencyMs: Date.now() - start, ...p, capabilities: this.getCapabilities() };
+    } catch (err) {
+      return { ok: false, mode: this.mode, latencyMs: Date.now() - start, error: err.message, capabilities: this.getCapabilities() };
+    }
   }
 
   async ensureReady() {
@@ -1225,6 +1255,109 @@ class StorageAdapter {
     if (!fs.existsSync(file)) return false;
     fs.unlinkSync(file);
     return true;
+  }
+
+  async getStorageSummary() {
+    await this.ensureReady();
+    if (this.dbReady && this.pool) {
+      const count = async tbl => Number((await this.pool.query(`SELECT COUNT(*)::int AS n FROM ${tbl}`)).rows[0]?.n || 0);
+      return {
+        mode: 'postgres',
+        connected: true,
+        persistentConfirmed: true,
+        counts: {
+          configs: await count('ec_configs'),
+          configVersions: await count('ec_config_versions'),
+          connectors: await count('ec_connectors'),
+          businessProfiles: await count('ec_business_profiles'),
+          leads: await count('ec_leads'),
+          conversations: await count('ec_conversations'),
+          unanswered: await count('ec_unanswered'),
+          feedback: await count('ec_feedback'),
+          analyticsEvents: await count('ec_analytics_events')
+        },
+        capabilities: this.getCapabilities()
+      };
+    }
+    const configsMap = this.loadLocalConfigsMap();
+    const profilesDir = path.join(this.dataDir, 'profiles');
+    return {
+      mode: 'local-json',
+      connected: true,
+      dataDir: this.dataDir,
+      persistentConfirmed: false,
+      counts: {
+        configs: Object.keys(configsMap).length,
+        connectors: readJsonFile(this.file('connectors.json'), []).length,
+        businessProfiles: fs.existsSync(profilesDir) ? fs.readdirSync(profilesDir).filter(f => f.endsWith('.json')).length : 0,
+        leads: this.loadLocalLeads().length,
+        conversations: readJsonFile(this.file('conversations.json'), []).length,
+        unanswered: readJsonFile(this.file('unanswered.json'), []).length,
+        feedback: readJsonFile(this.file('feedback.json'), []).length,
+        analyticsEvents: readJsonFile(this.file('analytics.json'), []).length
+      },
+      capabilities: this.getCapabilities()
+    };
+  }
+
+  async exportAll({ allowedConfigIds = null } = {}) {
+    await this.ensureReady();
+    const allow = Array.isArray(allowedConfigIds) ? new Set(allowedConfigIds) : null;
+    const byScope = row => !allow || allow.has(row.configId || row.id);
+    return {
+      exportedAt: new Date().toISOString(),
+      storageMode: this.mode,
+      configs: await this.listWidgetConfigs({ allowedConfigIds }),
+      leads: await this.listLeads({ allowedConfigIds }),
+      conversations: await this.listConversations({ allowedConfigIds }),
+      unanswered: await this.listUnanswered({ allowedConfigIds }),
+      feedback: (await this.listFeedback()).filter(byScope),
+      connectors: (await this.listConnectorDefs()).filter(byScope)
+    };
+  }
+
+  async deleteBusinessData(configId) {
+    await this.ensureReady();
+    const id = sanitizeConfigId(configId);
+    if (id === 'default') throw new Error('The default configuration cannot be deleted.');
+    if (this.dbReady && this.pool) {
+      const del = async (tbl, col = 'config_id') => (await this.pool.query(`DELETE FROM ${tbl} WHERE ${col} = $1`, [id])).rowCount;
+      return {
+        ok: true,
+        configId: id,
+        deleted: {
+          configs: await del('ec_configs', 'id'),
+          leads: await del('ec_leads'),
+          conversations: await del('ec_conversations'),
+          unanswered: await del('ec_unanswered'),
+          feedback: await del('ec_feedback'),
+          analyticsEvents: await del('ec_analytics_events'),
+          connectors: await del('ec_connectors'),
+          profiles: await del('ec_business_profiles')
+        }
+      };
+    }
+    const deleted = {
+      configs: (await this.deleteWidgetConfig(id)) ? 1 : 0,
+      profiles: (await this.deleteBusinessProfile(id)) ? 1 : 0
+    };
+    const filterOut = name => {
+      const list = readJsonFile(this.file(name), []);
+      const next = list.filter(x => x.configId !== id);
+      writeJsonAtomic(this.file(name), next);
+      return list.length - next.length;
+    };
+    deleted.leads = filterOut('leads.json');
+    deleted.conversations = filterOut('conversations.json');
+    deleted.unanswered = filterOut('unanswered.json');
+    deleted.feedback = filterOut('feedback.json');
+    deleted.analyticsEvents = filterOut('analytics.json');
+    deleted.connectors = filterOut('connectors.json');
+    return { ok: true, configId: id, deleted };
+  }
+
+  async backup() {
+    throw new Error(`Online backup() is built in for STORAGE_MODE=sqlite. For "${this.mode}", use pg_dump / managed snapshots (postgres) or copy your data directory (local-json).`);
   }
 }
 

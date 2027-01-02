@@ -10,6 +10,10 @@ const { DocsConnector } = require('./docs-connector');
 const { WebsiteConnector } = require('./website-connector');
 const { RestApiConnector } = require('./rest-api-connector');
 const { PostgresConnector } = require('./postgres-connector');
+const { SqliteConnector } = require('./sqlite-connector');
+const { GraphqlConnector } = require('./graphql-connector');
+const { MySqlConnector } = require('./mysql-connector');
+const { MongoDbConnector } = require('./mongodb-connector');
 const { classifyConnector, isConnectorCloudEligible, stripInternalKeys } = require('../security/privacy-policy');
 
 const STORE_DIR = path.join(__dirname, '..', '..', 'data', 'store');
@@ -29,7 +33,13 @@ function instantiateConnector(def) {
     case 'website': return new WebsiteConnector(def);
     case 'rest-api': return new RestApiConnector(def);
     case 'postgres':
-    case 'supabase': return new PostgresConnector(def);
+    case 'supabase':
+    case 'neon': return new PostgresConnector(def);
+    case 'sqlite': return new SqliteConnector(def);
+    case 'graphql': return new GraphqlConnector(def);
+    case 'mysql':
+    case 'mariadb': return new MySqlConnector(def);
+    case 'mongodb': return new MongoDbConnector(def);
     default: throw new Error(`Unsupported connector type: ${type}`);
   }
 }

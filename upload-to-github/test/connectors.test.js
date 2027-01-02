@@ -66,14 +66,15 @@ after(async () => {
 });
 
 describe('Connector security & modular interfaces', () => {
-  it('honestly marks mysql/mongodb/firebase as planned and core 7 as implemented', () => {
+  it('honestly marks firebase as planned, mysql/mongodb as optional-driver adapters, and core connectors as implemented', () => {
     const byType = new Map(CONNECTOR_TYPES.map(t => [t.type, t.status]));
-    for (const impl of ['postgres', 'supabase', 'rest-api', 'website', 'json', 'csv', 'docs']) {
+    for (const impl of ['postgres', 'supabase', 'sqlite', 'graphql', 'rest-api', 'website', 'json', 'csv', 'docs']) {
       assert.equal(byType.get(impl), 'implemented');
     }
-    for (const planned of ['mysql', 'mongodb', 'firebase']) {
-      assert.equal(byType.get(planned), 'planned');
+    for (const opt of ['mysql', 'mariadb', 'mongodb']) {
+      assert.equal(byType.get(opt), 'implemented_optional_driver');
     }
+    assert.equal(byType.get('firebase'), 'planned');
   });
 
   it('PostgreSQL connector enforces allowlists, parameterized queries, and customer isolation', async () => {

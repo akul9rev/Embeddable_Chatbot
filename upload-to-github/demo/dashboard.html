@@ -505,6 +505,40 @@
             <button type="button" class="btn btn-dark" id="cn-add-btn">Save connector</button>
           </div>
         </details>
+        <details class="card"><summary>Not sure what database or platform you use?</summary>
+          <p class="card-sub">Answer a couple of plain-English questions — we never scan private infrastructure or guess hidden databases.</p>
+          <div class="grid-2">
+            <div class="field"><label for="dp-platform">Website platform</label>
+              <select id="dp-platform">
+                <option value="unsure">I'm not sure</option>
+                <option value="shopify">Shopify</option>
+                <option value="woocommerce">WooCommerce</option>
+                <option value="wordpress">WordPress</option>
+                <option value="wix">Wix / Squarespace / Webflow</option>
+                <option value="supabase">Supabase</option>
+                <option value="postgres">PostgreSQL / Neon</option>
+                <option value="mysql">MySQL / MariaDB</option>
+                <option value="mongodb">MongoDB / Atlas</option>
+                <option value="graphql">GraphQL API</option>
+                <option value="custom-api">Custom REST API</option>
+              </select>
+            </div>
+            <div class="field"><label for="dp-update">How do you update products or info?</label>
+              <select id="dp-update">
+                <option value="unsure">I'm not sure</option>
+                <option value="spreadsheet">In a spreadsheet (Excel / Google Sheets)</option>
+                <option value="website">Directly on my website</option>
+                <option value="api">Through our backend / API</option>
+                <option value="graphql">Through GraphQL</option>
+              </select>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-dark" id="dp-run-btn">Recommend my setup</button>
+            <button type="button" class="btn hidden" id="dp-copy-dev-btn">Copy instructions for my website developer</button>
+          </div>
+          <div id="dp-result" style="margin-top:12px;font-size:13px;"></div>
+        </details>
         <details class="card"><summary>Connector support matrix</summary>
           <div id="conn-matrix" style="font-size:13px;"></div>
         </details>
@@ -610,8 +644,17 @@
 
       <!-- SETTINGS -->
       <section data-pane="settings" class="hidden">
-        <div class="page-head"><div><h1>Settings</h1><p>Live server diagnostics (read-only; secrets are never shown).</p></div></div>
+        <div class="page-head"><div><h1>Settings</h1><p>Live server diagnostics &amp; owner-controlled storage (secrets are never shown).</p></div></div>
         <div class="card" id="settings-info"></div>
+        <div class="card">
+          <h2>Storage transparency</h2>
+          <p class="card-sub">Verified status of where your business data and chatbot settings live.</p>
+          <div id="storage-summary-box" style="font-size:13px;"></div>
+          <div class="btn-row" style="margin-top:12px;">
+            <button type="button" class="btn" id="st-export-btn">Export chatbot data (JSON)</button>
+            <button type="button" class="btn hidden" id="st-backup-btn">Create SQLite backup</button>
+          </div>
+        </div>
       </section>
     </main>
   </div>
@@ -1290,19 +1333,91 @@
       document.getElementById('install-check-result').innerHTML = `<div class="toast ${r.published ? 'ok' : 'warn'}">Config <strong>${esc(r.configId)}</strong> · Published: ${r.published ? 'Yes' : 'No (still draft)'} · Version v${r.version}${warn}</div>`;
     });
 
+    let lastDevBrief = '';
+    document.getElementById('dp-run-btn').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/understanding/discover-path', {
+          method: 'POST',
+          body: JSON.stringify({
+            configId: activeBiz,
+            businessName: document.getElementById('ov-biz-name')?.textContent || activeBiz,
+            platform: document.getElementById('dp-platform').value,
+            updateMethod: document.getElementById('dp-update').value
+          })
+        });
+        lastDevBrief = res.developerBrief || '';
+        document.getElementById('dp-copy-dev-btn').classList.toggle('hidden', !lastDevBrief);
+        const badgeCls = res.status === 'implemented' ? 'ok' : 'warn';
+        document.getElementById('dp-result').innerHTML = `
+          <div class="toast ${badgeCls}"><strong>${esc(res.title)}</strong><br/>${esc(res.summary)}<br/><span style="color:var(--muted);font-size:12px;">Status: ${esc(res.status)} · Connector: ${esc(res.recommendedConnector)}</span></div>
+          ${lastDevBrief ? `<pre class="code-box" style="margin-top:8px;white-space:pre-wrap;font-size:12px;">${esc(lastDevBrief)}</pre>` : ''}
+        `;
+      } catch (err) {
+        showToast(err.message, 'err');
+      }
+    });
+    document.getElementById('dp-copy-dev-btn').addEventListener('click', () => {
+      if (!lastDevBrief) return;
+      navigator.clipboard.writeText(lastDevBrief).then(() => showToast('Copied instructions for your developer.', 'ok')).catch(() => {});
+    });
+
+    document.getElementById('st-export-btn').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/admin/storage/export', { raw: true });
+        const blob = await res.blob();
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'chatbot-export.json';
+        a.click();
+      } catch (err) {
+        showToast(err.message, 'err');
+      }
+    });
+    document.getElementById('st-backup-btn').addEventListener('click', async () => {
+      try {
+        const r = await api('/api/admin/storage/backup', { method: 'POST' });
+        showToast(`Verified backup created (${r.sizeBytes} B · integrity: ${r.integrity}).`, 'ok');
+        await loadSettings();
+      } catch (err) {
+        showToast(err.message, 'err');
+      }
+    });
+
     async function loadSettings() {
       const { settings } = await api('/api/admin/settings');
+      const isSuper = settings.role === 'superadmin';
+      const storageBadge = (settings.storageMode === 'postgres' || settings.storageMode === 'sqlite') ? 'ok' : 'warn';
+      const extraRows = isSuper ? `
+          <tr><th>Daily AI cap</th><td>${settings.dailyAiCap || 'Unlimited'} (${settings.aiRequestsToday} cloud · ${settings.localCallsAvoided || 0} avoided locally)</td></tr>
+          <tr><th>Allowed origins</th><td>${esc(Array.isArray(settings.allowedOrigins) ? settings.allowedOrigins.join(', ') : '*')}</td></tr>
+          <tr><th>Webhook alerts</th><td>${settings.webhookConfigured ? 'Configured' : 'Not set (LEAD_WEBHOOK_URL)'}</td></tr>
+          <tr><th>Email alerts</th><td>${settings.emailNotificationsConfigured ? 'Configured' : 'Not set (EMAIL_API_KEY)'}</td></tr>
+      ` : '';
       document.getElementById('settings-info').innerHTML = `
         <table>
           <tr><th>Access role</th><td>${esc(settings.role)}</td></tr>
-          <tr><th>Storage backend</th><td><span class="badge ${settings.storageMode === 'postgres' ? 'ok' : 'warn'}">${esc(settings.storageMode)}</span></td></tr>
+          <tr><th>Storage backend</th><td><span class="badge ${storageBadge}">${esc(settings.storageMode)}</span></td></tr>
           <tr><th>AI provider</th><td>${settings.aiConfigured ? `${esc(settings.aiProvider)} (${esc(settings.model)})` : `Built-in intelligence (${esc(settings.localProfile || 'lite')} profile)`}</td></tr>
-          <tr><th>Daily AI cap</th><td>${settings.dailyAiCap || 'Unlimited'} (${settings.aiRequestsToday} cloud · ${settings.localCallsAvoided || 0} avoided locally)</td></tr>
-          <tr><th>Allowed origins</th><td>${esc(settings.allowedOrigins.join(', '))}</td></tr>
-          <tr><th>Webhook alerts</th><td>${settings.webhookConfigured ? 'Configured' : 'Not set (LEAD_WEBHOOK_URL)'}</td></tr>
-          <tr><th>Email alerts</th><td>${settings.emailNotificationsConfigured ? 'Configured' : 'Not set (EMAIL_API_KEY)'}</td></tr>
+          ${extraRows}
           <tr><th>Store transcripts</th><td>${settings.conversationsStored ? 'Enabled' : 'Disabled'}</td></tr>
         </table>`;
+      try {
+        const st = await api('/api/admin/storage/summary');
+        const backupBtn = document.getElementById('st-backup-btn');
+        backupBtn.classList.toggle('hidden', !(isSuper && st.storage?.capabilities?.backupSupported));
+        const counts = st.storage?.counts
+          ? Object.entries(st.storage.counts).map(([k, v]) => `${esc(k)}: <strong>${Number(v)}</strong>`).join(' · ')
+          : 'Counts available to superadmin only';
+        document.getElementById('storage-summary-box').innerHTML = `
+          <table>
+            <tr><th>Health</th><td><span class="badge ${st.health?.ok ? 'ok' : 'warn'}">${st.health?.ok ? 'Connected' : 'Check required'}</span> (${Number(st.health?.latencyMs || 0)} ms)</td></tr>
+            <tr><th>Business data</th><td>${esc(st.disclosure?.businessDataLocation || '')}</td></tr>
+            <tr><th>Application data</th><td>${esc(st.storage?.mode || '')} (persistent confirmed: ${st.storage?.persistentConfirmed ? 'Yes' : 'No'})</td></tr>
+            <tr><th>External AI processing</th><td>${esc(st.disclosure?.externalAiProcessing || '')}</td></tr>
+            <tr><th>Stored records</th><td>${counts}</td></tr>
+            ${st.storage?.lastBackupAt ? `<tr><th>Last backup</th><td>${esc(st.storage.lastBackupAt)}</td></tr>` : ''}
+          </table>`;
+      } catch {}
     }
 
     // Guided Onboarding Wizard
