@@ -305,10 +305,122 @@ function invalidateConfigCaches(configId) {
   hybridRetriever.queryCache.invalidatePrefix(`${cid}::`);
   for (const s of chatSessions.values()) {
     if (s.configId === cid) {
-      s.conversationState = null;
-      s.lastQueryState = null;
+      const prevState = s.conversationState || s.lastQueryState;
+      const keptQuote = prevState?.quotationState && prevState.quotationState.configId === cid
+        ? prevState.quotationState
+        : null;
+      // Invalidate stale cached retrieval records while preserving quotation IDs/quantities
+      // so the next turn revalidates LIVE prices and stock against the refreshed catalog!
+      const refreshedState = keptQuote
+        ? {
+            configId: cid,
+            intent: null,
+            capability: prevState.capability || null,
+            connectorId: null,
+            selectedProduct: null,
+            lastRecords: [],
+            pendingClarification: null,
+            quotationState: keptQuote,
+            verifiedCustomerId: prevState.verifiedCustomerId || null,
+            updatedAt: Date.now()
+          }
+        : null;
+      s.conversationState = refreshedState;
+      s.lastQueryState = refreshedState;
     }
   }
+}
+
+/**
+ * Centralized spreadsheet preparation pipeline used by BOTH spreadsheet replacement
+ * and combined dashboard publication.
+ *
+ * Rule preservation semantics:
+ *   - `clearRules: true` -> intentional removal (applies `[]`)
+ *   - non-empty `rules` array -> validate and apply explicit rules
+ *   - omitted `rules` (or empty `[]` without `clearRules: true`) -> preserve existing
+ *     connector / profile rules BEFORE normalizing prices or filtering visibility!
+ */
+async function prepareSpreadsheetImport({ configId, sheet = {}, mode = 'replace' }) {
+  const analysis = analyzeSpreadsheetCsv(sheet.csvText || sheet.content || '', {
+    sourceName: sheet.sourceName || 'Spreadsheet Catalog'
+  });
+  const userMappings = Array.isArray(sheet.mappings) && sheet.mappings.length ? sheet.mappings : analysis.mappings;
+  const val = validateFieldMappings(userMappings);
+  if (!val.ok) {
+    const err = new Error(val.errors.join(' '));
+    err.status = 400;
+    err.validation = val;
+    throw err;
+  }
+
+  const capability = analysis.detectedBusinessType.primary === 'restaurant' ? 'menu'
+    : analysis.detectedBusinessType.primary === 'education' ? 'courses'
+      : 'products';
+  const sourceName = String(sheet.sourceName || 'Spreadsheet Catalog').slice(0, 80);
+  const sourceSlug = sourceName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 36) || 'sheet';
+  const sourceKey = `${configId}:${sourceSlug}`;
+  const existingDefs = connectorRegistry.loadAllDefs(configId);
+  const existingMatch = mode === 'replace'
+    ? existingDefs.find(d => !d.isDemoSeed && (d.sourceKey === sourceKey || String(d.name || '').toLowerCase() === sourceName.toLowerCase()))
+    : null;
+  const prevProfile = await profileStore.getAsync(configId);
+
+  const priorRules = (Array.isArray(existingMatch?.businessRules) && existingMatch.businessRules.length > 0)
+    ? existingMatch.businessRules
+    : ((Array.isArray(prevProfile?.rules) && prevProfile.rules.length > 0) ? prevProfile.rules : []);
+
+  let effectiveRules;
+  let preservedExistingRules = false;
+  if (sheet.clearRules === true) {
+    effectiveRules = [];
+  } else if (Array.isArray(sheet.rules) && sheet.rules.length > 0) {
+    effectiveRules = sheet.rules;
+  } else {
+    effectiveRules = priorRules;
+    preservedExistingRules = priorRules.length > 0;
+  }
+
+  const baseNorm = normalizeSpreadsheetRecords(analysis.allRecords, userMappings, analysis.currency);
+  const ruled = applyBusinessRulesToRecords(
+    analysis.allRecords,
+    baseNorm.normalizedRows,
+    baseNorm.allowedFields,
+    effectiveRules
+  );
+
+  // Refuse unsafe refresh when preserved rules could not be applied (e.g. required column removed!)
+  if (preservedExistingRules && Array.isArray(ruled.warnings) && ruled.warnings.length > 0 && sheet.allowSkippedRules !== true) {
+    const err = new Error(`Refused spreadsheet refresh because preserved business rule(s) could not be applied: ${ruled.warnings.join(' | ')}`);
+    err.status = 400;
+    err.ruleWarnings = ruled.warnings;
+    throw err;
+  }
+
+  const connectorId = existingMatch
+    ? existingMatch.id
+    : (mode === 'add' ? `sheet_${configId}_${sourceSlug}_${Date.now().toString(36)}` : `sheet_${configId}_${sourceSlug}`);
+  const explicitPriority = Number.isFinite(Number(sheet.priority)) ? Number(sheet.priority) : undefined;
+  const excludedCount = Math.max(0, baseNorm.normalizedRows.length - ruled.rows.length);
+
+  return {
+    analysis,
+    val,
+    existingMatch,
+    prevProfile,
+    connectorId,
+    sourceName,
+    sourceKey,
+    capability,
+    priority: existingMatch ? explicitPriority : (explicitPriority ?? 10),
+    nextVersion: existingMatch ? (Number(existingMatch.version) || 1) + 1 : 1,
+    normalizedRows: ruled.rows,
+    allowedFields: ruled.allowedFields,
+    appliedRules: ruled.appliedRules,
+    ruleWarnings: ruled.warnings,
+    preservedExistingRules,
+    excludedCount
+  };
 }
 
 async function recordChatOutcome({ config, session, message, replyText, matched, isAI, source, isSensitive = false, classification = DATA_CLASSIFICATION.PUBLIC }) {
@@ -844,43 +956,20 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
     const sheet = req.body?.spreadsheet && typeof req.body.spreadsheet === 'object' ? req.body.spreadsheet : null;
     let preparedSheet = null;
     if (sheet && (sheet.csvText || sheet.content)) {
-      const analysis = analyzeSpreadsheetCsv(sheet.csvText || sheet.content || '', {
-        sourceName: sheet.sourceName || 'Spreadsheet Catalog'
-      });
-      const userMappings = Array.isArray(sheet.mappings) && sheet.mappings.length ? sheet.mappings : analysis.mappings;
-      const val = validateFieldMappings(userMappings);
-      if (!val.ok) {
-        return res.status(400).json({ success: false, error: val.errors.join(' '), validation: val });
+      try {
+        preparedSheet = await prepareSpreadsheetImport({
+          configId,
+          sheet,
+          mode: String(sheet.mode || 'replace').toLowerCase()
+        });
+      } catch (prepErr) {
+        return res.status(prepErr.status || 400).json({
+          success: false,
+          error: prepErr.message,
+          ...(prepErr.validation ? { validation: prepErr.validation } : {}),
+          ...(prepErr.ruleWarnings ? { ruleWarnings: prepErr.ruleWarnings } : {})
+        });
       }
-      const baseNorm = normalizeSpreadsheetRecords(analysis.allRecords, userMappings, analysis.currency);
-      const ruled = applyBusinessRulesToRecords(
-        analysis.allRecords,
-        baseNorm.normalizedRows,
-        baseNorm.allowedFields,
-        Array.isArray(sheet.rules) ? sheet.rules : []
-      );
-      const capability = analysis.detectedBusinessType.primary === 'restaurant' ? 'menu'
-        : analysis.detectedBusinessType.primary === 'education' ? 'courses'
-          : 'products';
-      const sourceName = String(sheet.sourceName || 'Spreadsheet Catalog').slice(0, 80);
-      const sourceSlug = sourceName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 36) || 'sheet';
-      const sourceKey = `${configId}:${sourceSlug}`;
-      const existingDefs = connectorRegistry.loadAllDefs(configId);
-      const existingMatch = existingDefs.find(d => !d.isDemoSeed && (d.sourceKey === sourceKey || String(d.name || '').toLowerCase() === sourceName.toLowerCase())) || null;
-      preparedSheet = {
-        connectorId: existingMatch ? existingMatch.id : `sheet_${configId}_${sourceSlug}`,
-        sourceName,
-        sourceKey,
-        capability,
-        priority: Number.isFinite(Number(sheet.priority))
-          ? Number(sheet.priority)
-          : (existingMatch ? existingMatch.priority : 10),
-        nextVersion: existingMatch ? (Number(existingMatch.version) || 1) + 1 : 1,
-        normalizedRows: ruled.rows,
-        allowedFields: ruled.allowedFields,
-        appliedRules: ruled.appliedRules,
-        ruleWarnings: ruled.warnings
-      };
     }
 
     const prevRecord = await storage.getConfigRecord(configId);
@@ -912,13 +1001,7 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
         });
         savedConnector = refreshed.saved;
         newUnapprovedColumns = refreshed.newUnapprovedColumns;
-        hybridRetriever.queryCache.invalidatePrefix(`${configId}::`);
-        for (const s of chatSessions.values()) {
-          if (s.configId === configId) {
-            s.conversationState = null;
-            s.lastQueryState = null;
-          }
-        }
+        invalidateConfigCaches(configId);
       } catch (connErr) {
         const rollbackErrors = [];
         try {
@@ -962,6 +1045,8 @@ app.post('/api/admin/configs/:configId/publish', authenticateAdmin, requireConfi
       savedConnector,
       appliedRules: preparedSheet?.appliedRules || [],
       ruleWarnings: preparedSheet?.ruleWarnings || [],
+      excludedCount: preparedSheet?.excludedCount || 0,
+      preservedExistingRules: Boolean(preparedSheet?.preservedExistingRules),
       ...(newUnapprovedColumns.length ? { newUnapprovedColumns } : {}),
       warnings: getConfigWarnings(published)
     });
@@ -1343,90 +1428,68 @@ app.get('/api/understanding/templates', authenticateAdmin, (req, res) => {
 
 app.post('/api/understanding/spreadsheet', authenticateAdmin, rateLimit, async (req, res) => {
   try {
-    const analysis = analyzeSpreadsheetCsv(req.body?.csvText || req.body?.content || '', {
-      sourceName: req.body?.sourceName || 'Uploaded Spreadsheet'
-    });
-    const { allRecords, ...publicAnalysis } = analysis;
     // Optionally save immediately as a read-only JSON connector when owner confirms
     if (req.body?.saveAsConnector && req.body?.configId) {
       const configId = sanitizeConfigId(req.body.configId);
       if (!canAccessConfig(req.auth, configId)) {
         return res.status(403).json({ success: false, error: 'Forbidden business scope.' });
       }
-      const userMappings = Array.isArray(req.body?.mappings) ? req.body.mappings : analysis.mappings;
-      const val = validateFieldMappings(userMappings);
-      if (!val.ok) {
-        return res.status(400).json({ success: false, error: val.errors.join(' '), validation: val });
-      }
-      // Preserve distinct price fields & apply owner rules atomically on paired `{ raw, norm }` entries!
-      const baseNorm = normalizeSpreadsheetRecords(allRecords, userMappings, analysis.currency);
-      const ruled = applyBusinessRulesToRecords(
-        allRecords,
-        baseNorm.normalizedRows,
-        baseNorm.allowedFields,
-        Array.isArray(req.body?.rules) ? req.body.rules : []
-      );
-      const normalizedRows = ruled.rows;
-      const allowedFields = ruled.allowedFields;
-      const appliedRules = ruled.appliedRules;
-      const ruleWarnings = ruled.warnings;
-
-      if (appliedRules.length > 0) {
-        const existingProf = (await profileStore.getAsync(configId)) || profileStore.createDefaultProfile(configId);
-        await profileStore.saveAsync(configId, { ...existingProf, rules: appliedRules }, 'Saved spreadsheet rules');
-      }
-      const capability = analysis.detectedBusinessType.primary === 'restaurant' ? 'menu'
-        : analysis.detectedBusinessType.primary === 'education' ? 'courses'
-          : 'products';
-      const sourceName = String(req.body?.sourceName || 'Spreadsheet Catalog').slice(0, 80);
-      const sourceSlug = sourceName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 36) || 'sheet';
       const mode = String(req.body?.mode || 'replace').toLowerCase();
-      const sourceKey = `${configId}:${sourceSlug}`;
-      const existingDefs = connectorRegistry.loadAllDefs(configId);
-      const existingMatch = mode === 'replace'
-        ? existingDefs.find(d => !d.isDemoSeed && (d.sourceKey === sourceKey || String(d.name || '').toLowerCase() === sourceName.toLowerCase()))
-        : null;
-      const connectorId = existingMatch ? existingMatch.id : (mode === 'add' ? `sheet_${configId}_${sourceSlug}_${Date.now().toString(36)}` : `sheet_${configId}_${sourceSlug}`);
-      const nextVersion = existingMatch ? (Number(existingMatch.version) || 1) + 1 : 1;
+      let prepared;
+      try {
+        prepared = await prepareSpreadsheetImport({ configId, sheet: req.body, mode });
+      } catch (prepErr) {
+        return res.status(prepErr.status || 400).json({
+          success: false,
+          error: prepErr.message,
+          ...(prepErr.validation ? { validation: prepErr.validation } : {}),
+          ...(prepErr.ruleWarnings ? { ruleWarnings: prepErr.ruleWarnings } : {})
+        });
+      }
+      const { allRecords, ...publicAnalysis } = prepared.analysis;
 
-      const explicitPriority = Number.isFinite(Number(req.body?.priority)) ? Number(req.body.priority) : undefined;
-      const { saved, newUnapprovedColumns } = await connectorRegistry.refreshConnectorDataAsync(existingMatch, {
-        id: connectorId,
+      if (prepared.appliedRules.length > 0 || req.body?.clearRules === true) {
+        const existingProf = prepared.prevProfile || profileStore.createDefaultProfile(configId);
+        await profileStore.saveAsync(configId, { ...existingProf, rules: prepared.appliedRules }, 'Saved spreadsheet rules');
+      }
+
+      const { saved, newUnapprovedColumns } = await connectorRegistry.refreshConnectorDataAsync(prepared.existingMatch, {
+        id: prepared.connectorId,
         configId,
-        name: sourceName,
-        sourceKey,
+        name: prepared.sourceName,
+        sourceKey: prepared.sourceKey,
         type: 'json',
-        capability,
-        priority: existingMatch ? explicitPriority : (explicitPriority ?? 10),
-        version: nextVersion,
-        description: `Imported spreadsheet v${nextVersion} (${normalizedRows.length} rows, approved public columns only).`,
-        allowedFields,
-        businessRules: appliedRules,
-        settings: { records: normalizedRows, indexedSnapshot: true }
+        capability: prepared.capability,
+        priority: prepared.priority,
+        version: prepared.nextVersion,
+        description: `Imported spreadsheet v${prepared.nextVersion} (${prepared.normalizedRows.length} rows, approved public columns only).`,
+        allowedFields: prepared.allowedFields,
+        businessRules: prepared.appliedRules,
+        settings: { records: prepared.normalizedRows, indexedSnapshot: true }
       });
 
-      // Invalidate retrieval cache & stale query states for this business atomically
-      hybridRetriever.queryCache.invalidatePrefix(`${configId}::`);
-      for (const s of chatSessions.values()) {
-        if (s.configId === configId) {
-          s.conversationState = null;
-          s.lastQueryState = null;
-        }
-      }
+      // Invalidate cached retrieval records while preserving active quotation IDs/quantities!
+      invalidateConfigCaches(configId);
 
-      return res.status(existingMatch ? 200 : 201).json({
+      return res.status(prepared.existingMatch ? 200 : 201).json({
         success: true,
         ...publicAnalysis,
-        validation: val,
-        importedRowCount: normalizedRows.length,
-        appliedRules,
-        ruleWarnings,
+        validation: prepared.val,
+        importedRowCount: prepared.normalizedRows.length,
+        excludedCount: prepared.excludedCount,
+        preservedExistingRules: prepared.preservedExistingRules,
+        appliedRules: prepared.appliedRules,
+        ruleWarnings: prepared.ruleWarnings,
         ...(newUnapprovedColumns.length ? { newUnapprovedColumns } : {}),
-        replacedExisting: Boolean(existingMatch),
-        version: nextVersion,
+        replacedExisting: Boolean(prepared.existingMatch),
+        version: prepared.nextVersion,
         savedConnector: saved
       });
     }
+    const analysis = analyzeSpreadsheetCsv(req.body?.csvText || req.body?.content || '', {
+      sourceName: req.body?.sourceName || 'Uploaded Spreadsheet'
+    });
+    const { allRecords, ...publicAnalysis } = analysis;
     return res.json({ success: true, ...publicAnalysis });
   } catch (error) {
     return res.status(400).json({ success: false, error: error.message });

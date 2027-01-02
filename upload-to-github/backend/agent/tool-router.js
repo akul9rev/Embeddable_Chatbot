@@ -11,7 +11,7 @@
 const { extractPriceBounds, extractDietary, extractCategory, extractExcludeCategories, extractSortAndLimit, extractOrderId, extractDateHint, extractQuotationOps } = require('../intelligence/entity-extractor');
 const { isFollowUpRefinement } = require('../intelligence/intent-classifier');
 const { buildQueryPlan, toConnectorParams } = require('../intelligence/query-planner');
-const { resolveReferencedProduct } = require('../intelligence/conversation-state');
+const { resolveReferencedProduct, MAX_QUOTATION_ITEMS } = require('../intelligence/conversation-state');
 const {
   filterRecords,
   matchesPriceBounds,
@@ -956,11 +956,12 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     (plan.purchaseItems.length >= 1 && Array.isArray(plan.purchaseOps) && plan.purchaseOps.length > 0)
   );
   const activeQuoteItems = Array.isArray(prevState?.quotationState?.items) ? prevState.quotationState.items : [];
-  const isBudgetRefinementOnly = /\b(?:under|below|above|over|between|cheaper|more\s+expensive|budget)\b/i.test(plan.raw);
-  const standaloneQuote = (!hasBaseMultiOrPartial && activeQuoteItems.length > 0 && !isBudgetRefinementOnly)
+  const isQuotationRecapAsk = activeQuoteItems.length > 0 && /\b(?:what(?:'s|\s+is)\s+(?:my\s+|the\s+)?(?:current\s+)?(?:total|estimate|quote|quotation|cart|list)|how\s+much\s+(?:is\s+(?:the\s+|my\s+)?total(?:\s+now)?|altogether|in\s+total|will\s+(?:everything|it\s+all)\s+cost|now)|show\s+(?:my\s+)?(?:estimate|quote|quotation|cart|total)|current\s+(?:total|estimate|cart))\b/i.test(plan.raw);
+  const isBudgetRefinementOnly = !isQuotationRecapAsk && /\b(?:under|below|above|over|between|cheaper|more\s+expensive|budget)\b/i.test(plan.raw);
+  const standaloneQuote = (!hasBaseMultiOrPartial && !isQuotationRecapAsk && activeQuoteItems.length > 0 && !isBudgetRefinementOnly)
     ? extractQuotationOps(plan.raw)
     : { ops: [], cancel: false, unresolved: [] };
-  const isFollowUpQuoteEdit = !hasBaseMultiOrPartial && activeQuoteItems.length > 0 && (standaloneQuote.ops.length > 0 || standaloneQuote.unresolved.length > 0);
+  const isFollowUpQuoteEdit = !hasBaseMultiOrPartial && activeQuoteItems.length > 0 && (isQuotationRecapAsk || standaloneQuote.ops.length > 0 || standaloneQuote.unresolved.length > 0);
   const hasMultiOrPartialPurchase = hasBaseMultiOrPartial || isFollowUpQuoteEdit;
 
   if (hasMultiOrPartialPurchase) {
@@ -1158,6 +1159,21 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     }
 
     if (matchedRecs.length > 0 || unresolvedSegments.length > 0 || hasInvalidQty || hasUnverifiedUnit || lines.length > 0 || isFollowUpQuoteEdit) {
+      if (aggregated.size > MAX_QUOTATION_ITEMS) {
+        return {
+          handled: true,
+          answer: `Your quotation includes **${aggregated.size}** distinct items, which exceeds the single-quotation limit of **${MAX_QUOTATION_ITEMS}** items. Please split it into smaller quotations so nothing is left out.`,
+          cards: [],
+          toolUsed: 'multi_purchase',
+          records: [],
+          sources: usedSrcs,
+          unavailableSources: allUnavailable,
+          freshnessStatus: isBackup ? 'stale_backup' : 'current',
+          matched: true,
+          intent: 'clarification',
+          nextQueryState: { ...prevState, lastRecords: [], selectedProduct: null, unavailableSources: allUnavailable, freshnessStatus: isBackup ? 'stale_backup' : 'current' }
+        };
+      }
       if (aggregated.size === 0 && unresolvedSegments.length === 0 && !hasInvalidQty && !hasUnverifiedUnit) {
         return {
           handled: true,
@@ -1532,6 +1548,12 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         if (plan.requestedCurrency && plan.requestedCurrency !== cur) {
           qtyText += ` (Currency conversion from ${cur} to ${plan.requestedCurrency} isn't configured.)`;
         }
+        const singleSkuKey = String(rec.sku || '').trim().toLowerCase();
+        const singleNameKey = String(rec.name || rec.dish || '').trim().toLowerCase();
+        const singleKey = singleSkuKey ? `sku:${singleSkuKey}` : (singleNameKey ? `name:${singleNameKey}` : `id:${String(rec.id || rName).toLowerCase()}`);
+        const singleQuoteState = (rawQty >= 1 && (!unit || getVerifiedPackSize(rec, unit) !== null))
+          ? { items: [{ key: singleKey, sku: rec.sku ? String(rec.sku) : null, name: rName, quantity: qty }] }
+          : (prevState?.quotationState || null);
         return {
           handled: true,
           answer: attachFreshnessNotice(qtyText, conn.capability, unavail, false),
@@ -1549,6 +1571,7 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
             connectorId: conn.id,
             selectedProduct: rec,
             lastRecords: [rec],
+            quotationState: singleQuoteState,
             unavailableSources: unavail,
             freshnessStatus: isBackup ? 'stale_backup' : 'current'
           }

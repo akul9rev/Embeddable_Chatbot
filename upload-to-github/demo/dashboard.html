@@ -718,14 +718,18 @@
                 <strong>${esc(c.name)}</strong>
                 <span class="badge">${esc(c.type)}</span>
                 <span class="badge ok">read-only</span>
+                <span class="badge ${c.dataClassification === 'PUBLIC' ? '' : 'warn'}">${esc(c.dataClassification || 'PUBLIC')}</span>
+                <span class="badge">${c.cloudAiEnabled ? 'cloud AI allowed' : 'local only'}</span>
+                ${c.enabled === false ? '<span class="badge warn">disabled</span>' : ''}
                 ${c.requiresCustomerAuth ? '<span class="badge warn">auth required</span>' : ''}
               </div>
               <div class="btn-row">
+                ${c.isDemoSeed ? '' : `<button type="button" class="btn" style="padding:4px 10px;font-size:12px;" data-toggle-cloud="${esc(c.id)}" data-cur-cloud="${c.cloudAiEnabled ? '1' : '0'}" data-cur-class="${esc(c.dataClassification || 'PUBLIC')}">${c.cloudAiEnabled ? 'Make local-only' : 'Allow cloud'}</button>`}
                 <button type="button" class="btn" style="padding:4px 10px;font-size:12px;" data-test-conn="${esc(c.id)}">Test</button>
                 ${c.isDemoSeed ? '' : `<button type="button" class="btn btn-danger" style="padding:4px 10px;font-size:12px;" data-del-conn="${esc(c.id)}">Delete</button>`}
               </div>
             </div>
-            <div style="font-size:12.5px;color:var(--muted);margin-top:4px;">${esc(c.description || c.capability)}${c.allowedFields?.length ? ` · Fields: ${esc(c.allowedFields.join(', '))}` : ''}</div>
+            <div style="font-size:12.5px;color:var(--muted);margin-top:4px;">${esc(c.description || c.capability)}${c.allowedFields?.length ? ` · Fields: ${esc(c.allowedFields.join(', '))}` : ''}${c.cloudAllowedFields?.length ? ` · Cloud-approved: ${esc(c.cloudAllowedFields.join(', '))}` : ''}</div>
             <div id="conn-res-${esc(c.id)}" style="font-size:12px;margin-top:6px;"></div>
           </div>
         `).join('');
@@ -739,6 +743,23 @@
           } catch (err) {
             out.style.color = '#dc2626';
             out.textContent = err.message;
+          }
+        }));
+        listEl.querySelectorAll('[data-toggle-cloud]').forEach(btn => btn.addEventListener('click', async () => {
+          const isCloud = btn.dataset.curCloud === '1';
+          const curClass = btn.dataset.curClass || 'PUBLIC';
+          try {
+            const patch = isCloud
+              ? { cloudAiEnabled: false, dataClassification: curClass === 'PUBLIC' ? 'BUSINESS_INTERNAL' : curClass }
+              : { cloudAiEnabled: true, dataClassification: 'PUBLIC' };
+            await api(`/api/admin/connectors/${encodeURIComponent(btn.dataset.toggleCloud)}`, {
+              method: 'PATCH',
+              body: JSON.stringify(patch)
+            });
+            showToast(isCloud ? 'Source switched to local processing only.' : 'Public cloud AI access enabled.');
+            await loadConnections();
+          } catch (err) {
+            showToast(err.message, 'err');
           }
         }));
         listEl.querySelectorAll('[data-del-conn]').forEach(btn => btn.addEventListener('click', async () => {
@@ -1433,6 +1454,8 @@
         const pubRes = await api(`/api/admin/configs/${encodeURIComponent(cfg.id)}/publish`, { method: 'POST', body: JSON.stringify(payload) });
         const ruleWarnings = Array.isArray(pubRes?.ruleWarnings) ? pubRes.ruleWarnings : [];
         const appliedRules = Array.isArray(pubRes?.appliedRules) ? pubRes.appliedRules : [];
+        const newCols = Array.isArray(pubRes?.newUnapprovedColumns) ? pubRes.newUnapprovedColumns : [];
+        const excludedCount = Number(pubRes?.excludedCount) || 0;
         if (ruleWarnings.length > 0) {
           showToast(`Published with ${ruleWarnings.length} skipped rule warning(s) — please review below.`, 'err');
         }
@@ -1442,11 +1465,14 @@
         const warnBox = ruleWarnings.length
           ? `<div style="margin:8px 0;padding:10px 12px;border-radius:10px;border:1px solid #f59e0b;background:#fffbeb;color:#92400e;font-size:12.5px;"><strong>Action needed — skipped data rules:</strong><ul style="margin:4px 0 0 18px;">${ruleWarnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>`
           : '';
-        const appliedBox = appliedRules.length
-          ? `<div style="margin:6px 0;font-size:12px;color:var(--ok,#065f46);"><strong>Applied rules (${appliedRules.length}):</strong> ${appliedRules.map(r => esc(r.interpretation || r.operator)).join(' · ')}</div>`
+        const newColBox = newCols.length
+          ? `<div style="margin:8px 0;padding:10px 12px;border-radius:10px;border:1px solid #3b82f6;background:#eff6ff;color:#1e40af;font-size:12.5px;"><strong>${newCols.length} new column(s) require privacy approval before cloud AI access:</strong> ${esc(newCols.join(', '))}</div>`
           : '';
+        const appliedBox = appliedRules.length
+          ? `<div style="margin:6px 0;font-size:12px;color:var(--ok,#065f46);"><strong>Applied rules (${appliedRules.length}):</strong> ${appliedRules.map(r => esc(r.interpretation || r.operator)).join(' · ')}${excludedCount ? ` · ${excludedCount} row(s) excluded` : ''}</div>`
+          : (excludedCount ? `<div style="margin:6px 0;font-size:12px;color:var(--muted);">${excludedCount} row(s) excluded by rules.</div>` : '');
         const qs = (sumRes.summary?.suggestedQuestions || []).map(q => `<li>${esc(q)}</li>`).join('');
-        document.getElementById('wiz-readiness').innerHTML = `${warnBox}${appliedBox}<div style="margin-bottom:8px;">${cl}</div>${qs ? `<div style="font-size:12.5px;color:var(--muted);"><strong>Try asking:</strong><ul style="margin:4px 0 0 18px;">${qs}</ul></div>` : ''}`;
+        document.getElementById('wiz-readiness').innerHTML = `${warnBox}${newColBox}${appliedBox}<div style="margin-bottom:8px;">${cl}</div>${qs ? `<div style="font-size:12.5px;color:var(--muted);"><strong>Try asking:</strong><ul style="margin:4px 0 0 18px;">${qs}</ul></div>` : ''}`;
         activeBiz = cfg.id;
         document.getElementById('wiz-snippet').textContent = `<script\n  src="${location.origin}/embed.js"\n  data-config="${cfg.id}"\n  async\n><\/script>`;
         setWizStep(5);

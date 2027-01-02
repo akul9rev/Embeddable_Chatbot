@@ -10,6 +10,7 @@
  */
 
 const MAX_RECORDS_IN_STATE = 8;
+const MAX_QUOTATION_ITEMS = 100;
 
 function createEmptyState(configId) {
   return {
@@ -67,7 +68,7 @@ function applyStateUpdate(session, patch = {}, configId, verifiedCustomerId = nu
   const quotationState = patch.quotationState !== undefined
     ? (patch.quotationState && Array.isArray(patch.quotationState.items)
         ? {
-            items: patch.quotationState.items.slice(0, 20).map(it => ({
+            items: patch.quotationState.items.slice(0, MAX_QUOTATION_ITEMS).map(it => ({
               key: String(it.key || ''),
               sku: it.sku ? String(it.sku) : null,
               name: String(it.name || ''),
@@ -133,6 +134,7 @@ function summarizeStateForPrompt(state) {
 }
 
 module.exports = {
+  MAX_QUOTATION_ITEMS,
   createEmptyState,
   getSafeState,
   applyStateUpdate,
