@@ -89,36 +89,53 @@ class GroqProvider extends BaseProvider {
     let buffer = '';
     let fullText = '';
     const usage = { inputTokens: 0, outputTokens: 0 };
+    const deadline = Date.now() + this.timeoutMs;
 
-    while (true) {
-      if (signal?.aborted) break;
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-      for (const raw of lines) {
-        const line = raw.trim();
-        if (!line.startsWith('data:')) continue;
-        const data = line.slice(5).trim();
-        if (data === '[DONE]') continue;
-        try {
-          const parsed = JSON.parse(data);
-          const delta = parsed.choices?.[0]?.delta?.content;
-          if (delta) {
-            fullText += delta;
-            if (typeof onChunk === 'function') onChunk(delta);
+    try {
+      while (true) {
+        if (signal?.aborted) break;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          await reader.cancel().catch(() => {});
+          throw new ProviderError('timeout', 'Groq stream timed out.', { provider: 'groq', status: 504, retryable: true });
+        }
+        const readPromise = reader.read();
+        let timer;
+        const { value, done } = await Promise.race([
+          readPromise,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new ProviderError('timeout', 'Groq stream stalled.', { provider: 'groq', status: 504, retryable: true })), remaining);
+          })
+        ]).finally(() => clearTimeout(timer));
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const raw of lines) {
+          const line = raw.trim();
+          if (!line.startsWith('data:')) continue;
+          const data = line.slice(5).trim();
+          if (data === '[DONE]') continue;
+          try {
+            const parsed = JSON.parse(data);
+            const delta = parsed.choices?.[0]?.delta?.content;
+            if (delta) {
+              fullText += delta;
+              if (typeof onChunk === 'function') onChunk(delta);
+            }
+            if (parsed.usage) {
+              usage.inputTokens = Number(parsed.usage.prompt_tokens) || usage.inputTokens;
+              usage.outputTokens = Number(parsed.usage.completion_tokens) || usage.outputTokens;
+            }
+          } catch {
+            // ignore partial keepalive line
           }
-          if (parsed.usage) {
-            usage.inputTokens = Number(parsed.usage.prompt_tokens) || usage.inputTokens;
-            usage.outputTokens = Number(parsed.usage.completion_tokens) || usage.outputTokens;
-          }
-        } catch {
-          // ignore partial keepalive line
         }
       }
+      return { text: fullText.trim(), usage };
+    } finally {
+      reader.releaseLock?.();
     }
-    return { text: fullText.trim(), usage };
   }
 
   async generate({ messages, systemInstruction, tools = [], executeTool, maxOutputTokens, signal, onStatus, onChunk }) {

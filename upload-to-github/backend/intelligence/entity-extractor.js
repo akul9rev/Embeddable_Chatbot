@@ -186,11 +186,25 @@ function extractTypedNumericAttributes(text) {
 function extractDisjointPriceExpr(text) {
   const s = normalizeText(text).replace(/,/g, '');
   const curInfo = detectCurrencyInfo(s);
-  const orMatch = s.match(/\b((?:under|below|less\s+than|at\s+most|up\s+to|<=|<)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*\d+(?:\.\d+)?\s*k?)\s+or\s+((?:above|over|more\s+than|at\s+least|greater\s+than|>=|>)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*\d+(?:\.\d+)?\s*k?)\b/i)
-    || s.match(/\b((?:above|over|more\s+than|at\s+least|greater\s+than|>=|>)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*\d+(?:\.\d+)?\s*k?)\s+or\s+((?:under|below|less\s+than|at\s+most|up\s+to|<=|<)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*\d+(?:\.\d+)?\s*k?)\b/i);
+  const branchRe = '(?:between\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*\\d+(?:\\.\\d+)?\\s*k?\\s*(?:and|to|-|–)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*\\d+(?:\\.\\d+)?\\s*k?|(?:under|below|less\\s+than|at\\s+most|up\\s+to|<=|<|above|over|more\\s+than|at\\s+least|greater\\s+than|>=|>)\\s*(?:₹|rs\\.?|\\$|€|£|usd|eur|gbp|inr)?\\s*\\d+(?:\\.\\d+)?\\s*k?)';
+  const orMatch = s.match(new RegExp(`\\b(${branchRe})\\s+or\\s+(${branchRe})\\b`, 'i'));
   if (!orMatch) return null;
 
   const parseClause = clause => {
+    const bm = clause.match(/^between\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?\s*(?:and|to|-|–)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?$/i);
+    if (bm) {
+      const a = normalizeNumberToken(bm[1], bm[2]);
+      const b = normalizeNumberToken(bm[3], bm[4]);
+      if (a === null || b === null) return null;
+      const curTag = curInfo.explicit ? { currency: curInfo.currency } : {};
+      return {
+        operator: 'AND',
+        conditions: [
+          { field: 'price', operator: '>=', value: Math.min(a, b), ...curTag },
+          { field: 'price', operator: '<=', value: Math.max(a, b), ...curTag }
+        ]
+      };
+    }
     const m = clause.match(/^(under|below|less\s+than|at\s+most|up\s+to|<=|<|above|over|more\s+than|at\s+least|greater\s+than|>=|>)\s*(?:₹|rs\.?|\$|€|£|usd|eur|gbp|inr)?\s*(\d+(?:\.\d+)?)\s*(k)?$/i);
     if (!m) return null;
     const kw = m[1].toLowerCase();

@@ -1172,6 +1172,18 @@ class StorageAdapter {
     fs.renameSync(tmp, file);
     return profile;
   }
+
+  async deleteBusinessProfile(configId) {
+    const safe = String(configId || 'default').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    if (this.mode === 'postgres' && this.pool) {
+      const res = await this.pool.query('DELETE FROM ec_business_profiles WHERE config_id = $1', [safe]);
+      return res.rowCount > 0;
+    }
+    const file = path.join(this.storeDir || STORE_DIR, 'profiles', `${safe}.json`);
+    if (!fs.existsSync(file)) return false;
+    fs.unlinkSync(file);
+    return true;
+  }
 }
 
 module.exports = {

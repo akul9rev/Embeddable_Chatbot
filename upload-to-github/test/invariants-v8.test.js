@@ -352,3 +352,75 @@ describe('Deep Audit v9 — Mixed currencies, OR follow-up, Postgres WHERE curre
     assert.equal(validateModelResponse('Same-day delivery is not available.', { evidenceRecords: ev }).ok, true);
   });
 });
+
+describe('Deep Audit v10 — Storage, Providers, Tool Schemas, URL/CSV Importers & Nested OR', () => {
+  it('exposes deleteBusinessProfile on StorageAdapter, validates JSON-LD logo protocol, parses multiline FAQ CSV, and handles nested OR + PG missing currency column', async () => {
+    const { StorageAdapter } = require('../backend/storage');
+    const { extractMetadataFromHtml } = require('../backend/url-inspector');
+    const { importCsvFaqs } = require('../backend/knowledge-importer');
+    const { buildConnectorToolDefinitions, buildAgentContext } = require('../backend/ai/context-builder');
+    const { GeminiProvider } = require('../backend/ai/providers/gemini-provider');
+    const { GroqProvider } = require('../backend/ai/providers/groq-provider');
+
+    const st = new StorageAdapter();
+    assert.equal(typeof st.deleteBusinessProfile, 'function');
+
+    const meta = extractMetadataFromHtml(
+      '<html><head><title>Evil</title><script type="application/ld+json">{"@type":"Organization","name":"Evil","logo":"javascript:alert(1)"}</script></head><body></body></html>',
+      'https://example.org/'
+    );
+    assert.equal(meta.logoUrl, '');
+
+    const { faqs } = importCsvFaqs('question,answer\n"What are hours?","Mon-Fri\n9am to 5pm"');
+    assert.equal(faqs.length, 1);
+    assert.ok(faqs[0].answer.includes('9am to 5pm'));
+
+    const nested = buildQueryPlan('Show lamps between 100 and 500 or above 900');
+    assert.equal(nested.filterExpr?.operator, 'OR');
+    assert.equal(nested.filterExpr?.conditions[0]?.operator, 'AND');
+
+    const pgNoCur = new PostgresConnector({
+      id: 'pg_nc', name: 'PG NoCur', capability: 'products', allowedFields: ['id', 'name', 'price'],
+      settings: { table: 'items', allowedTables: ['items'], nameColumn: 'name', priceColumn: 'price', currency: 'INR' }
+    });
+    const pgRes = await pgNoCur.query({ maxPrice: 600, currency: 'USD', currencyExplicit: true }, {});
+    assert.equal(pgRes.ok, false);
+    assert.equal(pgRes.error, 'unsupported_filter');
+
+    const { defs } = buildConnectorToolDefinitions([{ id: 'c1', name: 'Catalog', capability: 'products', enabled: true }]);
+    assert.ok('minStock' in defs[0].parameters.properties);
+    assert.ok('currencyExplicit' in defs[0].parameters.properties);
+    assert.ok('minRating' in defs[0].parameters.properties);
+
+    const ctx = buildAgentContext({ config: { businessName: 'Test' }, evidence: { structuredRecords: [{ name: 'Lamp', price: 100, rating: 4.5, quantity: 3 }] } });
+    assert.ok(ctx.systemInstruction.includes('"rating":4.5'));
+    assert.ok(ctx.systemInstruction.includes('"quantity":3'));
+
+    // Gemini tool-call timeout enforcement
+    const gp = new GeminiProvider({
+      apiKey: 'test',
+      timeoutMs: 30,
+      client: { models: { generateContent: () => new Promise(() => {}) } }
+    });
+    await assert.rejects(
+      () => gp.generate({
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ name: 't1', description: 'd', parameters: { properties: {} } }],
+        executeTool: async () => ({})
+      }),
+      err => err.code === 'timeout'
+    );
+
+    // Groq stalled SSE stream timeout enforcement
+    const stalledStream = new ReadableStream({ start() {} });
+    const grq = new GroqProvider({
+      apiKey: 'test',
+      timeoutMs: 30,
+      fetchFn: async () => ({ ok: true, body: stalledStream })
+    });
+    await assert.rejects(
+      () => grq.generate({ messages: [{ role: 'user', content: 'hi' }], onChunk: () => {} }),
+      err => err.code === 'timeout'
+    );
+  });
+});

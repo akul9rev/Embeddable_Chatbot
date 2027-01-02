@@ -165,8 +165,13 @@ class PostgresConnector extends BaseConnector {
     };
 
     // Explicit currency filter when user specifies a currency (e.g. "under $600")
-    if (params.currencyExplicit && params.currency && this.allowedFields.includes('currency')) {
-      where.push(`UPPER(${quoteIdent('currency')}::text) = ${pushParam(String(params.currency).toUpperCase())}`);
+    if (params.currencyExplicit && params.currency) {
+      const reqCur = String(params.currency).toUpperCase();
+      if (this.allowedFields.includes('currency')) {
+        where.push(`UPPER(${quoteIdent('currency')}::text) = ${pushParam(reqCur)}`);
+      } else if (reqCur !== this.defaultCurrency) {
+        throw new Error('UNSUPPORTED_FILTER: currency');
+      }
     }
 
     if (params.filterExpr && typeof params.filterExpr === 'object') {

@@ -1,41 +1,18 @@
 'use strict';
 
+const { splitCsvLines } = require('./connectors/csv-connector');
+
 const MAX_IMPORT_BYTES = 250 * 1024;
 
-function parseCsvLine(line) {
-  const cols = [];
-  let current = '';
-  let inQuotes = false;
-
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        current += '"';
-        i += 1;
-      } else {
-        inQuotes = !inQuotes;
-      }
-    } else if (ch === ',' && !inQuotes) {
-      cols.push(current.trim());
-      current = '';
-    } else {
-      current += ch;
-    }
-  }
-  cols.push(current.trim());
-  return cols;
-}
-
 function importCsvFaqs(csvText) {
-  const lines = String(csvText || '').split(/\r?\n/).filter(l => l.trim());
-  if (!lines.length) return { faqs: [], notes: '' };
+  const rows = splitCsvLines(csvText);
+  if (!rows.length) return { faqs: [], notes: '' };
 
   const faqs = [];
-  const startIdx = /^["']?question["']?\s*,/i.test(lines[0]) ? 1 : 0;
+  const startIdx = rows[0] && /^question$/i.test(String(rows[0][0] || '').trim()) ? 1 : 0;
 
-  for (let i = startIdx; i < lines.length && faqs.length < 100; i += 1) {
-    const cols = parseCsvLine(lines[i]);
+  for (let i = startIdx; i < rows.length && faqs.length < 100; i += 1) {
+    const cols = rows[i];
     const question = (cols[0] || '').trim().slice(0, 300);
     const answer = (cols[1] || '').trim().slice(0, 2000);
     const sourceUrl = (cols[2] || '').trim().slice(0, 300);

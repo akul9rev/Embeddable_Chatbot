@@ -55,6 +55,29 @@ class GeminiProvider extends BaseProvider {
     };
 
     try {
+      const withTimeout = (promise, label) => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new ProviderError('timeout', label, { provider: 'gemini', status: 504, retryable: true }));
+        }, this.timeoutMs);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new ProviderError('timeout', 'Cancelled.', { provider: 'gemini', status: 499 }));
+        };
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        Promise.resolve(promise).then(
+          val => {
+            clearTimeout(timer);
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve(val);
+          },
+          err => {
+            clearTimeout(timer);
+            if (signal) signal.removeEventListener('abort', onAbort);
+            reject(err);
+          }
+        );
+      });
+
       const hasTools = Array.isArray(tools) && tools.length > 0 && typeof executeTool === 'function';
 
       if (hasTools) {
@@ -74,16 +97,19 @@ class GeminiProvider extends BaseProvider {
 
         for (let round = 0; round < 2; round += 1) {
           if (signal?.aborted) throw new ProviderError('timeout', 'Cancelled.', { provider: 'gemini', status: 499 });
-          const res = await client.models.generateContent({
-            model: this.model,
-            contents,
-            config: {
-              systemInstruction,
-              temperature: 0.4,
-              maxOutputTokens: maxTokens,
-              tools: [{ functionDeclarations: declarations }]
-            }
-          });
+          const res = await withTimeout(
+            client.models.generateContent({
+              model: this.model,
+              contents,
+              config: {
+                systemInstruction,
+                temperature: 0.4,
+                maxOutputTokens: maxTokens,
+                tools: [{ functionDeclarations: declarations }]
+              }
+            }),
+            'Gemini tool-calling request timed out.'
+          );
           usage.providerRequests += 1;
           addUsage(res?.usageMetadata);
 
@@ -109,29 +135,6 @@ class GeminiProvider extends BaseProvider {
         }
       }
 
-      const withTimeout = (promise, label) => new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          reject(new ProviderError('timeout', label, { provider: 'gemini', status: 504, retryable: true }));
-        }, this.timeoutMs);
-        const onAbort = () => {
-          clearTimeout(timer);
-          reject(new ProviderError('timeout', 'Cancelled.', { provider: 'gemini', status: 499 }));
-        };
-        if (signal) signal.addEventListener('abort', onAbort, { once: true });
-        Promise.resolve(promise).then(
-          val => {
-            clearTimeout(timer);
-            if (signal) signal.removeEventListener('abort', onAbort);
-            resolve(val);
-          },
-          err => {
-            clearTimeout(timer);
-            if (signal) signal.removeEventListener('abort', onAbort);
-            reject(err);
-          }
-        );
-      });
-
       if (typeof onChunk === 'function') {
         usage.providerRequests += 1;
         const stream = await withTimeout(
@@ -144,8 +147,12 @@ class GeminiProvider extends BaseProvider {
         );
         let text = '';
         let lastStreamMeta = null;
+        const deadline = Date.now() + this.timeoutMs;
         for await (const chunk of stream) {
           if (signal?.aborted) break;
+          if (Date.now() > deadline) {
+            throw new ProviderError('timeout', 'Gemini stream stalled and timed out.', { provider: 'gemini', status: 504, retryable: true });
+          }
           // Gemini stream usageMetadata is cumulative — only add once after the stream ends!
           if (chunk?.usageMetadata) lastStreamMeta = chunk.usageMetadata;
           if (chunk?.text) {

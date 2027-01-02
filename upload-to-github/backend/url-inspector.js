@@ -312,7 +312,16 @@ function extractMetadataFromHtml(html, sourceUrl) {
   const bookingMatch = safeHtml.match(/href\s*=\s*["'](https?:\/\/(?:calendly\.com|cal\.com)[^"']+)["']/i);
 
   const jsonLd = extractJsonLd(safeHtml);
-  if (jsonLd.info.logo && !logoUrl) logoUrl = jsonLd.info.logo;
+  if (jsonLd.info.logo && !logoUrl) {
+    try {
+      const candidate = new URL(jsonLd.info.logo, sourceUrl);
+      if (candidate.protocol === 'https:' || candidate.protocol === 'http:') {
+        logoUrl = candidate.toString();
+      }
+    } catch {
+      // ignore invalid JSON-LD logo URL
+    }
+  }
 
   const fallbackName = hostname.split('.')[0] || 'My Business';
   const rawName = (jsonLd.info.name || ogSiteName || rawTitle.split(/[|–—-]/)[0] || ogTitle || fallbackName).trim();

@@ -44,7 +44,7 @@ function sanitizeUntrustedContent(text, maxChars = 420) {
 function compactRecordForPrompt(r) {
   if (!r || typeof r !== 'object') return {};
   const compact = {};
-  for (const k of ['sku', 'name', 'dish', 'title', 'category', 'brand', 'price', 'sellingPrice', 'originalPrice', 'currency', 'stock', 'available', 'dietary', 'colors', 'sizes', 'date', 'time', 'status']) {
+  for (const k of ['sku', 'name', 'dish', 'title', 'category', 'brand', 'price', 'sellingPrice', 'originalPrice', 'currency', 'stock', 'quantity', 'rating', 'available', 'dietary', 'colors', 'sizes', 'date', 'time', 'status']) {
     if (r[k] !== undefined && r[k] !== null && r[k] !== '') compact[k] = r[k];
   }
   if (r.description) compact.description = sanitizeUntrustedContent(r.description, 160);
@@ -118,6 +118,11 @@ function buildConnectorToolDefinitions(connectors = []) {
           brand: { type: 'STRING', description: 'Optional brand filter.' },
           maxPrice: { type: 'NUMBER', description: 'Maximum price budget if requested.' },
           minPrice: { type: 'NUMBER', description: 'Minimum price budget if requested.' },
+          currency: { type: 'STRING', description: 'ISO currency code (INR, USD, EUR, GBP) when explicitly specified.' },
+          currencyExplicit: { type: 'BOOLEAN', description: 'True when the visitor explicitly named a currency.' },
+          minStock: { type: 'NUMBER', description: 'Minimum stock quantity requested (units in stock).' },
+          maxStock: { type: 'NUMBER', description: 'Maximum stock quantity requested.' },
+          minRating: { type: 'NUMBER', description: 'Minimum star rating filter (1-5).' },
           category: { type: 'STRING', description: 'Optional category to include.' },
           excludeCategory: { type: 'STRING', description: 'Optional category to exclude.' },
           dietary: { type: 'STRING', description: 'Optional dietary filter (vegan, veg, gluten-free).' },
