@@ -893,19 +893,39 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
   }
 
   // 1c. Multi-product purchase & subtotal requests ("Can I buy 4 Orbit Lamps and 2 Nova Lamps?")
-  if (Array.isArray(plan.purchaseItems) && plan.purchaseItems.length >= 2) {
+  // Aggregates repeated resolved SKUs/products BEFORE checking inventory and refuses
+  // to emit a complete order total when ANY segment is unresolved, missing, or invalid!
+  const hasMultiOrPartialPurchase = Array.isArray(plan.purchaseItems) && (
+    plan.purchaseItems.length >= 2 ||
+    (plan.purchaseItems.length >= 1 && Array.isArray(plan.purchaseUnresolved) && plan.purchaseUnresolved.length > 0)
+  );
+  if (hasMultiOrPartialPurchase) {
     const asksBuy = /\b(?:can\s+i\s+(?:buy|order|purchase|get)|i\s+(?:want|need)\s+to\s+(?:buy|order)|available|stock)\b/i.test(plan.raw);
     const lines = [];
     const matchedRecs = [];
     const usedSrcs = [];
     const seenSrc = new Set();
-    let allAvailable = true;
-    let allHaveKnownPrice = true;
+    const aggregated = new Map(); // stable key -> { rec, qty, name }
+    const unresolvedSegments = Array.isArray(plan.purchaseUnresolved) ? [...plan.purchaseUnresolved] : [];
+    let allAvailable = unresolvedSegments.length === 0;
+    let allHaveKnownPrice = unresolvedSegments.length === 0;
+    let hasInvalidQty = false;
     const currencies = new Set();
     let grandTotal = 0;
 
+    for (const seg of unresolvedSegments) {
+      lines.push(`- **"${seg}"** — could not identify product or quantity; please clarify.`);
+    }
+
     for (const item of plan.purchaseItems) {
-      const subPlan = { ...plan, normalized: item.phrase, raw: item.phrase, query: item.phrase, sku: null, purchaseItems: [] };
+      if (item.quantity <= 0) {
+        hasInvalidQty = true;
+        allAvailable = false;
+        allHaveKnownPrice = false;
+        lines.push(`- **${item.quantity} × ${item.phrase}** — please specify a quantity of at least **1**.`);
+        continue;
+      }
+      const subPlan = { ...plan, normalized: item.phrase, raw: item.phrase, query: item.phrase, sku: null, purchaseItems: [], purchaseUnresolved: [] };
       const hits = await findMentionedProducts(subPlan, connectors, context);
       if (hits.length === 0) {
         allAvailable = false;
@@ -921,11 +941,22 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
         continue;
       }
       const { rec, conn } = hits[0];
-      matchedRecs.push(rec);
       const sk = `${conn.name}:${conn.type}`;
       if (!seenSrc.has(sk)) { seenSrc.add(sk); usedSrcs.push({ label: conn.name, type: conn.type }); }
-      const name = rec.name || rec.dish || item.phrase;
-      const qty = item.quantity;
+      const skuKey = String(rec.sku || '').trim().toLowerCase();
+      const nameKey = String(rec.name || rec.dish || '').trim().toLowerCase();
+      const idKey = skuKey ? `sku:${skuKey}` : (nameKey ? `name:${nameKey}` : `id:${String(rec.id || item.phrase).toLowerCase()}`);
+      if (aggregated.has(idKey)) {
+        aggregated.get(idKey).qty += item.quantity;
+      } else {
+        aggregated.set(idKey, { rec, qty: item.quantity, name: rec.name || rec.dish || item.phrase });
+        matchedRecs.push(rec);
+      }
+    }
+
+    // Check aggregate inventory & calculate totals ONCE per unique resolved SKU/product!
+    for (const entry of aggregated.values()) {
+      const { rec, qty, name } = entry;
       const stockNum = getNumericStockOrNull(rec);
       const unitPrice = parsePriceValue(rec.price);
       const cur = getRecordCurrency(rec, 'INR');
@@ -959,17 +990,19 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
       }
     }
 
-    if (matchedRecs.length > 0) {
+    if (matchedRecs.length > 0 || unresolvedSegments.length > 0) {
       let summary = '';
-      if (allHaveKnownPrice && currencies.size === 1) {
+      if (unresolvedSegments.length > 0 || hasInvalidQty || !allHaveKnownPrice) {
+        summary = '\n\nI cannot calculate a complete order total or confirm the full order until all requested items and valid quantities are resolved.';
+      } else if (currencies.size > 1) {
+        summary = `\n\nItems use different currencies (${[...currencies].join(', ')}), so a combined total cannot be calculated without currency conversion.`;
+      } else if (currencies.size === 1) {
         const onlyCur = [...currencies][0];
         summary = allAvailable
           ? `\n\nEstimated total for the complete order: **${formatMoney(grandTotal, onlyCur)}**.`
           : `\n\nI cannot confirm the complete order right now because one or more items are unavailable, short on stock, or unconfirmed.`;
       } else if (!allAvailable && asksBuy) {
         summary = '\n\nI cannot confirm the complete order right now.';
-      } else if (currencies.size > 1) {
-        summary = `\n\nItems use different currencies (${[...currencies].join(', ')}), so a combined total cannot be calculated without currency conversion.`;
       }
       return {
         handled: true,
@@ -1218,8 +1251,8 @@ async function routeWithDeterministicAgent(message, connectors = [], context = {
     }
     if (mentioned.length === 1) {
       const { rec, conn } = mentioned[0];
-      // Quantity-based purchasing & subtotal arithmetic ("Can I buy 6 Orbit Lamps?", "How much for 3 Orbit Lamps?")
-      if (plan.purchaseQuantity != null && plan.purchaseQuantity >= 1) {
+      // Quantity-based purchasing & subtotal arithmetic (handles qty <= 0 cleanly too!)
+      if (plan.purchaseQuantity != null) {
         const qty = plan.purchaseQuantity;
         const rName = rec.name || rec.dish || 'item';
         const stockNum = getNumericStockOrNull(rec);

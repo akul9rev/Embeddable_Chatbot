@@ -127,32 +127,59 @@ function parseQuantityToken(raw) {
 }
 
 /**
- * Extracts one OR MORE `{ quantity, phrase }` purchase items from requests like:
+ * Strips numeric thousands separators (e.g. "1,299" -> "1299") while PRESERVING
+ * list-separating commas (e.g. "2 Orbit Lamps, 1 Nova Lamp, 1 Pine Lamp").
+ */
+function stripThousandsCommasOnly(text) {
+  let out = String(text || '');
+  while (/(\d),(\d{3})(?!\d)/.test(out)) {
+    out = out.replace(/(\d),(\d{3})(?!\d)/g, '$1$2');
+  }
+  return out;
+}
+
+/**
+ * Extracts `{ items: [{ quantity, phrase }], unresolved: [string] }` from requests like:
  *   - "How much for two Orbit Lamps?"
  *   - "Can I buy half a dozen Orbit Lamps?"
- *   - "Can I buy 4 Orbit Lamps and 2 Nova Lamps?"
+ *   - "How much for 2 Orbit Lamps, 1 Nova Lamp and 1 Pine Lamp?"
+ *   - "Can I buy 3 Orbit Lamps and 3 Orbit Lamps?"
+ * Preserves list commas and records any unparseable segment in `unresolved`
+ * so totals are NEVER silently computed over a partially parsed list!
  */
 function extractPurchaseItems(text) {
-  const s = normalizeText(text).replace(/,/g, '');
+  const s = stripThousandsCommasOnly(normalizeText(text));
   const isPurchaseAsk = /\b(?:can\s+i\s+(?:buy|order|purchase|get)|i\s+(?:want|need)\s+to\s+(?:buy|order)|how\s+much\s+(?:for|is|are)|price\s+(?:for|of)|total\s+(?:for|of)|cost\s+(?:for|of)|buy|order|purchase)\b/i.test(s);
-  if (!isPurchaseAsk) return [];
+  if (!isPurchaseAsk) return { items: [], unresolved: [] };
 
   const bodyMatch = s.match(/\b(?:buy|order|purchase|get|need|want|how\s+much\s+(?:for|is|are)|price\s+(?:for|of)|total\s+(?:for|of)|cost\s+(?:for|of))\s+(.+?)(?:[?.!;]|$)/i);
-  if (!bodyMatch) return [];
+  if (!bodyMatch) return { items: [], unresolved: [] };
   const body = bodyMatch[1].trim();
-  const segments = body.split(/\s+(?:and|\+)\s+|\s*,\s*/i).map(x => x.trim()).filter(Boolean);
+  const segments = body.split(/\s*,\s*and\s+|\s+(?:and|\+)\s+|\s*,\s*/i).map(x => x.trim()).filter(Boolean);
   const items = [];
-  const itemRe = new RegExp(`^(${QTY_TOKEN_SRC})\\s+(?:(?:units?|pieces?|pcs|packs?)\\s+of\\s+)?(?:the\\s+|a\\s+|an\\s+)?([a-z][a-z0-9\\s-]{1,50}?)(?:\\s+(?:in\\s+(?:dollars?|usd|rupees?|inr|euros?|eur|pounds?|gbp)|please|right\\s+now))?$`, 'i');
+  const unresolved = [];
+  const itemRe = new RegExp(`^(${QTY_TOKEN_SRC})\\s+(?:(?:units?|pieces?|pcs|packs?)\\s+of\\s+)?(?:the\\s+|a\\s+|an\\s+)?([a-z0-9][a-z0-9\\s_-]{1,50}?)(?:\\s+(?:in\\s+(?:dollars?|usd|rupees?|inr|euros?|eur|pounds?|gbp)|please|right\\s+now))?$`, 'i');
   for (const seg of segments) {
     const m = seg.match(itemRe);
-    if (!m) continue;
+    if (!m) {
+      if (segments.length > 1) unresolved.push(seg);
+      continue;
+    }
     const qty = parseQuantityToken(m[1]);
-    if (qty === null || qty < 0) continue;
+    if (qty === null || qty < 0) {
+      unresolved.push(seg);
+      continue;
+    }
     const phrase = m[2].trim();
-    if (!phrase || /^(?:unit|units|piece|pieces|pcs|pack|packs|item|items|more|less)$/i.test(phrase)) continue;
+    if (!phrase || /^(?:unit|units|piece|pieces|pcs|pack|packs|item|items|more|less)$/i.test(phrase)) {
+      unresolved.push(seg);
+      continue;
+    }
     items.push({ quantity: qty, phrase });
   }
-  return items;
+  // If ZERO segments parsed as quantities, treat as a non-quantity question (not unresolved purchase list)
+  if (!items.length) return { items: [], unresolved: [] };
+  return { items, unresolved };
 }
 
 /**
@@ -168,6 +195,7 @@ function extractTypedNumericAttributes(text) {
     maxStockInclusive: true,
     purchaseQuantity: null,
     purchaseItems: [],
+    purchaseUnresolved: [],
     minRating: null,
     minRatingInclusive: true,
     minDiscountPct: null,
@@ -195,11 +223,12 @@ function extractTypedNumericAttributes(text) {
     }
   }
 
-  // Purchase quantity & multi-product purchase items (supports digits, words, dozens, pairs!)
-  const purchaseItems = extractPurchaseItems(s);
-  out.purchaseItems = purchaseItems;
-  if (purchaseItems.length >= 1) {
-    out.purchaseQuantity = purchaseItems[0].quantity;
+  // Purchase quantity & multi-product purchase items (pass ORIGINAL normalized text to preserve list commas!)
+  const parsedPurchase = extractPurchaseItems(text);
+  out.purchaseItems = parsedPurchase.items;
+  out.purchaseUnresolved = parsedPurchase.unresolved;
+  if (parsedPurchase.items.length >= 1) {
+    out.purchaseQuantity = parsedPurchase.items[0].quantity;
   }
 
   // Ratings: "above 4 stars", "at least 4.5 stars", "4+ stars", "rating above 4"

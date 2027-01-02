@@ -230,7 +230,21 @@ describe('v11 Findings #2, #3, #8, #9, #10, #12: Postgres parity, reconciliation
       settings: {
         table: 'items', allowedTables: ['items'], skuColumn: 'sku', nameColumn: 'name', categoryColumn: 'category',
         priceColumn: 'price', stockColumn: 'stock', ratingColumn: 'rating',
-        _queryFn: async (sql, vals) => records.filter(r => r.rating > 4.5)
+        _queryFn: async (sql, vals) => {
+          // Verify actual generated SQL and bound parameter value instead of ignoring them!
+          const ratingMatch = sql.match(/"rating"\s*(>=|>)\s*\$(\d+)/);
+          if (!ratingMatch) throw new Error(`Expected SQL rating predicate, got: ${sql}`);
+          const threshold = Number(vals[Number(ratingMatch[2]) - 1]);
+          if (!Number.isFinite(threshold)) throw new Error(`Expected numeric rating param, got: ${JSON.stringify(vals)}`);
+          const op = ratingMatch[1];
+          let out = records.filter(r => op === '>' ? r.rating > threshold : r.rating >= threshold);
+          const catMatch = sql.match(/"category"\s+ILIKE\s+\$(\d+)/);
+          if (catMatch) {
+            const pat = String(vals[Number(catMatch[1]) - 1]).replace(/%/g, '').toLowerCase();
+            out = out.filter(r => String(r.category || '').toLowerCase().includes(pat));
+          }
+          return out;
+        }
       }
     });
     const restC = new RestApiConnector({

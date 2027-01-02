@@ -270,54 +270,60 @@ class PostgresConnector extends BaseConnector {
       }
     }
 
-    // Direction-aware keyset pagination with unique tie-breaker column!
-    //   - `sortBy: 'price_asc'`  -> `("price", "id") > ($1, $2) ORDER BY "price" ASC, "id" ASC`
-    //   - `sortBy: 'price_desc'` -> `("price", "id") < ($1, $2) ORDER BY "price" DESC, "id" DESC`
-    //   - scalar `afterCursor`   -> `"cursorCol" > $1 ORDER BY "cursorCol" ASC`
-    const isPriceSort = (params.sortBy === 'price_asc' || params.sortBy === 'price_desc') && Boolean(this.priceColumn);
-    const sortDir = params.sortBy === 'price_desc' ? 'DESC' : 'ASC';
-    const cmpOp = sortDir === 'DESC' ? '<' : '>';
+    // Direction-aware keyset pagination with unique tie-breaker column across ALL rankings!
+    //   - price_asc/desc, rating_desc, battery_desc, stock_desc
+    //   - Rejects scalar cursor on non-unique ranking columns & rejects cursor when ranking column is missing!
     const rawCursor = params.afterCursor;
     const hasCursor = rawCursor !== undefined && rawCursor !== null && rawCursor !== '' && Boolean(this.cursorColumn);
+    const hasAnyCursorRequest = rawCursor !== undefined && rawCursor !== null && rawCursor !== '';
 
-    let orderBySql = '';
-    let rankingIsGlobal = true;
-    if (isPriceSort) {
-      const pCol = assertSafeIdentifier(this.priceColumn, this.allowedFields, 'priceColumn');
+    const applyRankedSort = (colName, colLabel, sortDir) => {
+      const rCol = assertSafeIdentifier(colName, this.allowedFields, colLabel);
+      const cmpOp = sortDir === 'DESC' ? '<' : '>';
       if (hasCursor) {
         const idCol = assertSafeIdentifier(this.cursorColumn, this.allowedFields, 'cursorColumn');
         if (typeof rawCursor === 'object' && rawCursor.value !== undefined && rawCursor.tieBreaker !== undefined) {
           const vPh = pushParam(rawCursor.value);
           const tPh = pushParam(rawCursor.tieBreaker);
-          where.push(`(${quoteIdent(pCol)}, ${quoteIdent(idCol)}) ${cmpOp} (${vPh}, ${tPh})`);
+          where.push(`(${quoteIdent(rCol)}, ${quoteIdent(idCol)}) ${cmpOp} (${vPh}, ${tPh})`);
         } else {
-          // Scalar cursor on a non-unique price column cannot safely distinguish duplicate prices
-          throw new Error('UNSUPPORTED_FILTER: afterCursor on price sort requires { value, tieBreaker }');
+          throw new Error(`UNSUPPORTED_FILTER: afterCursor on ${params.sortBy} requires { value, tieBreaker }`);
         }
-        orderBySql = ` ORDER BY ${quoteIdent(pCol)} ${sortDir}, ${quoteIdent(idCol)} ${sortDir}`;
-      } else {
-        orderBySql = this.cursorColumn
-          ? ` ORDER BY ${quoteIdent(pCol)} ${sortDir}, ${quoteIdent(assertSafeIdentifier(this.cursorColumn, this.allowedFields, 'cursorColumn'))} ${sortDir}`
-          : ` ORDER BY ${quoteIdent(pCol)} ${sortDir}`;
+        return ` ORDER BY ${quoteIdent(rCol)} ${sortDir}, ${quoteIdent(idCol)} ${sortDir}`;
       }
+      if (hasAnyCursorRequest && !this.cursorColumn) {
+        throw new Error(`UNSUPPORTED_FILTER: afterCursor on ${params.sortBy} requires cursorColumn`);
+      }
+      return this.cursorColumn
+        ? ` ORDER BY ${quoteIdent(rCol)} ${sortDir} NULLS LAST, ${quoteIdent(assertSafeIdentifier(this.cursorColumn, this.allowedFields, 'cursorColumn'))} ${sortDir}`
+        : ` ORDER BY ${quoteIdent(rCol)} ${sortDir} NULLS LAST`;
+    };
+
+    let orderBySql = '';
+    let rankingIsGlobal = true;
+    if ((params.sortBy === 'price_asc' || params.sortBy === 'price_desc') && Boolean(this.priceColumn)) {
+      orderBySql = applyRankedSort(this.priceColumn, 'priceColumn', params.sortBy === 'price_desc' ? 'DESC' : 'ASC');
     } else if (params.sortBy === 'rating_desc') {
       if (this.ratingColumn) {
-        const rCol = assertSafeIdentifier(this.ratingColumn, this.allowedFields, 'ratingColumn');
-        orderBySql = ` ORDER BY ${quoteIdent(rCol)} DESC NULLS LAST`;
+        orderBySql = applyRankedSort(this.ratingColumn, 'ratingColumn', 'DESC');
+      } else if (hasAnyCursorRequest) {
+        throw new Error('UNSUPPORTED_FILTER: afterCursor on rating_desc requires ratingColumn');
       } else {
         rankingIsGlobal = false;
       }
     } else if (params.sortBy === 'battery_desc') {
       if (this.batteryColumn) {
-        const bCol = assertSafeIdentifier(this.batteryColumn, this.allowedFields, 'batteryColumn');
-        orderBySql = ` ORDER BY ${quoteIdent(bCol)} DESC NULLS LAST`;
+        orderBySql = applyRankedSort(this.batteryColumn, 'batteryColumn', 'DESC');
+      } else if (hasAnyCursorRequest) {
+        throw new Error('UNSUPPORTED_FILTER: afterCursor on battery_desc requires batteryColumn');
       } else {
         rankingIsGlobal = false;
       }
     } else if (params.sortBy === 'stock_desc') {
       if (this.stockColumn) {
-        const sCol = assertSafeIdentifier(this.stockColumn, this.allowedFields, 'stockColumn');
-        orderBySql = ` ORDER BY ${quoteIdent(sCol)} DESC NULLS LAST`;
+        orderBySql = applyRankedSort(this.stockColumn, 'stockColumn', 'DESC');
+      } else if (hasAnyCursorRequest) {
+        throw new Error('UNSUPPORTED_FILTER: afterCursor on stock_desc requires stockColumn');
       } else {
         rankingIsGlobal = false;
       }
